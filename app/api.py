@@ -1047,6 +1047,7 @@ class MessageResponse(BaseModel):
     conversation_id: int
     attachments: Optional[List[Dict[str, Any]]] = None
     model_id: Optional[str] = None
+    worker_sequence: Optional[List[Dict[str, Any]]] = None
 
     class Config:
         from_attributes = True
@@ -1512,6 +1513,28 @@ async def get_conversation_messages(
                 meta = json.loads(msg.execution_metadata)
                 if isinstance(meta, dict) and meta.get("model_id"):
                     item["model_id"] = meta["model_id"]
+                if isinstance(meta, dict):
+                    worker_execs = meta.get("worker_executions")
+                    if isinstance(worker_execs, list) and worker_execs:
+                        sequence: List[Dict[str, Any]] = []
+                        for idx, we in enumerate(worker_execs, start=1):
+                            if not isinstance(we, dict):
+                                continue
+                            worker_name = str(we.get("worker_name") or "").strip()
+                            if not worker_name:
+                                continue
+                            tool_calls = we.get("tool_calls")
+                            tool_count = len(tool_calls) if isinstance(tool_calls, list) else 0
+                            duration_ms_raw = we.get("duration_ms")
+                            duration_ms = int(duration_ms_raw) if isinstance(duration_ms_raw, (int, float)) else None
+                            sequence.append({
+                                "step": idx,
+                                "worker_name": worker_name,
+                                "tool_count": tool_count,
+                                "duration_ms": duration_ms,
+                            })
+                        if sequence:
+                            item["worker_sequence"] = sequence
             except (TypeError, ValueError):
                 pass
         out.append(item)
@@ -1847,7 +1870,42 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                 last_state, capture = await future
 
                 if ended_with_pending_approval:
-                    # Do not save assistant message or run post-stream logic; client will call /resume
+                    # Persist any streamed assistant content before HITL interrupt so partial worker
+                    # outputs are not lost when the UI refreshes messages.
+                    if full_response.strip() and conversation_id:
+                        pending_meta: Dict[str, Any] = {
+                            "prompt_messages": prompt_messages,
+                            "tool_calls": [],
+                            "model_id": model_id,
+                            "pending_approval": True,
+                        }
+                        if isinstance(capture, dict):
+                            if capture.get("mode"):
+                                pending_meta["mode"] = capture["mode"]
+                            if capture.get("supervisor_prompt"):
+                                pending_meta["supervisor_prompt"] = capture["supervisor_prompt"]
+                            if capture.get("worker_executions"):
+                                pending_meta["worker_executions"] = capture["worker_executions"]
+                        try:
+                            assistant_msg = ChatMessage(
+                                role="assistant",
+                                content=full_response,
+                                created_at=datetime.utcnow(),
+                                conversation_id=conversation_id,
+                                execution_metadata=json.dumps(pending_meta, default=_safe_json_default),
+                            )
+                            db.add(assistant_msg)
+                            conv_result = await db.execute(
+                                select(Conversation).where(Conversation.id == conversation_id)
+                            )
+                            conversation = conv_result.scalar_one_or_none()
+                            if conversation:
+                                conversation.updated_at = datetime.utcnow()
+                            await db.commit()
+                        except Exception:
+                            # Best-effort persistence only; resume flow should continue regardless.
+                            pass
+                    # Do not run normal post-stream finalization; client will call /resume.
                     return
 
                 # If no tokens were streamed (e.g. non-OCI or empty reply), yield full content once from final state
@@ -2008,6 +2066,7 @@ async def chat_resume_endpoint(request: dict):
 
     async def generate_resume_responses():
         full_response = ""
+        execution_capture: Dict[str, Any] = {}
         from app.database import AsyncSessionLocal
         async with AsyncSessionLocal() as db:
             try:
@@ -2053,7 +2112,9 @@ async def chat_resume_endpoint(request: dict):
             if item is not None and not isinstance(item, dict):
                 full_response += item
                 yield item
-        last_state, _ = await future
+        last_state, capture = await future
+        if isinstance(capture, dict):
+            execution_capture = capture
         # If we got a final assistant message, save it
         if full_response.strip() and conversation_id and last_state:
             msgs = last_state.get("messages") or []
@@ -2066,7 +2127,19 @@ async def chat_resume_endpoint(request: dict):
         if full_response.strip() and conversation_id:
             async with AsyncSessionLocal() as db:
                 try:
-                    resume_meta = json.dumps({"prompt_messages": [], "tool_calls": [], "model_id": model_id, "resumed": True})
+                    resume_meta_obj: Dict[str, Any] = {
+                        "prompt_messages": [],
+                        "tool_calls": [],
+                        "model_id": model_id,
+                        "resumed": True,
+                    }
+                    if execution_capture.get("mode"):
+                        resume_meta_obj["mode"] = execution_capture["mode"]
+                    if execution_capture.get("supervisor_prompt"):
+                        resume_meta_obj["supervisor_prompt"] = execution_capture["supervisor_prompt"]
+                    if execution_capture.get("worker_executions"):
+                        resume_meta_obj["worker_executions"] = execution_capture["worker_executions"]
+                    resume_meta = json.dumps(resume_meta_obj, default=_safe_json_default)
                     assistant_msg = ChatMessage(
                         role="assistant",
                         content=full_response[:10000],

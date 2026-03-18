@@ -800,8 +800,8 @@ def _infer_tool_name_from_args(args: dict, tools_list: List[BaseTool]) -> str:
     if not args or not isinstance(args, dict) or not tools_list:
         return ""
     arg_keys = set(args.keys())
-    best_name = ""
     best_score = 0
+    best_candidates: List[str] = []
     for t in tools_list:
         schema = getattr(t, "args_schema", None)
         if schema is None:
@@ -819,10 +819,21 @@ def _infer_tool_name_from_args(args: dict, tools_list: List[BaseTool]) -> str:
         if not schema_keys:
             continue
         overlap = len(arg_keys & schema_keys)
-        if overlap > best_score and overlap >= len(arg_keys) * 0.5:
+        if overlap < len(arg_keys) * 0.5:
+            continue
+        name = getattr(t, "name", "") or ""
+        if not name:
+            continue
+        if overlap > best_score:
             best_score = overlap
-            best_name = getattr(t, "name", "") or ""
-    return best_name or ""
+            best_candidates = [name]
+        elif overlap == best_score:
+            best_candidates.append(name)
+    # Ambiguous match (common for supervisor delegate tools sharing the same `task` schema):
+    # return empty so higher-level routing can decide safely.
+    if len(best_candidates) != 1:
+        return ""
+    return best_candidates[0]
 
 
 def _id_to_name_from_output(output: Any) -> Dict[str, str]:
@@ -2393,6 +2404,9 @@ def _create_supervisor_graph(workers: list[dict]):
                     "input": input_list,
                     "store": False,
                     "stream": True,
+                    # In supervisor-worker mode, enforce one delegation at a time.
+                    # This prevents dropped sibling delegate calls when worker nodes are routed serially.
+                    "parallel_tool_calls": False,
                 }
                 if tools_oci:
                     create_kwargs["tools"] = tools_oci
@@ -2560,6 +2574,28 @@ def _create_supervisor_graph(workers: list[dict]):
     tool_to_worker: dict[str, dict] = {
         f"delegate_to_{w['name'].replace(' ', '_')}": w for w in workers
     }
+    worker_name_to_tool: dict[str, str] = {
+        w["name"].replace(" ", "_"): f"delegate_to_{w['name'].replace(' ', '_')}" for w in workers
+    }
+
+    def _worker_is_email_capable(w: dict) -> bool:
+        name = (w.get("name") or "").lower()
+        desc = (w.get("description") or "").lower()
+        tools_text = " ".join([str(t).lower() for t in (w.get("tools") or [])])
+        haystack = f"{name} {desc} {tools_text}"
+        # Keep this conservative but practical across naming styles.
+        email_markers = ("email", "mail", "notification", "notify", "smtp", "oic")
+        return any(m in haystack for m in email_markers)
+
+    email_worker_tool_names = {
+        f"delegate_to_{w['name'].replace(' ', '_')}"
+        for w in workers
+        if _worker_is_email_capable(w)
+    }
+
+    def _is_email_intent_text(text: str) -> bool:
+        t = (text or "").lower()
+        return any(k in t for k in ("send email", "send an email", "email ", " mail ", "notify", "notification"))
 
     # Delegate tool names that should bypass supervisor post-processing.
     passthrough_delegate_tools = {
@@ -2672,90 +2708,6 @@ def _create_supervisor_graph(workers: list[dict]):
                         )
                     )
 
-            # Handle any unmatched tool calls (fallback)
-            handled_names = set(target_tool_names)
-            for tc in tool_calls:
-                tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
-                name = (tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
-                name = name.strip()
-                if name not in handled_names:
-                    args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-                    if not isinstance(args, dict):
-                        args = {}
-                    worker_cfg = tool_to_worker.get(name) or {}
-                    delegation_mode = (worker_cfg.get("delegation_input_mode") or "supervisor_task").strip().lower()
-                    if delegation_mode == "latest_user_message":
-                        latest_user_text = ""
-                        for m in reversed(messages):
-                            if isinstance(m, HumanMessage):
-                                if isinstance(m.content, str):
-                                    latest_user_text = m.content
-                                elif isinstance(m.content, list):
-                                    text_parts = []
-                                    for part in m.content:
-                                        if isinstance(part, str):
-                                            text_parts.append(part)
-                                        elif isinstance(part, dict):
-                                            t = part.get("text")
-                                            if isinstance(t, str) and t.strip():
-                                                text_parts.append(t)
-                                    latest_user_text = "\n".join(text_parts).strip()
-                                else:
-                                    latest_user_text = str(m.content or "")
-                                break
-                        if latest_user_text:
-                            args = {**args, "task": latest_user_text}
-                    now = datetime.now()
-                    invoked_at = now.strftime("%Y-%m-%d %H:%M:%S") + f".{now.microsecond // 1000:03d}"
-                    _set_stream_phase("delegating")
-                    _emit_stream_event(
-                        "tool_started",
-                        phase="delegating",
-                        mode="supervisor",
-                        tool_call_id=tc_id,
-                        name=name,
-                        args=args,
-                    )
-                    start = time.perf_counter()
-                    _set_stream_phase("running")
-                    tool_obj = pseudo_tools_by_name.get(name)
-                    status = "completed"
-                    if tool_obj is None:
-                        content = f"Error: Worker delegation tool '{name}' not found."
-                        status = "error"
-                    else:
-                        try:
-                            result = tool_obj.invoke(args)
-                            content = result if isinstance(result, str) else str(result)
-                        except Exception as e:
-                            if type(e).__name__ == "Interrupt" or type(e).__name__ == "GraphInterrupt":
-                                raise
-                            content = f"Error delegating to worker: {e}"
-                            status = "error"
-                    duration_ms = (time.perf_counter() - start) * 1000
-                    tool_msg = ToolMessage(
-                        content=content,
-                        tool_call_id=tc_id,
-                        additional_kwargs={"invoked_at": invoked_at, "duration_ms": round(duration_ms)},
-                    )
-                    new_messages.append(tool_msg)
-                    _emit_stream_event(
-                        "tool_completed",
-                        phase="running",
-                        mode="supervisor",
-                        tool_call_id=tc_id,
-                        name=name,
-                        duration_ms=round(duration_ms),
-                        status=status,
-                    )
-                    if name in passthrough_delegate_tools:
-                        new_messages.append(
-                            AIMessage(
-                                content=content,
-                                additional_kwargs={"worker_passthrough": True, "worker_delegate_tool": name},
-                            )
-                        )
-
             return {"messages": new_messages}
         return worker_node
 
@@ -2784,11 +2736,27 @@ def _create_supervisor_graph(workers: list[dict]):
             tc = tool_calls[0]
             first_tool_name = (tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
             first_tool_name = first_tool_name.strip()
+
+            first_args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
+            if not isinstance(first_args, dict):
+                first_args = {}
+            delegated_task = str(first_args.get("task") or "")
+            email_intent = _is_email_intent_text(delegated_task)
+
+            # If email intent is present, prefer an email-capable worker when available.
+            if email_intent and email_worker_tool_names:
+                if first_tool_name not in email_worker_tool_names:
+                    preferred_email_tool = next(iter(email_worker_tool_names))
+                    preferred_node = tool_to_node.get(preferred_email_tool)
+                    if preferred_node:
+                        return preferred_node
+
             target_node = tool_to_node.get(first_tool_name)
             if target_node:
                 return target_node
-            # Fallback: route to first worker if tool name doesn't match
-            return worker_node_names[0] if worker_node_names else END
+            # Unknown/missing tool name: avoid misrouting to an arbitrary worker.
+            # Let supervisor re-plan in the next turn.
+            return "supervisor"
         return END
 
     # Build the supervisor graph with individual worker nodes
@@ -2796,7 +2764,7 @@ def _create_supervisor_graph(workers: list[dict]):
     graph.add_node("supervisor", supervisor_chatbot)
 
     # Add one node per worker
-    conditional_map: dict[str, str] = {END: END}
+    conditional_map: dict[str, str] = {END: END, "supervisor": "supervisor"}
     for w in workers:
         node_name = w["name"].replace(" ", "_")
         tool_name = f"delegate_to_{node_name}"
@@ -2973,6 +2941,7 @@ def run_graph_resume_streaming(
     if main_loop is not None:
         set_main_loop_for_tools(main_loop)
     _stream_queue_var.set(queue)
+    _execution_capture_var.set({})
     _stream_phase_var.set(None)
     if system_prompt is not None:
         _system_prompt_var.set(system_prompt)

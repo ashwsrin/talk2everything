@@ -976,6 +976,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           createdAt: msg.created_at ? new Date(msg.created_at) : new Date(),
           attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
           model_id: msg.model_id ?? undefined,
+          worker_sequence: Array.isArray(msg.worker_sequence) ? msg.worker_sequence : [],
         }));
         if (options?.keepStreamedAssistantIfMissing) {
           setMessages((prev) => {
@@ -1617,7 +1618,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                     data-message-role={message.role}
                     className={`rounded-lg px-4 py-3 transition-all duration-200 ease-in-out hover:shadow-md hover:-translate-y-[1px] ${message.role === 'user'
                       ? 'bg-app-user-bubble-bg text-app-user-bubble-text shadow-[var(--app-user-message-shadow)] border border-[var(--app-user-message-border)]'
-                      : 'bg-app-message-bg text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)]'
+                      : 'bg-app-message-bg/90 text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)] border-l-4 border-l-app-accent'
                       }`}
                   >
                     {message.role === 'user' ? (
@@ -1669,6 +1670,40 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                             </button>
                           );
                         })}
+                      </div>
+                    )}
+                    {message.role === 'assistant' && Array.isArray((message as any).worker_sequence) && (message as any).worker_sequence.length > 0 && (
+                      <div className="mt-3 pt-2 border-t border-app-border/60">
+                        <div className="text-[11px] uppercase tracking-wide font-semibold text-app-text-muted mb-1.5">
+                          Worker Path
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {((message as any).worker_sequence as any[]).map((step: any, stepIndex: number) => (
+                            <React.Fragment key={`${String(message.id)}-worker-${stepIndex}-${String(step.worker_name ?? '')}`}>
+                              <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full border border-app-border bg-app-selected-bg/40">
+                                <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-app-accent text-white text-[10px] font-semibold">
+                                  {Number(step.step || stepIndex + 1)}
+                                </span>
+                                <span className="text-xs font-medium text-app-text">
+                                  {String(step.worker_name || 'Worker')}
+                                </span>
+                                {typeof step.duration_ms === 'number' && (
+                                  <span className="text-[11px] text-app-text-muted">
+                                    {Math.round(Number(step.duration_ms))} ms
+                                  </span>
+                                )}
+                                {typeof step.tool_count === 'number' && (
+                                  <span className="text-[11px] text-app-text-muted">
+                                    · {Number(step.tool_count)} tools
+                                  </span>
+                                )}
+                              </div>
+                              {stepIndex < ((message as any).worker_sequence as any[]).length - 1 && (
+                                <span className="text-app-text-muted text-xs">→</span>
+                              )}
+                            </React.Fragment>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
