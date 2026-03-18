@@ -1,0 +1,2591 @@
+'use client';
+
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import ArtifactRenderer from './ArtifactRenderer';
+import VegaLiteEmbed from './VegaLiteEmbed';
+import SqlSandboxPanel from './SqlSandboxPanel';
+import PaginatedTable from './PaginatedTable';
+import { useApiConfig } from '../contexts/ApiConfigContext';
+
+interface ChatInterfaceProps {
+  conversationId: number | null;
+  onConversationCreated: (conversationId: number) => void;
+  refreshConversations?: () => void;
+}
+
+export default function ChatInterface({ conversationId, onConversationCreated, refreshConversations }: ChatInterfaceProps) {
+  const { apiBaseUrl, appSettings } = useApiConfig();
+  // Local state for messages
+  const [messages, setMessages] = useState<any[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [error, setError] = useState<Error | null>(null);
+  const [inputValue, setInputValue] = useState('');
+  const [currentConversationId, setCurrentConversationId] = useState<number | null>(conversationId);
+  // Attached files (images + PDFs) for the current message; max 6 total
+  type AttachmentItem = { id: string; type: 'image' | 'file'; dataUrl: string; mimeType?: string; fileName?: string };
+  const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const MAX_ATTACHMENTS = 6;
+  const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+  const PDF_MIME = 'application/pdf';
+
+  // Ref to track if we're currently sending a message (to prevent reload overwriting local state)
+  const isSendingMessage = useRef(false);
+  // Ref to track the conversation we just created (to prevent immediate reload)
+  const justCreatedConversationId = useRef<number | null>(null);
+  // Ref for latest apiBaseUrl (avoids effect re-runs when apiBaseUrl changes from refreshSettings)
+  const apiBaseUrlRef = useRef(apiBaseUrl);
+  apiBaseUrlRef.current = apiBaseUrl;
+  // Execution details modal: which message to show, fetched data
+  const [executionDetailsMessageId, setExecutionDetailsMessageId] = useState<number | null>(null);
+  const [executionDetailsData, setExecutionDetailsData] = useState<{
+    prompt_messages: Array<{ role: string; content: string; tool_calls?: Array<{ name: string; id: string }> }>;
+    tool_calls: Array<{
+      sequence: number;
+      name: string;
+      args: Record<string, unknown>;
+      output: string;
+      invoked_at?: string;
+      duration_ms?: number;
+    }>;
+    full_prompt?: unknown;
+    raw_response?: unknown;
+    graph_mermaid?: string;
+  } | null>(null);
+  const [executionDetailsLoading, setExecutionDetailsLoading] = useState(false);
+  const [executionDetailsError, setExecutionDetailsError] = useState<string | null>(null);
+  const [copiedSection, setCopiedSection] = useState<string | null>(null);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [copiedCodeBlockKey, setCopiedCodeBlockKey] = useState<string | null>(null);
+  const graphMermaidRef = useRef<HTMLDivElement>(null);
+  // Image viewer modal (for persisted thumbnails in message history)
+  const [activeImage, setActiveImage] = useState<{ src: string; alt?: string } | null>(null);
+  // PDF viewer modal (filename in title, iframe for content)
+  const [activePdf, setActivePdf] = useState<{ url: string; fileName: string } | null>(null);
+  // Human-in-the-loop: pending tool approval (draft & confirm)
+  type PendingApproval = {
+    threadId: string;
+    conversationId: number;
+    toolName: string;
+    args: Record<string, unknown>;
+    primaryLabel: string;
+    secondaryLabel: string;
+  };
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [resumeLoading, setResumeLoading] = useState(false);
+  // Ref: conversation that has pending approval (so we don't clear it when parent switches to that conv)
+  const pendingApprovalConversationIdRef = useRef<number | null>(null);
+  const STREAM_EVENT_PREFIX = '__T2E_EVENT__';
+
+  type StreamPhase = 'planning' | 'delegating' | 'running' | 'finalizing';
+  type StreamToolRun = {
+    key: string;
+    name: string;
+    phase: StreamPhase | string;
+    mode?: 'react' | 'supervisor' | string;
+    status: 'running' | 'completed' | 'error';
+    startedAtMs: number;
+    durationMs?: number;
+  };
+  const [streamPhase, setStreamPhase] = useState<StreamPhase | null>(null);
+  const [streamTools, setStreamTools] = useState<StreamToolRun[]>([]);
+  const [streamNowMs, setStreamNowMs] = useState<number>(Date.now());
+  const [isExporting, setIsExporting] = useState(false);
+  useEffect(() => {
+    if (!isLoading) return;
+    const t = window.setInterval(() => setStreamNowMs(Date.now()), 250);
+    return () => window.clearInterval(t);
+  }, [isLoading]);
+
+  // Friendly title for draft card (business-readable instead of raw tool name)
+  const getFriendlyDraftTitle = (toolName: string): string => {
+    if (!toolName) return 'Confirm action';
+    const lower = toolName.toLowerCase();
+    if (lower.includes('email')) return 'Send email';
+    if (lower.includes('message') || lower.includes('sms')) return 'Send message';
+    if (lower.includes('notification')) return 'Send notification';
+    if (lower.includes('table_metadata') || lower.includes('get_table_metadata')) return 'Get table metadata';
+    if (lower.includes('search_schema') || lower.includes('schema_objects')) return 'Search schema';
+    if (lower.includes('execute_read_only_sql') || lower.includes('execute_sql')) return 'Run read-only SQL';
+    if (lower.includes('get_sample_data')) return 'Get sample data';
+    if (lower.includes('analyze_data')) return 'Analyze data';
+    if (lower.includes('generate_vega')) return 'Generate chart';
+    // Optional: use last meaningful part of name (e.g. HELLO_WORLD -> Hello World)
+    const parts = toolName.split(/[_\s]+/).filter(Boolean);
+    const last = parts[parts.length - 1];
+    if (last && last === last.toUpperCase() && last.length > 1) {
+      return last.split('_').map((w) => w.charAt(0) + w.slice(1).toLowerCase()).join(' ');
+    }
+    return 'Confirm action';
+  };
+
+  // Check if args look like an email (to + subject/body) for email-style layout
+  const isEmailLikeArgs = (args: Record<string, unknown>): boolean => {
+    if (!args || typeof args !== 'object') return false;
+    const hasTo = 'to' in args;
+    const hasSubjectOrBody = 'subject' in args || 'body' in args;
+    return hasTo && hasSubjectOrBody;
+  };
+
+  // Web Search (Beta): manually enabled by user; persisted in localStorage
+  // Initialize to false so SSR and first client render match (avoids hydration error)
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(false);
+  useEffect(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('webSearchEnabled') ?? 'false');
+      setWebSearchEnabled(!!stored);
+    } catch { }
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem('webSearchEnabled', JSON.stringify(webSearchEnabled));
+    } catch { }
+  }, [webSearchEnabled]);
+
+  // Model selection: list from LLM Models (enabled only), default openai.gpt-4o; persisted in localStorage
+  type ModelConfigItem = {
+    id: number;
+    model_id: string;
+    enabled: boolean;
+    text_input: boolean;
+    image_input: boolean;
+    pdf_input: boolean;
+    web_search: boolean;
+  };
+  const fallbackModelConfig: ModelConfigItem = {
+    id: 0,
+    model_id: 'openai.gpt-4o',
+    enabled: true,
+    text_input: true,
+    image_input: true,
+    pdf_input: true,
+    web_search: true,
+  };
+  const [availableModels, setAvailableModels] = useState<ModelConfigItem[]>([]);
+  const [selectedModelId, setSelectedModelId] = useState<string>('openai.gpt-4o');
+  useEffect(() => {
+    fetch(`${apiBaseUrl}/api/admin/models`)
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data: ModelConfigItem[]) => {
+        setAvailableModels(Array.isArray(data) ? data : []);
+      })
+      .catch(() => setAvailableModels([]));
+  }, [apiBaseUrl]);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('selectedModelId');
+      if (stored && typeof stored === 'string' && stored.trim()) setSelectedModelId(stored.trim());
+    } catch { }
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem('selectedModelId', selectedModelId);
+    } catch { }
+  }, [selectedModelId]);
+  const selectedModelConfig = useMemo(() => {
+    const found = availableModels.find((m) => m.model_id === selectedModelId);
+    return found ?? fallbackModelConfig;
+  }, [availableModels, selectedModelId]);
+  const fileAccept = useMemo(() => {
+    const { image_input, pdf_input } = selectedModelConfig;
+    if (image_input && pdf_input) return 'image/jpeg,image/png,image/gif,image/webp,application/pdf';
+    if (image_input) return 'image/jpeg,image/png,image/gif,image/webp';
+    if (pdf_input) return 'application/pdf';
+    return 'image/jpeg,image/png,image/gif,image/webp,application/pdf';
+  }, [selectedModelConfig]);
+  const uploadDisabledByModel = !selectedModelConfig.image_input && !selectedModelConfig.pdf_input;
+  useEffect(() => {
+    if (!selectedModelConfig.web_search && webSearchEnabled) setWebSearchEnabled(false);
+  }, [selectedModelConfig.web_search, webSearchEnabled]);
+
+  // Defensive: never render image data URLs (base64) inside execution-details prompt view.
+  const sanitizeExecutionPromptContent = (raw: unknown): string => {
+    const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+    if (!s.includes('data:image/')) return s;
+    let out = '';
+    let idx = 0;
+    let imgN = 0;
+    while (true) {
+      const start = s.indexOf('data:image/', idx);
+      if (start === -1) {
+        out += s.slice(idx);
+        break;
+      }
+      out += s.slice(idx, start);
+      // Find end at first whitespace or quote (data URL itself won't contain quotes/spaces)
+      let end = start;
+      while (end < s.length) {
+        const ch = s[end];
+        if (ch === ' ' || ch === '\n' || ch === '\t' || ch === '\'' || ch === '"') break;
+        end++;
+      }
+      const dataUrl = s.slice(start, end);
+      const header = dataUrl.split(',', 1)[0];
+      const mime = header.startsWith('data:') ? header.slice(5).split(';', 1)[0] : '';
+      const ext =
+        mime === 'image/jpeg'
+          ? 'jpg'
+          : mime === 'image/png'
+            ? 'png'
+            : mime === 'image/webp'
+              ? 'webp'
+              : mime === 'image/gif'
+                ? 'gif'
+                : 'bin';
+      imgN += 1;
+      out += `[Image: image-${imgN}.${ext}]`;
+      idx = end;
+    }
+    return out;
+  };
+
+  const normalizeAssistantMarkdown = (raw: unknown): string => {
+    const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+    if (!s) return '';
+    let out = s;
+    // Convert HTML anchors to markdown links so they render/click consistently.
+    out = out.replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href: string, text: string) => {
+      const label = String(text || '').replace(/<[^>]+>/g, '').trim() || href;
+      return `[${label}](${href})`;
+    });
+    // Normalize line breaks around converted links.
+    return out.replace(/\n{3,}/g, '\n\n');
+  };
+
+  const copyExecutionSection = (text: string, sectionKey: string) => {
+    navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedSection(sectionKey);
+        setTimeout(() => setCopiedSection(null), 2000);
+      },
+      () => { }
+    );
+  };
+
+  const copyMessageContent = (content: string, messageKey: string) => {
+    const text = typeof content === 'string' ? content : '';
+    navigator.clipboard.writeText(text).then(
+      () => {
+        setCopiedMessageId(messageKey);
+        setTimeout(() => setCopiedMessageId(null), 2000);
+      },
+      () => { }
+    );
+  };
+
+  const codeBlockCopyKey = (codeString: string) =>
+    `code-${codeString.slice(0, 40)}`;
+
+  const copyCodeBlock = (codeString: string) => {
+    navigator.clipboard.writeText(codeString).then(() => {
+      setCopiedCodeBlockKey(codeBlockCopyKey(codeString));
+      setTimeout(() => setCopiedCodeBlockKey(null), 2000);
+    });
+  };
+
+  const handleStreamEvent = (event: any) => {
+    if (!event || typeof event !== 'object') return;
+
+    if (event.type === 'phase') {
+      const p = (event.phase || '').toString().trim().toLowerCase();
+      if (p === 'planning' || p === 'delegating' || p === 'running' || p === 'finalizing') {
+        setStreamPhase(p as StreamPhase);
+      }
+      return;
+    }
+
+    if (event.type === 'tool_started') {
+      const key = String(event.tool_call_id || `${event.name || 'tool'}-${Date.now()}`);
+      const phase = (event.phase || 'running').toString().toLowerCase();
+      const mode = event.mode ? String(event.mode) : undefined;
+      const name = String(event.name || 'tool');
+      setStreamTools((prev) => {
+        const idx = prev.findIndex((t) => t.key === key);
+        const nextItem: StreamToolRun = {
+          key,
+          name,
+          phase,
+          mode,
+          status: 'running',
+          startedAtMs: Date.now(),
+        };
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = { ...updated[idx], ...nextItem };
+          return updated;
+        }
+        return [...prev, nextItem];
+      });
+      return;
+    }
+
+    if (event.type === 'tool_completed') {
+      const key = String(event.tool_call_id || event.name || `tool-${Date.now()}`);
+      const phase = (event.phase || 'running').toString().toLowerCase();
+      const mode = event.mode ? String(event.mode) : undefined;
+      const name = String(event.name || 'tool');
+      const status = String(event.status || 'completed').toLowerCase() === 'error' ? 'error' : 'completed';
+      const durationMs = Number(event.duration_ms || 0);
+      setStreamTools((prev) => {
+        const idx = prev.findIndex((t) => t.key === key);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = {
+            ...updated[idx],
+            phase,
+            mode,
+            name,
+            status,
+            durationMs,
+          };
+          return updated;
+        }
+        return [
+          ...prev,
+          {
+            key,
+            name,
+            phase,
+            mode,
+            status,
+            startedAtMs: Date.now(),
+            durationMs,
+          },
+        ];
+      });
+    }
+  };
+
+  type ExportMessage = {
+    id: number;
+    role: string;
+    content: string;
+    created_at: string;
+    attachments?: Array<{ id: number; mime_type: string; full_url: string; thumbnail_url?: string; file_name?: string }>;
+    model_id?: string;
+    execution_details?: any;
+    sql_queries?: string[];
+    chart_svgs?: string[];
+  };
+
+  const extractCodeBlocks = (content: string): Array<{ language: string; code: string }> => {
+    const blocks: Array<{ language: string; code: string }> = [];
+    const re = /```(\w+)?\n([\s\S]*?)```/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      blocks.push({
+        language: (m[1] || '').trim().toLowerCase(),
+        code: (m[2] || '').trim(),
+      });
+    }
+    return blocks;
+  };
+
+  const renderVegaSpecToSvg = async (spec: any): Promise<string | null> => {
+    const vegaEmbed = (await import('vega-embed')).default;
+    const container = document.createElement('div');
+    container.style.position = 'fixed';
+    container.style.left = '-99999px';
+    container.style.top = '0';
+    container.style.width = '900px';
+    container.style.height = '500px';
+    container.style.opacity = '0';
+    document.body.appendChild(container);
+    try {
+      await vegaEmbed(container, spec, {
+        actions: false,
+        renderer: 'svg',
+        defaultStyle: false,
+      });
+      const svg = container.querySelector('svg');
+      return svg ? svg.outerHTML : null;
+    } catch {
+      return null;
+    } finally {
+      container.remove();
+    }
+  };
+
+  const fetchConversationForExport = async (convId: number): Promise<{ conversationTitle: string; messages: ExportMessage[] }> => {
+    const [convRes, msgRes] = await Promise.all([
+      fetch(`${apiBaseUrl}/api/conversations`),
+      fetch(`${apiBaseUrl}/api/conversations/${convId}/messages`),
+    ]);
+    if (!msgRes.ok) throw new Error(`Failed to load conversation messages (${msgRes.status})`);
+    const msgs = await msgRes.json();
+    let title = `conversation-${convId}`;
+    if (convRes.ok) {
+      const conversations = await convRes.json();
+      const found = (Array.isArray(conversations) ? conversations : []).find((c: any) => c.id === convId);
+      if (found?.title) title = String(found.title);
+    }
+
+    const out: ExportMessage[] = (msgs as any[]).map((m) => ({
+        id: Number(m.id),
+        role: String(m.role),
+        content: String(m.content || ''),
+        created_at: String(m.created_at || ''),
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
+        model_id: m.model_id,
+      }));
+    await Promise.all(
+      out.map(async (item) => {
+        if (item.role !== 'assistant') return;
+        try {
+          const detailsRes = await fetch(`${apiBaseUrl}/api/conversations/${convId}/messages/${item.id}/execution-details`);
+          if (detailsRes.ok) {
+            item.execution_details = await detailsRes.json();
+          }
+        } catch {
+          // Optional details; ignore individual failures.
+        }
+      })
+    );
+    return { conversationTitle: title, messages: out };
+  };
+
+  const collectVegaLikeSpecs = (value: unknown, sink: any[] = []): any[] => {
+    if (!value) return sink;
+    if (Array.isArray(value)) {
+      for (const item of value) collectVegaLikeSpecs(item, sink);
+      return sink;
+    }
+    if (typeof value === 'string') {
+      const raw = value.trim();
+      if (!raw) return sink;
+      try {
+        collectVegaLikeSpecs(JSON.parse(raw), sink);
+      } catch {
+        // Not JSON content.
+      }
+      return sink;
+    }
+    if (typeof value === 'object') {
+      const obj = value as Record<string, unknown>;
+      const schema = typeof obj.$schema === 'string' ? obj.$schema : '';
+      if (schema.includes('vega-lite')) sink.push(obj);
+      for (const v of Object.values(obj)) {
+        collectVegaLikeSpecs(v, sink);
+      }
+    }
+    return sink;
+  };
+
+  const enrichMessagesWithSqlAndCharts = async (messagesToExport: ExportMessage[]): Promise<ExportMessage[]> => {
+    const enriched: ExportMessage[] = [];
+    for (const msg of messagesToExport) {
+      const blocks = extractCodeBlocks(msg.content || '');
+      const sqlQueries = blocks
+        .filter((b) => b.language === 'sql' || /^\s*(select|with)\s/i.test(b.code))
+        .map((b) => b.code);
+      const tc = Array.isArray(msg.execution_details?.tool_calls) ? msg.execution_details.tool_calls : [];
+      for (const call of tc) {
+        const toolName = String(call?.name || '').toLowerCase();
+        const args = call?.args && typeof call.args === 'object' ? call.args : {};
+        const sqlFromArgs = (args as any).sql_query || (args as any).sql || (args as any).query;
+        if (
+          toolName.includes('sql') &&
+          typeof sqlFromArgs === 'string' &&
+          sqlFromArgs.trim()
+        ) {
+          sqlQueries.push(sqlFromArgs.trim());
+        }
+      }
+      const dedupSql = Array.from(new Set(sqlQueries));
+      const chartSvgs: string[] = [];
+      const vegaSpecs: any[] = [];
+      for (const b of blocks) {
+        if (!b.code) continue;
+        try {
+          const parsed = JSON.parse(b.code);
+          collectVegaLikeSpecs(parsed, vegaSpecs);
+        } catch {
+          // Not JSON/vega-lite.
+        }
+      }
+      collectVegaLikeSpecs(msg.execution_details?.raw_response, vegaSpecs);
+      collectVegaLikeSpecs(msg.execution_details?.tool_calls, vegaSpecs);
+      const dedupSpecs = Array.from(new Set(vegaSpecs.map((s) => JSON.stringify(s)))).map((s) => JSON.parse(s));
+      for (const spec of dedupSpecs) {
+        const svg = await renderVegaSpecToSvg(spec);
+        if (svg) chartSvgs.push(svg);
+      }
+      enriched.push({
+        ...msg,
+        sql_queries: dedupSql,
+        chart_svgs: chartSvgs,
+      });
+    }
+    return enriched;
+  };
+
+  const buildHtmlForPdf = (title: string, conversationIdValue: number, exportMessages: ExportMessage[]): string => {
+    const stripVegaCodeBlocks = (content: string): string => {
+      const withoutVega = (content || '').replace(/```(\w+)?\n([\s\S]*?)```/g, (full, language, code) => {
+        const lang = String(language || '').trim().toLowerCase();
+        if (lang === 'vega' || lang === 'vega-lite') return '';
+        try {
+          const parsed = JSON.parse(String(code || '').trim());
+          const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
+          if (schema.includes('vega-lite')) return '';
+        } catch {
+          // Not JSON or not a Vega-Lite spec.
+        }
+        return full;
+      });
+      return withoutVega.replace(/\n{3,}/g, '\n\n').trim();
+    };
+    const esc = (s: string) =>
+      String(s || '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;');
+    const sections = exportMessages.map((msg) => {
+      const contentForPdf = stripVegaCodeBlocks(msg.content || '');
+      const charts = (msg.chart_svgs || []).map((svg, i) => `<div class="chart-wrap"><div class="label">Chart ${i + 1}</div>${svg}</div>`).join('');
+      const sqlBlocks = (msg.sql_queries || []).map((q) => `<pre class="code"><code>${esc(q)}</code></pre>`).join('');
+      const traceRows = Array.isArray(msg.execution_details?.prompt_messages)
+        ? msg.execution_details.prompt_messages.map((p: any, i: number) => {
+          const preview = String(p?.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+          return `<tr><td>${i + 1}</td><td>${esc(String(p?.role ?? ''))}</td><td>${esc(preview)}</td></tr>`;
+        }).join('')
+        : '';
+      const traceTable = traceRows
+        ? `<h4>Execution Trace</h4><table><thead><tr><th>#</th><th>Role</th><th>Content Preview</th></tr></thead><tbody>${traceRows}</tbody></table>`
+        : '';
+      const tcRows = Array.isArray(msg.execution_details?.tool_calls)
+        ? msg.execution_details.tool_calls.map((r: any) => `<tr><td>${esc(String(r.sequence ?? ''))}</td><td>${esc(String(r.name ?? ''))}</td><td>${esc(String(r.invoked_at ?? ''))}</td><td>${esc(String(r.duration_ms ?? ''))}</td></tr>`).join('')
+        : '';
+      const tcTable = tcRows
+        ? `<h4>Tool-Call Audit</h4><table><thead><tr><th>#</th><th>Tool</th><th>Invoked At</th><th>Duration (ms)</th></tr></thead><tbody>${tcRows}</tbody></table>`
+        : '';
+      return `
+        <section>
+          <h3>${esc(msg.role.toUpperCase())} <span class="muted">${esc(msg.created_at || '')}</span></h3>
+          <pre class="content">${esc(contentForPdf)}</pre>
+          ${sqlBlocks ? `<h4>SQL Queries</h4>${sqlBlocks}` : ''}
+          ${charts ? `<h4>Visualizations</h4>${charts}` : ''}
+          ${traceTable}
+          ${tcTable}
+        </section>
+      `;
+    }).join('');
+    return `<!doctype html><html><head><meta charset="utf-8"/><title>${esc(title)}</title>
+      <style>
+        body{font-family:Arial,sans-serif;padding:24px;color:#111;line-height:1.45}
+        h1,h2,h3,h4{margin:0 0 8px 0} section{border:1px solid #ddd;border-radius:8px;padding:12px;margin:0 0 14px 0;break-inside:avoid}
+        .muted{color:#666;font-size:12px;font-weight:normal;margin-left:8px}
+        .content{white-space:pre-wrap;background:#fafafa;border:1px solid #eee;padding:8px;border-radius:6px}
+        .code{background:#f6f8fa;border:1px solid #e5e7eb;padding:8px;border-radius:6px;overflow:auto}
+        table{width:100%;border-collapse:collapse;font-size:12px}
+        th,td{border:1px solid #ddd;padding:6px;text-align:left;vertical-align:top}
+        .chart-wrap{border:1px solid #eee;padding:8px;border-radius:6px;margin:8px 0;overflow:auto}
+        .label{font-size:12px;color:#666;margin-bottom:6px}
+      </style>
+    </head><body>
+      <h1>Conversation Export</h1>
+      <p><strong>Title:</strong> ${esc(title)}<br/><strong>Conversation ID:</strong> ${conversationIdValue}<br/><strong>Exported At:</strong> ${new Date().toISOString()}</p>
+      ${sections}
+    </body></html>`;
+  };
+
+  const handleExportConversation = async () => {
+    if (!currentConversationId || isExporting) return;
+    setIsExporting(true);
+    setError(null);
+    try {
+      const { conversationTitle, messages: rawMessages } = await fetchConversationForExport(currentConversationId);
+      const exportMessages = await enrichMessagesWithSqlAndCharts(rawMessages);
+      const html = buildHtmlForPdf(conversationTitle, currentConversationId, exportMessages);
+      const win = window.open('', '_blank');
+      if (!win) throw new Error('Popup blocked. Allow popups to export PDF.');
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+      win.focus();
+      setTimeout(() => {
+        win.print();
+      }, 350);
+    } catch (e: any) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+
+
+  // --- SQL Sandbox: edit → execute → stream analysis as new message ---
+  const handleSandboxRun = async (editedSql: string) => {
+    if (!currentConversationId) return;
+
+    // Step 1: Execute the edited SQL
+    let results: { columns: string[]; data: Record<string, unknown>[] };
+    try {
+      const execResp = await fetch(`${apiBaseUrl}/api/sql/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: editedSql, conversation_id: currentConversationId }),
+      });
+      if (!execResp.ok) {
+        const err = await execResp.json().catch(() => ({ detail: execResp.statusText }));
+        // Show error as ephemeral assistant message
+        setMessages(prev => [...prev, {
+          id: `sandbox-err-${Date.now()}`,
+          role: 'assistant' as const,
+          content: `⚠️ **SQL Sandbox Error:** ${err.detail || 'Execution failed'}`,
+          createdAt: new Date(),
+        }]);
+        return;
+      }
+      const result = await execResp.json();
+      if (result.status === 'error') {
+        setMessages(prev => [...prev, {
+          id: `sandbox-err-${Date.now()}`,
+          role: 'assistant' as const,
+          content: `⚠️ **SQL Sandbox Error:** ${result.message || 'SQL execution error'}`,
+          createdAt: new Date(),
+        }]);
+        return;
+      }
+      results = { columns: result.columns || [], data: result.data || [] };
+    } catch (e: any) {
+      setMessages(prev => [...prev, {
+        id: `sandbox-err-${Date.now()}`,
+        role: 'assistant' as const,
+        content: `⚠️ **SQL Sandbox Error:** ${e.message || 'Network error'}`,
+        createdAt: new Date(),
+      }]);
+      return;
+    }
+
+    // Step 2: Build the message content with a JSON marker for the paginated table
+    const tableJson = JSON.stringify({ _sandboxTable: true, columns: results.columns, data: results.data });
+
+    const preamble = `## 📝 SQL Sandbox — Edited Query\n\n\`\`\`sql\n${editedSql}\n\`\`\`\n\n### Results (${results.data.length} rows)\n\n\`\`\`json\n${tableJson}\n\`\`\`\n\n### Analysis\n\n`;
+
+    // Step 3: Create the new assistant message
+    const sandboxMsgId = `sandbox-${Date.now()}`;
+    setMessages(prev => [...prev, {
+      id: sandboxMsgId,
+      role: 'assistant' as const,
+      content: preamble,
+      createdAt: new Date(),
+    }]);
+
+    // Step 4: Stream LLM analysis into the message
+    const userMsgs = (messages || []).filter((m: any) => m.role === 'user');
+    const originalQuestion = userMsgs.length > 0 ? userMsgs[userMsgs.length - 1].content : '';
+
+    try {
+      const resp = await fetch(`${apiBaseUrl}/api/sql/reanalyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sql: editedSql,
+          results,
+          conversation_id: currentConversationId,
+          original_question: originalQuestion,
+        }),
+      });
+      if (resp.ok && resp.body) {
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let analysis = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          analysis += decoder.decode(value);
+          const fullContent = preamble + analysis;
+          setMessages(prev => {
+            const idx = prev.findIndex(m => m.id === sandboxMsgId);
+            if (idx >= 0) {
+              const updated = [...prev];
+              updated[idx] = { ...updated[idx], content: fullContent };
+              return updated;
+            }
+            return prev;
+          });
+        }
+      }
+    } catch { /* non-fatal: results are already shown */ }
+
+    // Step 5: Refresh messages to pick up the persisted DB copy
+    await loadMessages(currentConversationId, { keepStreamedAssistantIfMissing: true });
+  };
+
+  // Input change handler
+  const onInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    setInputValue(e.target.value);
+  };
+
+  const addAttachmentsFromFiles = (files: File[]) => {
+    const toAdd = files.filter(
+      (f) => ALLOWED_IMAGE_TYPES.includes(f.type) || f.type === PDF_MIME
+    );
+    if (toAdd.length === 0) return;
+    const readers = toAdd.map((file) =>
+      new Promise<AttachmentItem>((resolve) => {
+        const r = new FileReader();
+        r.onload = () => {
+          const dataUrl = r.result as string;
+          const isPdf = file.type === PDF_MIME;
+          resolve({
+            id: `${isPdf ? 'file' : 'img'}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+            type: isPdf ? 'file' : 'image',
+            dataUrl,
+            mimeType: file.type,
+            fileName: isPdf ? (file.name || 'document.pdf') : undefined,
+          });
+        };
+        r.readAsDataURL(file);
+      })
+    );
+    Promise.all(readers).then((results) => {
+      setAttachments((prev) => {
+        const seenUrls = new Set(prev.map((a) => a.dataUrl));
+        let next = [...prev];
+        for (const item of results) {
+          if (next.length >= MAX_ATTACHMENTS) break;
+          if (seenUrls.has(item.dataUrl)) continue;
+          seenUrls.add(item.dataUrl);
+          next.push(item);
+        }
+        return next;
+      });
+    });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file && ALLOWED_IMAGE_TYPES.includes(file.type)) files.push(file);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      addAttachmentsFromFiles(files);
+    }
+  };
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const toAdd = Array.from(files).filter(
+      (f) => ALLOWED_IMAGE_TYPES.includes(f.type) || f.type === PDF_MIME
+    );
+    addAttachmentsFromFiles(toAdd);
+    e.target.value = '';
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  // Dedicated clear when switching to New Chat - ensures messages reset even if load effect has edge cases.
+  useEffect(() => {
+    if (conversationId === null) {
+      setMessages([]);
+      setCurrentConversationId(null);
+      setError(null);
+      setAttachments([]);
+      setPendingApproval(null);
+      pendingApprovalConversationIdRef.current = null;
+      setExecutionDetailsMessageId(null);
+    }
+  }, [conversationId]);
+
+  // Load messages when conversationId changes (but only if not currently sending a message).
+  // Note: We intentionally omit apiBaseUrl from deps and use apiBaseUrlRef instead.
+  // When ApiConfigProvider's refreshSettings() updates apiBaseUrl, that would otherwise
+  // re-run this effect and race with an in-flight loadMessages, causing "reload" flicker.
+  useEffect(() => {
+    const abortController = new AbortController();
+    const signal = abortController.signal;
+
+    // Skip reload if this is a conversation we just created
+    if (conversationId === justCreatedConversationId.current) {
+      justCreatedConversationId.current = null; // Clear the flag
+      setCurrentConversationId(conversationId);
+      return;
+    }
+
+    // New Chat: conversationId is null — reset right panel to empty state so user can start fresh
+    if (conversationId === null) {
+      setCurrentConversationId(null);
+      setMessages([]);
+      setError(null);
+      setAttachments([]);
+      setPendingApproval(null);
+      pendingApprovalConversationIdRef.current = null;
+      setExecutionDetailsMessageId(null); // Close execution details modal
+      return;
+    }
+
+    // Only reload if conversationId actually changed from outside (user selected different conversation)
+    // and we're not in the middle of sending a message. Do not clear pending approval if we're
+    // switching TO the conversation that has the pending approval (avoids race with onConversationCreated).
+    if (conversationId !== currentConversationId && !isSendingMessage.current) {
+      setCurrentConversationId(conversationId);
+      const switchingToConvWithPending = pendingApprovalConversationIdRef.current != null && pendingApprovalConversationIdRef.current === conversationId;
+      if (!switchingToConvWithPending) {
+        setPendingApproval(null);
+        pendingApprovalConversationIdRef.current = null;
+      }
+      loadMessages(conversationId, { signal });
+    } else if (conversationId === currentConversationId && conversationId !== null && messages.length === 0 && !isSendingMessage.current) {
+      // If conversationId matches but we have no messages, load them (initial load)
+      loadMessages(conversationId, { signal });
+    }
+
+    return () => abortController.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- apiBaseUrl omitted intentionally; loadMessages uses apiBaseUrlRef
+  }, [conversationId]);
+
+  // Close execution details modal on Escape
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && executionDetailsMessageId != null) {
+        setExecutionDetailsMessageId(null);
+      }
+      if (e.key === 'Escape' && activeImage != null) {
+        setActiveImage(null);
+      }
+      if (e.key === 'Escape' && activePdf != null) {
+        setActivePdf(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [executionDetailsMessageId, activeImage, activePdf]);
+
+  // Fetch execution details when user opens modal (clicks icon on assistant message).
+  // Use conversationId (prop from URL) rather than currentConversationId so we fetch even when
+  // internal state hasn't synced yet (e.g. after remount).
+  useEffect(() => {
+    if (executionDetailsMessageId == null || conversationId == null) {
+      setExecutionDetailsData(null);
+      setExecutionDetailsError(null);
+      setExecutionDetailsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setExecutionDetailsLoading(true);
+    setExecutionDetailsError(null);
+    fetch(
+      `${apiBaseUrl}/api/conversations/${conversationId}/messages/${executionDetailsMessageId}/execution-details`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.ok) {
+          if (res.status === 404) return { _noDetails: true };
+          throw new Error(res.statusText || 'Failed to load execution details');
+        }
+        return res.json();
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setExecutionDetailsLoading(false);
+        if (data && (data as any)._noDetails) {
+          setExecutionDetailsData(null);
+          setExecutionDetailsError('Execution details were not recorded for this message. This can happen for older messages or when metadata was not saved.');
+          return;
+        }
+        setExecutionDetailsData(data as any);
+        setExecutionDetailsError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setExecutionDetailsLoading(false);
+          setExecutionDetailsError(err instanceof Error ? err.message : 'Failed to load execution details');
+          setExecutionDetailsData(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [executionDetailsMessageId, conversationId, apiBaseUrl]);
+
+  // Render Mermaid graph when execution details include graph_mermaid
+  useEffect(() => {
+    const mermaidSrc = executionDetailsData?.graph_mermaid;
+    const container = graphMermaidRef.current;
+    if (!mermaidSrc || !container) return;
+    try {
+      container.textContent = mermaidSrc;
+      container.classList.add('mermaid');
+      const run = async () => {
+        try {
+          const mermaid = (await import('mermaid')).default;
+          mermaid.initialize({ startOnLoad: false });
+          // @ts-ignore - suppressErrors is a valid runtime option
+          await mermaid.run({ nodes: [container], suppressErrors: true });
+        } catch {
+          container.classList.remove('mermaid');
+          container.innerHTML = '';
+          const pre = document.createElement('pre');
+          pre.className = 'text-xs text-gray-500 dark:text-gray-400 p-2';
+          pre.textContent = 'Could not render graph.';
+          container.appendChild(pre);
+        }
+      };
+      run();
+    } catch {
+      container.textContent = 'Could not render graph.';
+    }
+    return () => {
+      container.textContent = '';
+      container.classList.remove('mermaid');
+      container.innerHTML = '';
+    };
+  }, [executionDetailsData?.graph_mermaid, executionDetailsMessageId]);
+
+  const loadMessages = async (
+    convId: number | null,
+    options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }
+  ) => {
+    if (!convId) {
+      setMessages([]);
+      setError(null);
+      return;
+    }
+
+    setMessagesLoading(true);
+    try {
+      setError(null);
+      const base = apiBaseUrlRef.current;
+      const response = await fetch(`${base}/api/conversations/${convId}/messages`, {
+        signal: options?.signal,
+      });
+      if (options?.signal?.aborted) return;
+      if (response.ok) {
+        const dbMessages = await response.json();
+        if (options?.signal?.aborted) return;
+        const formattedMessages = dbMessages.map((msg: any) => ({
+          id: `db-${msg.id}`,
+          role: msg.role,
+          content: msg.content,
+          createdAt: msg.created_at ? new Date(msg.created_at) : new Date(),
+          attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+          model_id: msg.model_id ?? undefined,
+        }));
+        if (options?.keepStreamedAssistantIfMissing) {
+          setMessages((prev) => {
+            if (formattedMessages.length >= prev.length) return formattedMessages;
+            const last = prev[prev.length - 1];
+            if (
+              last?.role === 'assistant' &&
+              last?.content != null &&
+              String(last.content).trim() !== '' &&
+              prev.length === formattedMessages.length + 1
+            ) {
+              return [...formattedMessages, last];
+            }
+            return formattedMessages;
+          });
+        } else {
+          setMessages(formattedMessages);
+        }
+      } else {
+        setError(new Error(`Failed to load messages (${response.status})`));
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      console.error("Error loading messages:", err);
+      setError(err instanceof Error ? err : new Error("Failed to load messages"));
+    } finally {
+      setMessagesLoading(false);
+    }
+  };
+
+  // Form submission handler
+  const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const message = inputValue.trim();
+    const hasAttachments = attachments.length > 0;
+
+    if ((!message && !hasAttachments) || isLoading) {
+      return;
+    }
+
+    console.log("Form submitted with message:", message, "attachments:", attachments.length);
+    console.log("Current messages count:", messages.length);
+
+    // Clear local input and attached files immediately
+    setInputValue('');
+    const attachmentsToSend = [...attachments];
+    setAttachments([]);
+
+    // Always use manual API call to ensure it goes to the correct backend
+    console.log("Using manual API call to", apiBaseUrl + "/api/chat");
+    setIsLoading(true);
+    setError(null);
+    isSendingMessage.current = true; // Mark that we're sending a message
+
+    let activeConversationId: number | null = currentConversationId;
+    const startedWithoutConversation = !activeConversationId;
+
+    try {
+      // If no conversation exists, create one first
+      if (!activeConversationId) {
+        const convResponse = await fetch(`${apiBaseUrl}/api/conversations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            title: 'New Conversation',
+            user_name: 'User',
+          }),
+        });
+
+        if (convResponse.ok) {
+          const newConv = await convResponse.json();
+          activeConversationId = newConv.id as number;
+          setCurrentConversationId(activeConversationId);
+          // Mark this as a conversation we just created to prevent immediate reload
+          justCreatedConversationId.current = activeConversationId;
+        } else {
+          throw new Error('Failed to create conversation');
+        }
+      }
+
+      // At this point, activeConversationId should be set
+      if (!activeConversationId) {
+        throw new Error('No conversation ID available');
+      }
+
+      // TypeScript guard: activeConversationId is now definitely a number
+      const convId: number = activeConversationId;
+      const shouldRefreshConversationsSoon =
+        startedWithoutConversation || justCreatedConversationId.current === convId;
+
+      // Deduplicate by dataUrl so we never send or show the same file twice
+      const seenDataUrls = new Set<string>();
+      const imagesToSend = attachmentsToSend
+        .filter((a) => a.type === 'image' && !seenDataUrls.has(a.dataUrl) && (seenDataUrls.add(a.dataUrl), true));
+      seenDataUrls.clear();
+      const filesToSend = attachmentsToSend
+        .filter((a) => a.type === 'file' && !seenDataUrls.has(a.dataUrl) && (seenDataUrls.add(a.dataUrl), true));
+      const uniqueAttachments = [...imagesToSend, ...filesToSend];
+      // Add user message to UI immediately using functional update
+      const userMessage = {
+        id: `user-${Date.now()}`,
+        role: 'user' as const,
+        content: message || (uniqueAttachments.length > 0 ? '[Attachment(s)]' : ''),
+        createdAt: new Date(),
+        // optimistic attachments, will be replaced on loadMessages()
+        attachments: uniqueAttachments.map((a) =>
+          a.type === 'image'
+            ? { id: a.id, mime_type: a.mimeType, thumbnail_url: a.dataUrl, full_url: a.dataUrl, _optimistic: true }
+            : { id: a.id, mime_type: PDF_MIME, full_url: a.dataUrl, file_name: a.fileName || 'document.pdf', _optimistic: true }
+        ),
+      };
+
+      // Get current messages for API request
+      const currentMessages = messages || [];
+
+      // Add user message to UI immediately
+      setMessages((prev) => [...prev, userMessage]);
+
+      // Build last user message: text + optional images + optional files
+      const lastUserMessage: {
+        role: string;
+        content: string;
+        images?: Array<{ data_url: string }>;
+        files?: Array<{ data_url: string; file_name: string }>;
+      } = { role: 'user', content: message || '' };
+      if (imagesToSend.length > 0) {
+        lastUserMessage.images = imagesToSend.map((img) => ({ data_url: img.dataUrl }));
+      }
+      if (filesToSend.length > 0) {
+        lastUserMessage.files = filesToSend.map((f) => ({
+          data_url: f.dataUrl,
+          file_name: f.fileName || 'document.pdf',
+        }));
+      }
+      // lastUserMessage.files/images are already deduplicated by dataUrl via imagesToSend/filesToSend
+
+      // Send message with conversation ID
+      const response = await fetch(`${apiBaseUrl}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          conversation_id: convId,
+          messages: [
+            ...currentMessages.map((m: any) => ({
+              role: m.role,
+              content: m.content,
+            })),
+            lastUserMessage,
+          ],
+          web_search_enabled: webSearchEnabled,
+          model_id: selectedModelId,
+        }),
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error("API Error:", response.status, errorText);
+        throw new Error(`HTTP error! status: ${response.status}, message: ${errorText.substring(0, 200)}`);
+      }
+
+      // Handle streaming response
+      const reader = response.body?.getReader();
+      const decoder = new TextDecoder();
+
+      if (reader) {
+        let assistantMessage = "";
+        const assistantMessageId = `assistant-${Date.now()}`;
+        let streamBuffer = '';
+        setStreamPhase('planning');
+        setStreamTools([]);
+        // Create initial assistant message (include model_id so UI can show it before loadMessages)
+        const initialAssistantMessage = {
+          id: assistantMessageId,
+          role: 'assistant' as const,
+          content: "",
+          createdAt: new Date(),
+          model_id: selectedModelId,
+        };
+
+        // Add empty assistant message using functional update to ensure we have the user message
+        setMessages((prev) => [...prev, initialAssistantMessage]);
+
+        let didSetPendingApproval = false;
+        const applyAssistantText = (text: string) => {
+          setMessages((prev: any[]) => {
+            const assistantIndex = prev.findIndex((msg: any) => msg.id === assistantMessageId);
+            if (assistantIndex >= 0) {
+              const updated = [...prev];
+              updated[assistantIndex] = {
+                ...updated[assistantIndex],
+                content: text,
+              };
+              return updated;
+            }
+            return [...prev, {
+              id: assistantMessageId,
+              role: 'assistant' as const,
+              content: text,
+              createdAt: new Date(),
+              model_id: selectedModelId,
+            }];
+          });
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+
+          const chunk = decoder.decode(value);
+          const hasControlFrame =
+            chunk.includes(STREAM_EVENT_PREFIX) ||
+            chunk.includes('"type":"pending_approval"') ||
+            chunk.includes('"type": "pending_approval"') ||
+            streamBuffer.length > 0;
+
+          if (!hasControlFrame) {
+            assistantMessage += chunk;
+            applyAssistantText(assistantMessage);
+            console.log("Received chunk:", chunk);
+            continue;
+          }
+
+          streamBuffer += chunk;
+          const lines = streamBuffer.split('\n');
+          streamBuffer = lines.pop() ?? '';
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) {
+              assistantMessage += '\n';
+              continue;
+            }
+
+            if (line.startsWith(STREAM_EVENT_PREFIX)) {
+              const eventJson = line.slice(STREAM_EVENT_PREFIX.length);
+              try {
+                const evt = JSON.parse(eventJson);
+                handleStreamEvent(evt);
+              } catch {
+                // Ignore malformed progress frames.
+              }
+              continue;
+            }
+
+            if (line.includes('"type":"pending_approval"') || line.includes('"type": "pending_approval"')) {
+              try {
+                const o = JSON.parse(line) as { type?: string; thread_id?: string; conversation_id?: number; payload?: { tool_name?: string; args?: Record<string, unknown>; primary_action_label?: string; secondary_action_label?: string } };
+                if (o?.type === 'pending_approval' && o.thread_id != null && o.conversation_id != null) {
+                  const pendingConvId = Number(o.conversation_id);
+                  pendingApprovalConversationIdRef.current = pendingConvId;
+                  setPendingApproval({
+                    threadId: String(o.thread_id),
+                    conversationId: pendingConvId,
+                    toolName: o.payload?.tool_name ?? '',
+                    args: o.payload?.args ?? {},
+                    primaryLabel: o.payload?.primary_action_label ?? 'Approve',
+                    secondaryLabel: o.payload?.secondary_action_label ?? 'Reject',
+                  });
+                  didSetPendingApproval = true;
+                  if (!assistantMessage.trim()) {
+                    assistantMessage = 'Awaiting your approval for the suggested action below.';
+                  }
+                  continue;
+                }
+              } catch {
+                // Fall through and treat as normal text.
+              }
+            }
+
+            assistantMessage += rawLine + '\n';
+          }
+          applyAssistantText(assistantMessage.trimEnd());
+
+          console.log("Received chunk:", chunk);
+        }
+        // Handle any trailing buffer content (plain text or final event frame)
+        if (streamBuffer.trim().startsWith(STREAM_EVENT_PREFIX)) {
+          const eventJson = streamBuffer.trim().slice(STREAM_EVENT_PREFIX.length);
+          try {
+            const evt = JSON.parse(eventJson);
+            handleStreamEvent(evt);
+          } catch { }
+        } else if (streamBuffer.trim()) {
+          assistantMessage += streamBuffer;
+          applyAssistantText(assistantMessage.trimEnd());
+        }
+        console.log("Full response:", assistantMessage);
+        setIsLoading(false);
+        isSendingMessage.current = false; // Mark that we're done sending
+        setStreamPhase(null);
+        setStreamTools([]);
+
+        if (!didSetPendingApproval) {
+          // Refetch messages so the new assistant message gets its DB id (for execution-details icon)
+          await loadMessages(convId, { keepStreamedAssistantIfMissing: true });
+        }
+
+        if (shouldRefreshConversationsSoon) {
+          setTimeout(() => {
+            try {
+              refreshConversations?.();
+            } catch { }
+          }, 2500);
+        }
+
+        if (activeConversationId && activeConversationId !== conversationId) {
+          onConversationCreated(activeConversationId);
+        }
+      } else {
+        console.error("Reader not available");
+        setIsLoading(false);
+        isSendingMessage.current = false;
+        setStreamPhase(null);
+        setStreamTools([]);
+      }
+    } catch (err) {
+      console.error("Error with manual API call:", err);
+      setIsLoading(false);
+      isSendingMessage.current = false;
+      setStreamPhase(null);
+      setStreamTools([]);
+      setError(err instanceof Error ? err : new Error(String(err)));
+
+      // Show error in UI
+      const errorMessage = {
+        id: `error-${Date.now()}`,
+        role: 'assistant' as const,
+        content: `Error: ${err instanceof Error ? err.message : String(err)}`,
+        createdAt: new Date(),
+      };
+      setMessages((prev: any[]) => [...prev, errorMessage]);
+    }
+  };
+
+  // Debug: Log messages and loading state
+  console.log("Current messages:", messages);
+  console.log("Is loading:", isLoading);
+  console.log("Error:", error);
+  console.log("Input value:", inputValue);
+
+  // Custom components for react-markdown
+  const getMarkdownComponents = (currentMessage: any, disableSandboxEdit: boolean = false) => ({
+    a: ({ href, children, ...props }: any) => {
+      if (!href) {
+        return <span {...props}>{children}</span>;
+      }
+      return (
+        <a
+          href={href}
+          {...props}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2 hover:opacity-90"
+        >
+          {children}
+        </a>
+      );
+    },
+    code: ({ node, inline, className, children, ...props }: any) => {
+      const match = /language-(\w+)/.exec(className || '');
+      const language = match ? match[1] : '';
+      const codeString = String(children).replace(/\n$/, '');
+
+      const clipboardSvg = (
+        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+        </svg>
+      );
+
+      // If it's an HTML code block, render in iframe instead of showing code
+      if (language === 'html' && !inline) {
+        const key = codeBlockCopyKey(codeString);
+        return (
+          <div className="relative my-2">
+            <div className="absolute top-2 right-2 z-10">
+              <button
+                type="button"
+                onClick={() => copyCodeBlock(codeString)}
+                className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+                title="Copy to clipboard"
+                aria-label="Copy code"
+              >
+                {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+              </button>
+            </div>
+            <ArtifactRenderer html={codeString} />
+          </div>
+        );
+      }
+
+      // If it's a Vega-Lite spec: try parsing any non-inline code block as JSON; render if $schema contains vega-lite
+      // Also intercept sandbox-table JSON markers for PaginatedTable
+      if (!inline) {
+        try {
+          const parsed = JSON.parse(codeString) as Record<string, unknown>;
+
+          // Sandbox paginated table
+          if (parsed?._sandboxTable === true) {
+            return (
+              <PaginatedTable
+                columns={parsed.columns as string[]}
+                data={parsed.data as Record<string, unknown>[]}
+                pageSize={20}
+              />
+            );
+          }
+
+          const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
+          if (schema.includes('vega-lite')) {
+            const key = codeBlockCopyKey(codeString);
+            return (
+              <div className="relative my-2">
+                <div className="absolute top-2 right-2 z-10">
+                  <button
+                    type="button"
+                    onClick={() => copyCodeBlock(codeString)}
+                    className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+                    title="Copy to clipboard"
+                    aria-label="Copy code"
+                  >
+                    {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+                  </button>
+                </div>
+                <VegaLiteEmbed spec={parsed} />
+              </div>
+            );
+          }
+        } catch {
+          // Not valid JSON or not Vega-Lite; fall through to default code block
+        }
+
+      }
+
+      // Default code block rendering for inline code
+      if (inline) {
+        return (
+          <code className="px-1.5 py-0.5 bg-gray-200 dark:bg-gray-700 rounded text-sm" {...props}>
+            {children}
+          </code>
+        );
+      }
+
+      // SQL Sandbox: enhanced rendering for SQL code blocks
+      // Detect SQL by language tag OR by content heuristic (LLM often omits the tag)
+      const isSqlBlock = !inline && (
+        language === 'sql' ||
+        (!language && /^\s*(SELECT|WITH)\s/i.test(codeString.trim()))
+      );
+      if (isSqlBlock) {
+        return (
+          <SqlSandboxPanel
+            originalSql={codeString}
+            apiBaseUrl={apiBaseUrl}
+            conversationId={currentConversationId}
+            messageId={String(currentMessage?.id ?? '')}
+            messages={messages}
+            onSandboxRun={handleSandboxRun}
+            disableEdit={disableSandboxEdit}
+          />
+        );
+      }
+
+      // Code block rendering (lighter dark gray for SQL/code blocks) with copy button
+      const key = codeBlockCopyKey(codeString);
+      return (
+        <div className="relative my-2">
+          <div className="absolute top-2 right-2 z-10">
+            <button
+              type="button"
+              onClick={() => copyCodeBlock(codeString)}
+              className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+              title="Copy to clipboard"
+              aria-label="Copy code"
+            >
+              {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+            </button>
+          </div>
+          <pre className="bg-gray-700 dark:bg-gray-800 rounded-lg p-4 pr-12 overflow-x-auto my-2">
+            <code className="text-sm text-gray-100" {...props}>
+              {children}
+            </code>
+          </pre>
+        </div>
+      );
+    },
+    p: ({ node, children, ...props }: any) => {
+      // Code blocks (<pre>) cannot be nested inside <p> tags per HTML spec — use div when any descendant is block-level code
+      const hasBlockCodeInAst = node?.children?.some((child: any) =>
+        child.type === 'code' || child.tagName === 'code' || child.tagName === 'pre'
+      );
+
+      const hasPreInRenderedChildren = (elements: React.ReactNode): boolean => {
+        return React.Children.toArray(elements).some((child: any) => {
+          if (!React.isValidElement(child)) return false;
+          if (child.type === 'pre') return true;
+          if (child.type === React.Fragment) return hasPreInRenderedChildren((child.props as { children?: React.ReactNode })?.children);
+          const props = child.props as { className?: string; children?: React.ReactNode };
+          if (typeof props?.className === 'string' && (props.className.includes('bg-gray-700') || props.className.includes('bg-gray-800'))) return true;
+          return hasPreInRenderedChildren(props?.children ?? []);
+        });
+      };
+
+      if (hasBlockCodeInAst || hasPreInRenderedChildren(children)) {
+        return <div className="mb-2 last:mb-0">{children}</div>;
+      }
+      return <p className="mb-2 last:mb-0" {...props}>{children}</p>;
+    },
+    ul: ({ children }: any) => <ul className="list-disc list-inside mb-2 space-y-1">{children}</ul>,
+    ol: ({ children }: any) => <ol className="list-decimal list-inside mb-2 space-y-1">{children}</ol>,
+    li: ({ children }: any) => <li className="ml-4">{children}</li>,
+    h1: ({ children }: any) => <h1 className="text-2xl font-bold mb-2 mt-4 first:mt-0">{children}</h1>,
+    h2: ({ children }: any) => <h2 className="text-xl font-bold mb-2 mt-4 first:mt-0">{children}</h2>,
+    h3: ({ children }: any) => <h3 className="text-lg font-bold mb-2 mt-4 first:mt-0">{children}</h3>,
+    blockquote: ({ children }: any) => (
+      <blockquote className="border-l-4 border-gray-300 dark:border-gray-600 pl-4 italic my-2">
+        {children}
+      </blockquote>
+    ),
+    table: ({ children }: any) => (
+      <div className="my-3 overflow-x-auto">
+        <table className="min-w-full border border-gray-300 dark:border-gray-600 border-collapse text-sm">
+          {children}
+        </table>
+      </div>
+    ),
+    thead: ({ children }: any) => <thead className="bg-gray-100 dark:bg-gray-800">{children}</thead>,
+    tbody: ({ children }: any) => <tbody>{children}</tbody>,
+    tr: ({ children }: any) => (
+      <tr className="border-b border-gray-200 dark:border-gray-700">{children}</tr>
+    ),
+    th: ({ children }: any) => (
+      <th className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-left font-semibold text-gray-900 dark:text-gray-100">
+        {children}
+      </th>
+    ),
+    td: ({ children }: any) => (
+      <td className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-gray-800 dark:text-gray-200">
+        {children}
+      </td>
+    ),
+  });
+
+  return (
+    <div className="h-full w-full flex flex-col bg-app-bg">
+      <div className="px-6 pt-4 pb-2 flex items-center justify-end">
+        <button
+          type="button"
+          onClick={handleExportConversation}
+          disabled={!currentConversationId || isExporting}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-app-text-muted hover:text-app-text hover:bg-app-surface border border-app-border disabled:opacity-50 disabled:cursor-not-allowed"
+          title={currentConversationId ? 'Export conversation as PDF' : 'Select a conversation to export'}
+        >
+          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 16v-8m0 8l-3-3m3 3l3-3M5 20h14" />
+          </svg>
+          <span>{isExporting ? 'Exporting…' : 'Export PDF'}</span>
+        </button>
+      </div>
+
+      {/* Messages area */}
+      <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
+        {messages.length === 0 && messagesLoading && (
+          <div className="space-y-4 animate-pulse">
+            {/* Skeleton: 3 alternating user/assistant message bubbles */}
+            <div className="flex justify-end"><div className="rounded-lg bg-app-accent/20 h-10 w-2/5"></div></div>
+            <div className="flex items-start gap-3">
+              <div className="w-8 h-8 rounded-full bg-app-border/50 flex-shrink-0"></div>
+              <div className="rounded-lg bg-app-border/30 h-16 w-3/5"></div>
+            </div>
+            <div className="flex justify-end"><div className="rounded-lg bg-app-accent/20 h-10 w-1/3"></div></div>
+          </div>
+        )}
+        {messages.length === 0 && !messagesLoading && (
+          <div className="flex items-center justify-center h-full">
+            <p className="text-gray-500 dark:text-gray-400">
+              Start a conversation by typing a message below.
+            </p>
+          </div>
+        )}
+        {messages.map((message, index) => {
+          // Format timestamp in user's local timezone (DB stores UTC; we parse as UTC then display local)
+          const formatMessageTimestamp = (date: Date | string) => {
+            const d = typeof date === 'string' ? new Date(date + (date.includes('Z') ? '' : 'Z')) : date;
+            const now = new Date();
+            const diffMs = now.getTime() - d.getTime();
+            const oneDayMs = 24 * 60 * 60 * 1000;
+            const hours = d.getHours().toString().padStart(2, '0');
+            const minutes = d.getMinutes().toString().padStart(2, '0');
+            const timeStr = `${hours}:${minutes}`;
+            if (diffMs >= oneDayMs) {
+              const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+              const day = d.getDate();
+              const month = monthNames[d.getMonth()];
+              const year = d.getFullYear();
+              const yearStr = year !== now.getFullYear() ? `, ${year}` : '';
+              return `${month} ${day}${yearStr}, ${timeStr}`;
+            }
+            return timeStr;
+          };
+
+          const timestamp = (message as any).createdAt
+            ? formatMessageTimestamp((message as any).createdAt)
+            : formatMessageTimestamp(new Date());
+
+          return (
+            <div
+              key={message.id || `msg-${index}`}
+              className={`flex items-start gap-3 group ${message.role === 'user' ? 'justify-end' : 'justify-start'
+                }`}
+            >
+              {message.role === 'assistant' && (
+                <div className="flex-shrink-0 w-8 h-8 rounded-full bg-app-accent flex items-center justify-center">
+                  <svg
+                    className="w-5 h-5 text-white"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"
+                    />
+                  </svg>
+                </div>
+              )}
+
+              <div className={`flex flex-col max-w-[70%] ${message.role === 'user' ? 'items-end' : 'items-start'
+                }`}>
+                <div className="flex items-center gap-2">
+                  <div
+                    data-message-role={message.role}
+                    className={`rounded-lg px-4 py-3 transition-all duration-200 ease-in-out hover:shadow-md hover:-translate-y-[1px] ${message.role === 'user'
+                      ? 'bg-app-user-bubble-bg text-app-user-bubble-text shadow-[var(--app-user-message-shadow)] border border-[var(--app-user-message-border)]'
+                      : 'bg-app-message-bg text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)]'
+                      }`}
+                  >
+                    {message.role === 'user' ? (
+                      <p className="text-sm whitespace-pre-wrap">{message.content}</p>
+                    ) : (
+                      <div className="text-sm">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]} components={getMarkdownComponents(message)}>
+                          {normalizeAssistantMarkdown(message.content || '')}
+                        </ReactMarkdown>
+                      </div>
+                    )}
+                    {Array.isArray((message as any).attachments) && (message as any).attachments.length > 0 && (
+                      <div className={`mt-3 flex flex-wrap gap-2 ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                        {(message as any).attachments.map((att: any) => {
+                          const isPdf = att.mime_type === 'application/pdf' || !att.thumbnail_url;
+                          const fileName = att.file_name || 'document.pdf';
+                          if (isPdf) {
+                            return (
+                              <button
+                                key={String(att.id ?? att.full_url)}
+                                type="button"
+                                onClick={() => setActivePdf({ url: att.full_url, fileName })}
+                                className="flex items-center gap-2 h-16 px-3 rounded-md border border-white/20 bg-app-surface hover:opacity-90 min-w-[120px]"
+                                aria-label="Open PDF"
+                              >
+                                <svg className="w-8 h-8 flex-shrink-0 text-red-600" fill="currentColor" viewBox="0 0 24 24" aria-hidden>
+                                  <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6zM6 20V4h7v5h5v11H6zm2-6h3v2H8v-2zm0 4h3v2H8v-2zm0-8h1v2H8v-2zm4 8h3v2h-3v-2zm0-4h3v2h-3v-2zm0-4h3v2h-3v-2z" />
+                                </svg>
+                                <span className="text-xs truncate max-w-[100px] text-app-text" title={fileName}>{fileName}</span>
+                              </button>
+                            );
+                          }
+                          const thumbSrc = att.thumbnail_url || att.full_url;
+                          const fullSrc = att.full_url || att.thumbnail_url;
+                          if (!thumbSrc) return null;
+                          return (
+                            <button
+                              key={String(att.id ?? thumbSrc)}
+                              type="button"
+                              onClick={() => setActiveImage({ src: fullSrc, alt: 'Attachment' })}
+                              className="block"
+                              aria-label="Open image"
+                            >
+                              <img
+                                src={thumbSrc}
+                                alt="Attachment thumbnail"
+                                className="h-16 w-auto rounded-md border border-white/20 object-cover hover:opacity-90"
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  {message.role === 'assistant' && typeof message.id === 'string' && message.id.startsWith('db-') && (
+                    <button
+                      type="button"
+                      onClick={() => setExecutionDetailsMessageId(parseInt(message.id.replace('db-', ''), 10))}
+                      className="flex-shrink-0 p-1.5 rounded bg-app-selected-bg text-app-text hover:opacity-90 opacity-0 group-hover:opacity-100 transition-opacity duration-200"
+                      title="View execution details"
+                      aria-label="View execution details"
+                    >
+                      <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01" />
+                      </svg>
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 mt-1 px-1">
+                  <button
+                    type="button"
+                    onClick={() => copyMessageContent(message.content ?? '', String(message.id ?? 'msg-' + index))}
+                    className="p-1.5 rounded text-app-text-muted hover:text-app-text hover:bg-app-surface transition-all duration-200 opacity-0 group-hover:opacity-100"
+                    title="Copy to clipboard"
+                    aria-label="Copy message"
+                  >
+                    {copiedMessageId === String(message.id ?? 'msg-' + index) ? (
+                      <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
+                    ) : (
+                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+                      </svg>
+                    )}
+                  </button>
+                  <span className="text-xs text-app-text-muted">
+                    {timestamp}
+                  </span>
+                  {message.role === 'assistant' && (message as any).model_id && (
+                    <span className="text-xs text-app-text-muted" title="Model used">
+                      Model: {(message as any).model_id}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {message.role === 'user' && (
+                <div className="flex-shrink-0 w-8 h-8 rounded-full bg-app-accent flex items-center justify-center">
+                  <svg
+                    className="w-5 h-5 text-white"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={2}
+                      d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+                    />
+                  </svg>
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {pendingApproval && (pendingApproval.conversationId === currentConversationId || pendingApproval.conversationId === conversationId) && (
+          <div className="flex justify-start mt-2">
+            <div className="rounded-xl border border-amber-500/80 dark:border-amber-500/60 bg-gradient-to-b from-amber-50/90 to-white dark:from-amber-900/25 dark:to-gray-900 shadow-sm px-4 py-4 max-w-[85%] w-full">
+              <p className="text-sm font-semibold text-amber-900 dark:text-amber-100 mb-3">
+                {getFriendlyDraftTitle(pendingApproval.toolName)}
+              </p>
+              {isEmailLikeArgs(pendingApproval.args) ? (
+                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 overflow-hidden mb-4">
+                  <div className="px-3 py-2 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/80">
+                    <div className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-sm">
+                      <span className="text-gray-500 dark:text-gray-400 font-medium">To:</span>
+                      <span className="text-gray-900 dark:text-gray-100 truncate">
+                        {String(pendingApproval.args.to ?? '—')}
+                      </span>
+                      {'subject' in pendingApproval.args && (
+                        <>
+                          <span className="text-gray-500 dark:text-gray-400 font-medium">Subject:</span>
+                          <span className="text-gray-900 dark:text-gray-100 truncate">
+                            {String(pendingApproval.args.subject ?? '—')}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {'body' in pendingApproval.args && pendingApproval.args.body != null && (
+                    <div
+                      className="p-3 text-sm text-gray-800 dark:text-gray-200 max-h-48 overflow-y-auto draft-email-body prose prose-sm dark:prose-invert max-w-none"
+                      dangerouslySetInnerHTML={{
+                        __html: typeof pendingApproval.args.body === 'string'
+                          ? pendingApproval.args.body
+                          : String(pendingApproval.args.body),
+                      }}
+                    />
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 mb-4 max-h-40 overflow-y-auto">
+                  <dl className="text-sm space-y-1.5">
+                    {Object.entries(pendingApproval.args).map(([key, value]) => (
+                      <div key={key} className="grid grid-cols-[minmax(0,8rem)_1fr] gap-2">
+                        <dt className="text-gray-500 dark:text-gray-400 font-medium truncate capitalize">
+                          {key.replace(/_/g, ' ')}:
+                        </dt>
+                        <dd className="text-gray-900 dark:text-gray-100 break-words">
+                          {typeof value === 'string' && value.length > 200
+                            ? `${value.slice(0, 200)}…`
+                            : typeof value === 'object' && value !== null
+                              ? JSON.stringify(value)
+                              : String(value ?? '—')}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={resumeLoading}
+                  onClick={async () => {
+                    if (!pendingApproval) return;
+                    setResumeLoading(true);
+                    setError(null);
+                    try {
+                      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          conversation_id: pendingApproval.conversationId,
+                          thread_id: pendingApproval.threadId,
+                          resume: { approved: true },
+                          model_id: selectedModelId,
+                        }),
+                      });
+                      if (!res.ok) throw new Error(res.statusText || 'Resume failed');
+                      const reader = res.body?.getReader();
+                      const decoder = new TextDecoder();
+                      let extra = '';
+                      if (reader) {
+                        while (true) {
+                          const { done, value } = await reader.read();
+                          if (done) break;
+                          const chunk = decoder.decode(value);
+                          const hasControlFrame =
+                            chunk.includes(STREAM_EVENT_PREFIX) ||
+                            chunk.includes('"type":"pending_approval"') ||
+                            chunk.includes('"type": "pending_approval"') ||
+                            extra.length > 0;
+                          if (!hasControlFrame) {
+                            setMessages((prev: any[]) => {
+                              const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+                              if (lastIdx < 0) return prev;
+                              const u = [...prev];
+                              u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + chunk };
+                              return u;
+                            });
+                            continue;
+                          }
+                          extra += chunk;
+                          const lines = extra.split('\n');
+                          extra = lines.pop() ?? '';
+                          for (const rawLine of lines) {
+                            const line = rawLine.trim();
+                            if (!line) {
+                              setMessages((prev: any[]) => {
+                                const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+                                if (lastIdx < 0) return prev;
+                                const u = [...prev];
+                                u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + '\n' };
+                                return u;
+                              });
+                              continue;
+                            }
+                            if (line.startsWith(STREAM_EVENT_PREFIX)) {
+                              try {
+                                const evt = JSON.parse(line.slice(STREAM_EVENT_PREFIX.length));
+                                handleStreamEvent(evt);
+                              } catch { }
+                              continue;
+                            }
+                            if (line.includes('"type":"pending_approval"') || line.includes('"type": "pending_approval"')) {
+                              try {
+                                const o = JSON.parse(line);
+                                if (o?.type === 'pending_approval') {
+                                  setPendingApproval({
+                                    threadId: String(o.thread_id),
+                                    conversationId: Number(o.conversation_id),
+                                    toolName: o.payload?.tool_name ?? '',
+                                    args: o.payload?.args ?? {},
+                                    primaryLabel: o.payload?.primary_action_label ?? 'Approve',
+                                    secondaryLabel: o.payload?.secondary_action_label ?? 'Reject',
+                                  });
+                                  break;
+                                }
+                              } catch { }
+                              continue;
+                            }
+                            setMessages((prev: any[]) => {
+                              const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+                              if (lastIdx < 0) return prev;
+                              const u = [...prev];
+                              u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + rawLine + '\n' };
+                              return u;
+                            });
+                          }
+                        }
+                        if (extra.trim() && !extra.trim().startsWith(STREAM_EVENT_PREFIX) && !extra.includes('"type":"pending_approval"')) {
+                          const tail = extra;
+                          setMessages((prev: any[]) => {
+                            const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
+                            if (lastIdx < 0) return prev;
+                            const u = [...prev];
+                            u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + tail };
+                            return u;
+                          });
+                        }
+                      }
+                      setPendingApproval(null);
+                      pendingApprovalConversationIdRef.current = null;
+                      await loadMessages(pendingApproval.conversationId, { keepStreamedAssistantIfMissing: true });
+                    } catch (e) {
+                      setError(e instanceof Error ? e : new Error(String(e)));
+                    } finally {
+                      setResumeLoading(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white text-sm font-medium"
+                >
+                  {resumeLoading ? '…' : pendingApproval.primaryLabel}
+                </button>
+                <button
+                  type="button"
+                  disabled={resumeLoading}
+                  onClick={async () => {
+                    if (!pendingApproval) return;
+                    setResumeLoading(true);
+                    setError(null);
+                    try {
+                      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          conversation_id: pendingApproval.conversationId,
+                          thread_id: pendingApproval.threadId,
+                          resume: { approved: false },
+                          model_id: selectedModelId,
+                        }),
+                      });
+                      if (!res.ok) throw new Error(res.statusText || 'Resume failed');
+                      const reader = res.body?.getReader();
+                      const decoder = new TextDecoder();
+                      let full = '';
+                      if (reader) {
+                        while (true) {
+                          const { done, value } = await reader.read();
+                          if (done) break;
+                          full += decoder.decode(value);
+                        }
+                      }
+                      setPendingApproval(null);
+                      pendingApprovalConversationIdRef.current = null;
+                      await loadMessages(pendingApproval.conversationId, { keepStreamedAssistantIfMissing: true });
+                    } catch (e) {
+                      setError(e instanceof Error ? e : new Error(String(e)));
+                    } finally {
+                      setResumeLoading(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-gray-500 hover:bg-gray-600 disabled:opacity-50 text-white text-sm font-medium"
+                >
+                  {resumeLoading ? '…' : pendingApproval.secondaryLabel}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {isLoading && (
+          <div className="flex justify-start">
+            <div className="bg-app-message-bg rounded-lg px-4 py-3 min-w-[320px] border border-app-border">
+              <div className="flex items-center gap-2 mb-2">
+                <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black dark:border-white"></div>
+                <p className="text-sm text-black dark:text-white">
+                  {streamPhase
+                    ? `Phase: ${streamPhase.charAt(0).toUpperCase()}${streamPhase.slice(1)}`
+                    : 'Thinking...'}
+                </p>
+              </div>
+              {streamTools.length > 0 && (
+                <div className="space-y-1.5">
+                  {streamTools.map((t) => {
+                    const elapsed = t.status === 'running'
+                      ? Math.max(0, Math.round((streamNowMs - t.startedAtMs) / 10) / 100)
+                      : Math.max(0, Math.round((Number(t.durationMs || 0) / 1000) * 100) / 100);
+                    return (
+                      <div key={t.key} className="text-xs flex items-center justify-between gap-3">
+                        <span className="truncate text-app-text">
+                          {t.name}
+                        </span>
+                        <span className={`shrink-0 ${t.status === 'error' ? 'text-red-500' : 'text-app-text-muted'}`}>
+                          {t.status === 'running' ? `${elapsed.toFixed(2)}s` : `${elapsed.toFixed(2)}s`}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        {error && (
+          <div className="flex justify-start">
+            <div className="bg-red-100 dark:bg-red-900 rounded-lg px-4 py-2 max-w-[80%]">
+              <p className="text-sm text-red-700 dark:text-red-300">
+                Error: {error.message || String(error)}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-app-border p-3 bg-app-surface">
+        <div className="max-w-4xl mx-auto">
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2 mb-2 px-1">
+              {attachments.map((a) => (
+                <div key={a.id} className="relative inline-block group animate-fade-in-up">
+                  {a.type === 'image' ? (
+                    <div className="relative rounded-xl overflow-hidden shadow-sm border border-app-border">
+                      <img
+                        src={a.dataUrl}
+                        alt="Attached"
+                        className="h-14 w-auto object-cover"
+                      />
+                      <div className="absolute inset-0 bg-black/10 group-hover:bg-black/20 transition-colors" />
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 h-14 px-3 rounded-xl border border-app-border bg-app-bg min-w-[120px] shadow-sm">
+                      <div className="p-1.5 bg-red-50 dark:bg-red-900/20 rounded-lg">
+                        <svg className="w-5 h-5 text-red-500" fill="currentColor" viewBox="0 0 24 24">
+                          <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6zM6 20V4h7v5h5v11H6zm2-6h3v2H8v-2zm0 4h3v2H8v-2zm0-8h1v2H8v-2zm4 8h3v2h-3v-2zm0-4h3v2h-3v-2zm0-4h3v2h-3v-2z" />
+                        </svg>
+                      </div>
+                      <span className="text-sm truncate max-w-[100px] text-app-text font-medium" title={a.fileName}>{a.fileName || 'document.pdf'}</span>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(a.id)}
+                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-app-text text-app-bg hover:opacity-90 flex items-center justify-center text-xs font-bold shadow-md opacity-0 group-hover:opacity-100 transition-opacity"
+                    aria-label="Remove attachment"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form
+            onSubmit={onSubmit}
+            className="group relative bg-app-bg border border-app-border focus-within:border-app-accent/50 focus-within:shadow-md focus-within:ring-1 focus-within:ring-app-accent/20 rounded-2xl transition-all duration-200"
+          >
+            {/* Input Area */}
+            <div className="p-2">
+              <textarea
+                ref={(el) => {
+                  // We can't attach ref directly if we want to auto-resize, but for now standard textarea is fine.
+                  // Let's use a simple auto-resize approach or just standard textarea
+                }}
+                value={inputValue}
+                onChange={onInputChange}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    onSubmit(e as any);
+                  }
+                  // Allow auto-resize logic if needed, but for simplicity relying on rows or CSS
+                  const target = e.target as HTMLTextAreaElement;
+                  target.style.height = 'auto';
+                  target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
+                }}
+                onInput={(e) => {
+                  const target = e.target as HTMLTextAreaElement;
+                  target.style.height = 'auto';
+                  target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
+                }}
+                onPaste={handlePaste}
+                placeholder="Type your message..."
+                disabled={isLoading}
+                rows={1}
+                className="w-full max-h-[200px] resize-none border-0 bg-transparent p-1 text-app-text placeholder-app-text-muted focus:ring-0 focus:outline-none text-base leading-relaxed"
+                style={{ minHeight: '40px' }}
+              />
+            </div>
+
+            {/* Toolbar Area */}
+            <div className="flex items-center justify-between px-2 pb-2">
+              <div className="flex items-center gap-1">
+                {/* Attachment Button */}
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  accept={fileAccept}
+                  multiple
+                  className="hidden"
+                  onChange={handleFileSelect}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isLoading || attachments.length >= MAX_ATTACHMENTS || uploadDisabledByModel}
+                  className="p-1.5 rounded-full text-app-text-muted hover:text-app-text hover:bg-app-surface transition-colors disabled:opacity-50"
+                  title="Upload image or PDF"
+                >
+                  <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
+                  </svg>
+                </button>
+
+                <div className="h-4 w-[1px] bg-app-border mx-1" />
+
+                {/* Model Selector Pill */}
+                <div className="relative inline-flex">
+                  <select
+                    id="model-select"
+                    value={selectedModelId}
+                    onChange={(e) => setSelectedModelId(e.target.value)}
+                    className="appearance-none pl-3 pr-8 py-1.5 rounded-full bg-app-surface border border-app-border text-xs font-medium text-app-text hover:bg-app-sidebar-item-hover transition-colors focus:outline-none focus:ring-1 focus:ring-app-accent cursor-pointer"
+                    aria-label="Select model"
+                  >
+                    {(() => {
+                      const enabled = availableModels.filter((m) => m.enabled);
+                      if (enabled.length === 0) {
+                        return (
+                          <>
+                            <option value="openai.gpt-4o">openai.gpt-4o</option>
+                            {selectedModelId && selectedModelId !== 'openai.gpt-4o' && (
+                              <option value={selectedModelId}>{selectedModelId}</option>
+                            )}
+                          </>
+                        );
+                      }
+                      const ids = new Set(enabled.map((m) => m.model_id));
+                      const options = enabled.map((m) => (
+                        <option key={m.id} value={m.model_id}>{m.model_id}</option>
+                      ));
+                      if (selectedModelId && !ids.has(selectedModelId)) {
+                        options.unshift(<option key="_current" value={selectedModelId}>{selectedModelId}</option>);
+                      }
+                      return options;
+                    })()}
+                  </select>
+                  <div className="absolute inset-y-0 right-0 flex items-center pr-2.5 pointer-events-none text-app-text-muted">
+                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </div>
+                </div>
+
+                {/* Web Search Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setWebSearchEnabled((v) => !v)}
+                  disabled={!selectedModelConfig.web_search}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${webSearchEnabled
+                    ? 'bg-app-accent/10 text-app-accent border border-app-accent/20'
+                    : 'text-app-text-muted hover:text-app-text hover:bg-app-surface'
+                    } disabled:opacity-50 disabled:cursor-not-allowed`}
+                  title={!selectedModelConfig.web_search ? 'This model does not support web search' : webSearchEnabled ? 'Web search is on' : 'Turn on web search'}
+                >
+                  <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" />
+                  </svg>
+                  <span>Web</span>
+                </button>
+
+              </div>
+
+              {/* Send Button */}
+              <button
+                type="submit"
+                disabled={isLoading || (!inputValue.trim() && attachments.length === 0)}
+                className="flex items-center justify-center w-8 h-8 rounded-full bg-app-text text-app-bg hover:opacity-90 disabled:opacity-30 disabled:cursor-not-allowed transition-all shadow-sm"
+                title="Send message"
+              >
+                {isLoading ? (
+                  <div className="w-4 h-4 border-2 border-app-bg border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <svg className="w-4 h-4 ml-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 12h14M12 5l7 7-7 7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+          </form>
+
+          <div className="text-center mt-2.5">
+            <p className="text-[10px] text-app-text-muted/60">
+              AI can make mistakes. Please check important information.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Execution details modal */}
+      {executionDetailsMessageId != null && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setExecutionDetailsMessageId(null)}
+          onKeyDown={(e) => e.key === 'Escape' && setExecutionDetailsMessageId(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="execution-details-title"
+        >
+          <div
+            className="bg-app-surface rounded-lg shadow-xl max-w-2xl w-full max-h-[85vh] overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-app-border">
+              <h2 id="execution-details-title" className="text-lg font-semibold text-app-text">
+                Execution details
+              </h2>
+              <button
+                type="button"
+                onClick={() => setExecutionDetailsMessageId(null)}
+                className="p-1 rounded text-app-text-muted hover:text-app-text hover:bg-app-surface"
+                aria-label="Close"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className="overflow-y-auto flex-1 p-4 space-y-4">
+              {executionDetailsLoading && (
+                <div className="flex items-center gap-2 text-gray-500 dark:text-gray-400">
+                  <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-gray-600 dark:border-gray-400" />
+                  <span>Loading execution details...</span>
+                </div>
+              )}
+              {executionDetailsError && (
+                <p className="text-sm text-red-600 dark:text-red-400">{executionDetailsError}</p>
+              )}
+              {!executionDetailsLoading && !executionDetailsError && !executionDetailsData && executionDetailsMessageId != null && (
+                <p className="text-sm text-gray-500 dark:text-gray-400">
+                  {conversationId == null
+                    ? 'Unable to load: no conversation selected.'
+                    : 'No execution details available for this message.'}
+                </p>
+              )}
+              {!executionDetailsLoading && !executionDetailsError && executionDetailsData && (
+                <>
+                  {/* Mode badge */}
+                  {(executionDetailsData as any).mode && (
+                    <div className="flex items-center gap-2 mb-2">
+                      <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${(executionDetailsData as any).mode === 'supervisor'
+                        ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900 dark:text-indigo-300'
+                        : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400'
+                        }`}>
+                        {(executionDetailsData as any).mode === 'supervisor' ? '🔀 Supervisor-Worker' : '🔄 ReAct'}
+                      </span>
+                    </div>
+                  )}
+                  {(executionDetailsData as any).error && (
+                    <section>
+                      <h3 className="text-sm font-semibold text-red-600 dark:text-red-400 mb-2">
+                        Error
+                      </h3>
+                      <pre className="rounded border border-red-200 dark:border-red-800 p-3 text-xs overflow-x-auto max-h-64 overflow-y-auto bg-red-50 dark:bg-red-950/30 text-red-800 dark:text-red-200 whitespace-pre-wrap break-words">
+                        {(executionDetailsData as any).error}
+                      </pre>
+                      {(executionDetailsData as any).error_type && (
+                        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                          Type: {(executionDetailsData as any).error_type}
+                        </p>
+                      )}
+                    </section>
+                  )}
+                  <section>
+                    <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                      Prompt (context sent to the agent)
+                    </h3>
+                    <div className="space-y-2 text-sm">
+                      {executionDetailsData.prompt_messages?.map((pm: any, i: number) => (
+                        <div key={i} className="rounded border border-gray-200 dark:border-gray-700 p-3">
+                          <span className="font-medium text-gray-600 dark:text-gray-400">{pm.role}</span>
+                          <pre className="mt-1 whitespace-pre-wrap break-words text-gray-900 dark:text-gray-100 font-sans">
+                            {sanitizeExecutionPromptContent(pm.content) || '(empty)'}
+                          </pre>
+                          {pm.tool_calls?.length > 0 && (
+                            <div className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                              Tool calls: {pm.tool_calls.map((tc: any) => tc.name).join(', ')}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                  {executionDetailsData.graph_mermaid && (
+                    <section>
+                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                        Agent graph
+                      </h3>
+                      <div
+                        ref={graphMermaidRef}
+                        className="rounded border border-gray-200 dark:border-gray-700 p-3 bg-gray-50 dark:bg-gray-800 overflow-x-auto min-h-[120px]"
+                      />
+                    </section>
+                  )}
+                  {executionDetailsData.full_prompt != null && (
+                    <section>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                          Full prompt sent to LLM
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => copyExecutionSection(
+                            typeof executionDetailsData.full_prompt === 'object'
+                              ? JSON.stringify(executionDetailsData.full_prompt, null, 2)
+                              : String(executionDetailsData.full_prompt),
+                            'full_prompt'
+                          )}
+                          className="p-1.5 rounded text-gray-500 hover:text-gray-700 hover:bg-gray-200 dark:hover:bg-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                          title="Copy to clipboard"
+                          aria-label="Copy full prompt to clipboard"
+                        >
+                          {copiedSection === 'full_prompt' ? (
+                            <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
+                          ) : (
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+                            </svg>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="rounded border border-gray-200 dark:border-gray-700 p-3 text-xs overflow-x-auto max-h-64 overflow-y-auto bg-gray-50 dark:bg-gray-800 text-gray-900 dark:text-gray-100 whitespace-pre-wrap break-words">
+                        {typeof executionDetailsData.full_prompt === 'object'
+                          ? JSON.stringify(executionDetailsData.full_prompt, null, 2)
+                          : String(executionDetailsData.full_prompt)}
+                      </pre>
+                    </section>
+                  )}
+                  <section>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Tool invocations
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => copyExecutionSection(
+                          executionDetailsData.tool_calls?.length
+                            ? JSON.stringify(
+                              [...(executionDetailsData.tool_calls || [])].sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)),
+                              null,
+                              2
+                            )
+                            : 'No tools were invoked.',
+                          'tool_invocations'
+                        )}
+                        className="p-1.5 rounded text-gray-500 hover:text-gray-700 hover:bg-gray-200 dark:hover:bg-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                        title="Copy to clipboard"
+                        aria-label="Copy tool invocations to clipboard"
+                      >
+                        {copiedSection === 'tool_invocations' ? (
+                          <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
+                        ) : (
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                    {executionDetailsData.tool_calls?.length ? (
+                      <div className="space-y-3">
+                        {executionDetailsData.tool_calls
+                          .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0))
+                          .map((tc: any, i: number) => (
+                            <div key={i} className="rounded border border-gray-200 dark:border-gray-700 p-3">
+                              <div className="font-medium text-gray-800 dark:text-gray-200">
+                                {tc.sequence}. {tc.name}
+                              </div>
+                              <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 flex flex-wrap gap-x-4 gap-y-0.5">
+                                <span>Invoked at: {tc.invoked_at ?? '—'}</span>
+                                <span>Duration: {tc.duration_ms != null ? `${tc.duration_ms} ms` : '—'}</span>
+                              </div>
+                              <div className="mt-1 text-xs text-gray-600 dark:text-gray-400">
+                                Arguments:{' '}
+                                <pre className="inline whitespace-pre-wrap break-all">
+                                  {typeof tc.args === 'object' ? JSON.stringify(tc.args, null, 2) : String(tc.args)}
+                                </pre>
+                              </div>
+                              <div className="mt-2 text-xs">
+                                <span className="text-gray-500 dark:text-gray-400">Output:</span>
+                                <pre className="mt-0.5 whitespace-pre-wrap break-words text-gray-900 dark:text-gray-100">
+                                  {tc.output ?? '(empty)'}
+                                </pre>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    ) : (
+                      <p className="text-sm text-gray-500 dark:text-gray-400">No tools were invoked.</p>
+                    )}
+                  </section>
+
+                  {/* Worker Executions (Supervisor-Worker mode) */}
+                  {(executionDetailsData as any).worker_executions?.length > 0 && (
+                    <section>
+                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+                        Worker Executions
+                      </h3>
+                      <div className="space-y-3">
+                        {((executionDetailsData as any).worker_executions as any[]).map((we: any, wi: number) => (
+                          <details key={wi} className="rounded border border-indigo-200 dark:border-indigo-800 overflow-hidden">
+                            <summary className="px-3 py-2 bg-indigo-50 dark:bg-indigo-950/30 cursor-pointer text-sm font-medium text-indigo-800 dark:text-indigo-200 flex items-center justify-between">
+                              <span>🤖 {we.worker_name}</span>
+                              <span className="text-xs text-indigo-500 dark:text-indigo-400">
+                                {we.duration_ms != null ? `${we.duration_ms} ms` : ''} · {we.tool_calls?.length || 0} tools
+                              </span>
+                            </summary>
+                            <div className="p-3 space-y-2 text-sm">
+                              <div>
+                                <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Task delegated:</span>
+                                <p className="text-gray-800 dark:text-gray-200 text-xs mt-0.5">{we.task}</p>
+                              </div>
+                              {we.tool_calls?.length > 0 && (
+                                <div>
+                                  <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Tool invocations:</span>
+                                  <div className="mt-1 space-y-1">
+                                    {we.tool_calls.map((tc: any, ti: number) => (
+                                      <div key={ti} className="rounded border border-gray-200 dark:border-gray-700 p-2 text-xs">
+                                        <div className="font-medium text-gray-700 dark:text-gray-300">{tc.sequence}. {tc.name}</div>
+                                        <div className="text-gray-400 dark:text-gray-500 mt-0.5">
+                                          {tc.invoked_at ?? ''} · {tc.duration_ms != null ? `${tc.duration_ms} ms` : ''}
+                                        </div>
+                                        {tc.args && Object.keys(tc.args).length > 0 && (
+                                          <pre className="mt-1 whitespace-pre-wrap break-all text-gray-600 dark:text-gray-400">
+                                            {JSON.stringify(tc.args, null, 2)}
+                                          </pre>
+                                        )}
+                                        <pre className="mt-1 whitespace-pre-wrap break-words text-gray-800 dark:text-gray-200 max-h-32 overflow-y-auto">
+                                          {tc.output ?? '(no output)'}
+                                        </pre>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                              {we.result_summary && (
+                                <div>
+                                  <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Worker result:</span>
+                                  <pre className="mt-0.5 text-xs whitespace-pre-wrap break-words text-gray-800 dark:text-gray-200 max-h-48 overflow-y-auto">
+                                    {we.result_summary}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          </details>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+                  {executionDetailsData.raw_response != null && (
+                    <section>
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                          Raw LLM response
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => copyExecutionSection(
+                            typeof executionDetailsData.raw_response === 'object'
+                              ? JSON.stringify(executionDetailsData.raw_response, null, 2)
+                              : String(executionDetailsData.raw_response),
+                            'raw_response'
+                          )}
+                          className="p-1.5 rounded text-gray-500 hover:text-gray-700 hover:bg-gray-200 dark:hover:bg-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                          title="Copy to clipboard"
+                          aria-label="Copy raw LLM response to clipboard"
+                        >
+                          {copiedSection === 'raw_response' ? (
+                            <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
+                          ) : (
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+                            </svg>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="rounded border border-gray-200 dark:border-gray-700 p-3 text-xs overflow-x-auto max-h-64 overflow-y-auto bg-gray-50 dark:bg-gray-800 text-gray-900 dark:text-gray-100 whitespace-pre-wrap break-words">
+                        {typeof executionDetailsData.raw_response === 'object'
+                          ? JSON.stringify(executionDetailsData.raw_response, null, 2)
+                          : String(executionDetailsData.raw_response)}
+                      </pre>
+                    </section>
+                  )}
+                  <section>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+                        Final response
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const msg = messages.find((m: any) => m.id === `db-${executionDetailsMessageId}`);
+                          copyExecutionSection(msg?.content ?? '(same as message above)', 'final_response');
+                        }}
+                        className="p-1.5 rounded text-gray-500 hover:text-gray-700 hover:bg-gray-200 dark:hover:bg-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+                        title="Copy to clipboard"
+                        aria-label="Copy final response to clipboard"
+                      >
+                        {copiedSection === 'final_response' ? (
+                          <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
+                        ) : (
+                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+                          </svg>
+                        )}
+                      </button>
+                    </div>
+                    <div className="rounded border border-gray-200 dark:border-gray-700 p-3 text-sm text-gray-900 dark:text-gray-100">
+                      {(() => {
+                        const msg = messages.find((m: any) => m.id === `db-${executionDetailsMessageId}`);
+                        return msg?.content ? (
+                          <div>
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} components={getMarkdownComponents(msg, true)}>{normalizeAssistantMarkdown(msg.content)}</ReactMarkdown>
+                          </div>
+                        ) : (
+                          <span className="text-gray-500 dark:text-gray-400">(same as message above)</span>
+                        );
+                      })()}
+                    </div>
+                  </section>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Image viewer modal */}
+      {activeImage != null && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setActiveImage(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Image viewer"
+        >
+          <div
+            className="relative max-w-5xl w-full max-h-[90vh] flex items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setActiveImage(null)}
+              className="absolute top-2 right-2 p-2 rounded-full bg-black/60 hover:bg-black/75 text-white"
+              aria-label="Close image viewer"
+              title="Close"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+            <img
+              src={activeImage.src}
+              alt={activeImage.alt || 'Image'}
+              className="max-h-[90vh] max-w-full rounded-lg shadow-2xl object-contain bg-black/20"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* PDF viewer modal: filename in title, iframe for content */}
+      {activePdf && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          onClick={() => setActivePdf(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="PDF viewer"
+        >
+          <div
+            className="bg-app-surface rounded-lg shadow-xl max-w-5xl w-full max-h-[90vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200 dark:border-gray-700 flex-shrink-0">
+              <h2 className="text-lg font-semibold text-app-text truncate pr-4" title={activePdf.fileName}>
+                {activePdf.fileName}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setActivePdf(null)}
+                className="flex-shrink-0 p-2 rounded-full bg-black/60 hover:bg-black/75 text-white"
+                aria-label="Close PDF viewer"
+                title="Close"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 p-2">
+              <iframe
+                src={activePdf.url}
+                title={activePdf.fileName}
+                className="w-full h-full min-h-[70vh] rounded border border-app-border"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
