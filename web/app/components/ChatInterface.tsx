@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import ArtifactRenderer from './ArtifactRenderer';
@@ -17,6 +17,9 @@ interface ChatInterfaceProps {
 
 export default function ChatInterface({ conversationId, onConversationCreated, refreshConversations }: ChatInterfaceProps) {
   const { apiBaseUrl, appSettings } = useApiConfig();
+  const executionDetailsEnabled = appSettings?.execution_details_enabled !== false;
+  const sqlSandboxEnabled = appSettings?.sql_sandbox_enabled !== false;
+  const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   // Local state for messages
   const [messages, setMessages] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -30,7 +33,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const fileInputRef = useRef<HTMLInputElement>(null);
   const MAX_ATTACHMENTS = 6;
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-  const PDF_MIME = 'application/pdf';
+const PDF_MIME = 'application/pdf';
+const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
 
   // Ref to track if we're currently sending a message (to prevent reload overwriting local state)
   const isSendingMessage = useRef(false);
@@ -60,6 +64,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const [copiedSection, setCopiedSection] = useState<string | null>(null);
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copiedCodeBlockKey, setCopiedCodeBlockKey] = useState<string | null>(null);
+  const [expandedWorkerPathStepKey, setExpandedWorkerPathStepKey] = useState<string | null>(null);
   const graphMermaidRef = useRef<HTMLDivElement>(null);
   // Image viewer modal (for persisted thumbnails in message history)
   const [activeImage, setActiveImage] = useState<{ src: string; alt?: string } | null>(null);
@@ -278,6 +283,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
   const codeBlockCopyKey = (codeString: string) =>
     `code-${codeString.slice(0, 40)}`;
+
+  const workerPathStepKey = (messageId: string | number | undefined, stepIndex: number) =>
+    `${String(messageId ?? 'msg')}-worker-step-${stepIndex}`;
 
   const copyCodeBlock = (codeString: string) => {
     navigator.clipboard.writeText(codeString).then(() => {
@@ -877,6 +885,12 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setExecutionDetailsLoading(false);
       return;
     }
+    if (!executionDetailsEnabled) {
+      setExecutionDetailsData(null);
+      setExecutionDetailsError(null);
+      setExecutionDetailsLoading(false);
+      return;
+    }
     let cancelled = false;
     setExecutionDetailsLoading(true);
     setExecutionDetailsError(null);
@@ -912,9 +926,15 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     return () => {
       cancelled = true;
     };
-  }, [executionDetailsMessageId, conversationId, apiBaseUrl]);
+  }, [executionDetailsMessageId, conversationId, apiBaseUrl, executionDetailsEnabled]);
 
   // Render Mermaid graph when execution details include graph_mermaid
+  useEffect(() => {
+    if (!executionDetailsEnabled && executionDetailsMessageId != null) {
+      setExecutionDetailsMessageId(null);
+    }
+  }, [executionDetailsEnabled, executionDetailsMessageId]);
+
   useEffect(() => {
     const mermaidSrc = executionDetailsData?.graph_mermaid;
     const container = graphMermaidRef.current;
@@ -948,7 +968,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     };
   }, [executionDetailsData?.graph_mermaid, executionDetailsMessageId]);
 
-  const loadMessages = async (
+  const loadMessages = useCallback(async (
     convId: number | null,
     options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }
   ) => {
@@ -976,6 +996,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           createdAt: msg.created_at ? new Date(msg.created_at) : new Date(),
           attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
           model_id: msg.model_id ?? undefined,
+          is_pending: msg.is_pending === true,
           worker_sequence: Array.isArray(msg.worker_sequence) ? msg.worker_sequence : [],
         }));
         if (options?.keepStreamedAssistantIfMissing) {
@@ -1005,7 +1026,22 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     } finally {
       setMessagesLoading(false);
     }
-  };
+  }, []);
+
+  const hasPendingAssistantMessage = useMemo(
+    () => messages.some((msg: any) => msg?.role === 'assistant' && msg?.is_pending === true),
+    [messages]
+  );
+
+  useEffect(() => {
+    if (!currentConversationId || !hasPendingAssistantMessage || isSendingMessage.current) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      void loadMessages(currentConversationId);
+    }, 2000);
+    return () => window.clearInterval(intervalId);
+  }, [currentConversationId, hasPendingAssistantMessage, loadMessages]);
 
   // Form submission handler
   const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -1432,6 +1468,21 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         (!language && /^\s*(SELECT|WITH)\s/i.test(codeString.trim()))
       );
       if (isSqlBlock) {
+        let userQuestion: string | undefined;
+        const currentId = String(currentMessage?.id ?? '');
+        const idx = messages.findIndex((m: any) => String(m?.id ?? '') === currentId);
+        if (idx > 0) {
+          for (let i = idx - 1; i >= 0; i -= 1) {
+            if (messages[i]?.role === 'user' && typeof messages[i]?.content === 'string' && messages[i].content.trim()) {
+              userQuestion = messages[i].content.trim();
+              break;
+            }
+          }
+        }
+        if (!userQuestion) {
+          const lastUser = [...messages].reverse().find((m: any) => m?.role === 'user' && typeof m?.content === 'string' && m.content.trim());
+          userQuestion = lastUser?.content?.trim();
+        }
         return (
           <SqlSandboxPanel
             originalSql={codeString}
@@ -1439,8 +1490,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             conversationId={currentConversationId}
             messageId={String(currentMessage?.id ?? '')}
             messages={messages}
+            userQuestion={userQuestion}
             onSandboxRun={handleSandboxRun}
-            disableEdit={disableSandboxEdit}
+            disableEdit={disableSandboxEdit || !sqlSandboxEnabled}
+            dashboardsEnabled={dashboardsEnabled}
           />
         );
       }
@@ -1460,8 +1513,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
             </button>
           </div>
-          <pre className="bg-gray-700 dark:bg-gray-800 rounded-lg p-4 pr-12 overflow-x-auto my-2">
-            <code className="text-sm text-gray-100" {...props}>
+          <pre className="my-2 rounded-lg bg-gray-700 p-4 pr-12 dark:bg-gray-800 whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden">
+            <code className="text-sm text-gray-100 whitespace-pre-wrap break-words [overflow-wrap:anywhere]" {...props}>
               {children}
             </code>
           </pre>
@@ -1502,8 +1555,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       </blockquote>
     ),
     table: ({ children }: any) => (
-      <div className="my-3 overflow-x-auto">
-        <table className="min-w-full border border-gray-300 dark:border-gray-600 border-collapse text-sm">
+      <div className="my-3 overflow-x-hidden">
+        <table className="w-full table-fixed border border-gray-300 dark:border-gray-600 border-collapse text-sm">
           {children}
         </table>
       </div>
@@ -1514,34 +1567,19 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       <tr className="border-b border-gray-200 dark:border-gray-700">{children}</tr>
     ),
     th: ({ children }: any) => (
-      <th className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-left font-semibold text-gray-900 dark:text-gray-100">
+      <th className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-left font-semibold text-gray-900 dark:text-gray-100 whitespace-normal break-words [overflow-wrap:anywhere]">
         {children}
       </th>
     ),
     td: ({ children }: any) => (
-      <td className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-gray-800 dark:text-gray-200">
+      <td className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-gray-800 dark:text-gray-200 whitespace-normal break-words [overflow-wrap:anywhere] align-top">
         {children}
       </td>
     ),
   });
 
   return (
-    <div className="h-full w-full flex flex-col bg-app-bg">
-      <div className="px-6 pt-4 pb-2 flex items-center justify-end">
-        <button
-          type="button"
-          onClick={handleExportConversation}
-          disabled={!currentConversationId || isExporting}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium text-app-text-muted hover:text-app-text hover:bg-app-surface border border-app-border disabled:opacity-50 disabled:cursor-not-allowed"
-          title={currentConversationId ? 'Export conversation as PDF' : 'Select a conversation to export'}
-        >
-          <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 16v-8m0 8l-3-3m3 3l3-3M5 20h14" />
-          </svg>
-          <span>{isExporting ? 'Exporting…' : 'Export PDF'}</span>
-        </button>
-      </div>
-
+    <div className="relative h-full w-full flex flex-col bg-app-bg">
       {/* Messages area */}
       <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
         {messages.length === 0 && messagesLoading && (
@@ -1623,6 +1661,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   >
                     {message.role === 'user' ? (
                       <p className="text-sm whitespace-pre-wrap">{message.content}</p>
+                    ) : (message as any).is_pending === true && (
+                      !String(message.content || '').trim() ||
+                      String(message.content || '').trim() === PENDING_ASSISTANT_PLACEHOLDER
+                    ) ? (
+                      <div className="flex items-center gap-2 text-sm text-app-text-muted min-w-[180px]">
+                        <div className="h-4 w-4 animate-spin rounded-full border-2 border-app-border border-t-app-accent" />
+                        <span>Generating response...</span>
+                      </div>
                     ) : (
                       <div className="text-sm">
                         <ReactMarkdown remarkPlugins={[remarkGfm]} components={getMarkdownComponents(message)}>
@@ -1680,7 +1726,20 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                         <div className="flex flex-wrap items-center gap-1.5">
                           {((message as any).worker_sequence as any[]).map((step: any, stepIndex: number) => (
                             <React.Fragment key={`${String(message.id)}-worker-${stepIndex}-${String(step.worker_name ?? '')}`}>
-                              <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full border border-app-border bg-app-selected-bg/40">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const stepKey = workerPathStepKey(message.id, stepIndex);
+                                  setExpandedWorkerPathStepKey((current) => current === stepKey ? null : stepKey);
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-full border transition-colors ${
+                                  expandedWorkerPathStepKey === workerPathStepKey(message.id, stepIndex)
+                                    ? 'border-app-accent bg-app-selected-bg text-app-text shadow-sm'
+                                    : 'border-app-border bg-app-selected-bg/40 text-app-text hover:bg-app-selected-bg/70'
+                                }`}
+                                aria-expanded={expandedWorkerPathStepKey === workerPathStepKey(message.id, stepIndex)}
+                                aria-label={`Toggle tools for ${String(step.worker_name || 'Worker')}`}
+                              >
                                 <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-app-accent text-white text-[10px] font-semibold">
                                   {Number(step.step || stepIndex + 1)}
                                 </span>
@@ -1697,17 +1756,67 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                                     · {Number(step.tool_count)} tools
                                   </span>
                                 )}
-                              </div>
+                                <svg
+                                  className={`w-3.5 h-3.5 text-app-text-muted transition-transform ${
+                                    expandedWorkerPathStepKey === workerPathStepKey(message.id, stepIndex) ? 'rotate-180' : ''
+                                  }`}
+                                  fill="none"
+                                  stroke="currentColor"
+                                  viewBox="0 0 24 24"
+                                >
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                                </svg>
+                              </button>
                               {stepIndex < ((message as any).worker_sequence as any[]).length - 1 && (
                                 <span className="text-app-text-muted text-xs">→</span>
                               )}
                             </React.Fragment>
                           ))}
                         </div>
+                        {(() => {
+                          const steps = (message as any).worker_sequence as any[];
+                          const expandedStep = steps.find((step: any, stepIndex: number) =>
+                            expandedWorkerPathStepKey === workerPathStepKey(message.id, stepIndex)
+                          );
+                          if (!expandedStep) return null;
+                          const toolNames = Array.isArray(expandedStep.tool_names) ? expandedStep.tool_names : [];
+                          return (
+                            <div className="mt-2 rounded-2xl border border-app-border bg-app-selected-bg/25 px-3 py-2.5">
+                              <div className="flex items-center justify-between gap-3">
+                                <div className="text-xs font-semibold text-app-text">
+                                  {String(expandedStep.worker_name || 'Worker')} tools
+                                </div>
+                                <div className="text-[11px] text-app-text-muted">
+                                  {toolNames.length} {toolNames.length === 1 ? 'tool' : 'tools'}
+                                </div>
+                              </div>
+                              {toolNames.length > 0 ? (
+                                <div className="mt-2 flex flex-wrap gap-1.5">
+                                  {toolNames.map((toolName: string, toolIndex: number) => (
+                                    <span
+                                      key={`${String(message.id)}-worker-tool-${toolIndex}-${toolName}`}
+                                      className="inline-flex max-w-full items-center gap-1 rounded-full border border-app-border bg-app-surface px-2 py-1 font-mono text-[11px] text-app-text"
+                                      title={toolName}
+                                    >
+                                      <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-app-selected-bg px-1 text-[10px] font-semibold text-app-text-muted">
+                                        {toolIndex + 1}
+                                      </span>
+                                      <span className="truncate">{toolName}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <div className="mt-2 text-xs text-app-text-muted">
+                                  No tool names were captured for this worker.
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>
-                  {message.role === 'assistant' && typeof message.id === 'string' && message.id.startsWith('db-') && (
+                  {executionDetailsEnabled && message.role === 'assistant' && (message as any).is_pending !== true && typeof message.id === 'string' && message.id.startsWith('db-') && (
                     <button
                       type="button"
                       onClick={() => setExecutionDetailsMessageId(parseInt(message.id.replace('db-', ''), 10))}
@@ -2028,14 +2137,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         )}
       </div>
 
-      <div className="border-t border-app-border p-3 bg-app-surface">
+      <div className="bg-transparent px-3 pb-3 pt-2">
         <div className="max-w-4xl mx-auto">
           {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 mb-2 px-1">
+            <div className="mb-2 flex flex-wrap gap-2 px-1">
               {attachments.map((a) => (
                 <div key={a.id} className="relative inline-block group animate-fade-in-up">
                   {a.type === 'image' ? (
-                    <div className="relative rounded-xl overflow-hidden shadow-sm border border-app-border">
+                    <div className="relative overflow-hidden rounded-xl border border-app-border bg-app-surface/90 shadow-md backdrop-blur-sm">
                       <img
                         src={a.dataUrl}
                         alt="Attached"
@@ -2044,7 +2153,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                       <div className="absolute inset-0 bg-black/10 group-hover:bg-black/20 transition-colors" />
                     </div>
                   ) : (
-                    <div className="flex items-center gap-2 h-14 px-3 rounded-xl border border-app-border bg-app-bg min-w-[120px] shadow-sm">
+                    <div className="flex min-w-[120px] items-center gap-2 rounded-xl border border-app-border bg-app-surface/90 px-3 h-14 shadow-md backdrop-blur-sm">
                       <div className="p-1.5 bg-red-50 dark:bg-red-900/20 rounded-lg">
                         <svg className="w-5 h-5 text-red-500" fill="currentColor" viewBox="0 0 24 24">
                           <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8l-6-6zM6 20V4h7v5h5v11H6zm2-6h3v2H8v-2zm0 4h3v2H8v-2zm0-8h1v2H8v-2zm4 8h3v2h-3v-2zm0-4h3v2h-3v-2zm0-4h3v2h-3v-2z" />
@@ -2068,7 +2177,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
           <form
             onSubmit={onSubmit}
-            className="group relative bg-app-bg border border-app-border focus-within:border-app-accent/50 focus-within:shadow-md focus-within:ring-1 focus-within:ring-app-accent/20 rounded-2xl transition-all duration-200"
+            className="group relative rounded-[1.6rem] border border-app-border/80 bg-app-surface/92 shadow-[0_18px_48px_-24px_rgba(0,0,0,0.35)] backdrop-blur-xl transition-all duration-200 focus-within:-translate-y-[1px] focus-within:border-app-accent/50 focus-within:shadow-[0_22px_56px_-22px_rgba(0,0,0,0.42)] focus-within:ring-1 focus-within:ring-app-accent/20"
           >
             {/* Input Area */}
             <div className="p-2">
@@ -2184,6 +2293,30 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   <span>Web</span>
                 </button>
 
+                {currentConversationId && (
+                  <button
+                    type="button"
+                    onClick={handleExportConversation}
+                    disabled={isExporting}
+                    className="group/export inline-flex h-8 items-center overflow-hidden rounded-full border border-app-border bg-app-surface/72 text-app-text-muted transition-all hover:border-app-accent/30 hover:bg-app-surface hover:text-app-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-accent/30 disabled:cursor-not-allowed disabled:opacity-50"
+                    title="Export conversation"
+                    aria-label={isExporting ? 'Exporting conversation' : 'Export conversation'}
+                  >
+                    <span className="flex h-8 w-8 shrink-0 items-center justify-center">
+                      <svg className="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 16v-8m0 8l-3-3m3 3l3-3M5 20h14" />
+                      </svg>
+                    </span>
+                    <span className={`overflow-hidden whitespace-nowrap pr-3 text-xs font-medium transition-all duration-200 ${
+                      isExporting
+                        ? 'max-w-[96px] pl-0.5 opacity-100'
+                        : 'max-w-0 pl-0 opacity-0 group-hover/export:max-w-[72px] group-hover/export:pl-0.5 group-hover/export:opacity-100'
+                    }`}>
+                      {isExporting ? 'Exporting…' : 'Export'}
+                    </span>
+                  </button>
+                )}
+
               </div>
 
               {/* Send Button */}
@@ -2213,7 +2346,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       </div>
 
       {/* Execution details modal */}
-      {executionDetailsMessageId != null && (
+      {executionDetailsEnabled && executionDetailsMessageId != null && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
           onClick={() => setExecutionDetailsMessageId(null)}

@@ -23,14 +23,14 @@ const PaginatedTable: React.FC<PaginatedTableProps> = ({
     return (
         <div className="my-3">
             {/* Table */}
-            <div className="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700">
-                <table className="min-w-full text-sm">
+            <div className="overflow-x-hidden rounded-lg border border-gray-200 dark:border-gray-700">
+                <table className="w-full table-fixed text-sm">
                     <thead>
                         <tr className="bg-gray-100 dark:bg-gray-800">
                             {columns.map((col) => (
                                 <th
                                     key={col}
-                                    className="px-4 py-2.5 text-left font-semibold text-gray-700 dark:text-gray-200 whitespace-nowrap border-b border-gray-200 dark:border-gray-700"
+                                    className="border-b border-gray-200 px-4 py-2.5 text-left font-semibold text-gray-700 dark:border-gray-700 dark:text-gray-200 whitespace-normal break-words [overflow-wrap:anywhere] align-top"
                                 >
                                     {col}
                                 </th>
@@ -50,7 +50,7 @@ const PaginatedTable: React.FC<PaginatedTableProps> = ({
                                 {columns.map((col) => (
                                     <td
                                         key={col}
-                                        className="px-4 py-2 text-gray-800 dark:text-gray-300 whitespace-nowrap border-b border-gray-100 dark:border-gray-800"
+                                        className="border-b border-gray-100 px-4 py-2 text-gray-800 dark:border-gray-800 dark:text-gray-300 whitespace-normal break-words [overflow-wrap:anywhere] align-top"
                                     >
                                         {String(row[col] ?? '')}
                                     </td>

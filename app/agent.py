@@ -6,6 +6,7 @@ import os
 import re
 import json
 import time
+import logging
 
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMessage, SystemMessage
 from langchain_core.tools import BaseTool
@@ -31,6 +32,8 @@ from app.mcp_manager import (
 )
 from app.tool_visibility import is_tool_enabled
 from app.tool_approval import tool_requires_approval, get_tool_approval_config
+
+logger = logging.getLogger(__name__)
 
 # Context var for API to capture full prompt and raw response (set by API before run, read after)
 _execution_capture_var: ContextVar[dict | None] = ContextVar("execution_capture", default=None)
@@ -933,6 +936,26 @@ def oci_response_to_aimessage(response: Any) -> AIMessage:
     return AIMessage(content=content, tool_calls=tool_calls if tool_calls else [])
 
 
+def _retry_openai_response_without_stream(
+    create_kwargs: Dict[str, Any],
+    full_text_so_far: str,
+    stream_queue: Optional[Queue],
+) -> tuple[Any, str]:
+    retry_kwargs = dict(create_kwargs)
+    retry_kwargs["stream"] = False
+    response = _openai_client.responses.create(**retry_kwargs)
+    output_text = getattr(response, "output_text", None)
+    if callable(output_text):
+        output_text = output_text()
+    recovered_text = (output_text or "") if isinstance(output_text, str) else ""
+    if recovered_text:
+        _set_stream_phase("finalizing")
+        missing = recovered_text[len(full_text_so_far):] if recovered_text.startswith(full_text_so_far) else recovered_text
+        if missing and stream_queue is not None:
+            stream_queue.put(missing)
+    return response, recovered_text or full_text_so_far
+
+
 # Define the state schema
 class AgentState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
@@ -1118,57 +1141,61 @@ def chatbot(state: AgentState, tools_override: list | None = None) -> AgentState
         final_response = None
         stream_queue = _stream_queue_var.get()
 
-        for event in stream:
-            event_type = getattr(event, "type", None)
+        try:
+            for event in stream:
+                event_type = getattr(event, "type", None)
 
-            # Collect text deltas and forward to API stream queue when set
-            if event_type == "response.output_text.delta":
-                delta = getattr(event, "delta", "")
-                if delta:
-                    # First visible model output after planning/tool execution.
-                    _set_stream_phase("finalizing")
-                    full_text += delta
-                    if stream_queue is not None:
-                        stream_queue.put(delta)
+                # Collect text deltas and forward to API stream queue when set
+                if event_type == "response.output_text.delta":
+                    delta = getattr(event, "delta", "")
+                    if delta:
+                        # First visible model output after planning/tool execution.
+                        _set_stream_phase("finalizing")
+                        full_text += delta
+                        if stream_queue is not None:
+                            stream_queue.put(delta)
 
-            # Collect function call argument deltas
-            elif event_type == "response.function_call_arguments.delta":
-                idx = getattr(event, "call_index", None)
-                if idx is None:
-                    # Fallback if call_index isn't provided: try to use item_id or default to 0
-                    item_id = getattr(event, "item_id", "")
-                    idx = hash(item_id) if item_id else 0
-                if idx not in tool_call_chunks_acc:
-                    tool_call_chunks_acc[idx] = {"name": getattr(event, "name", "") or "", "arguments": "", "id": getattr(event, "item_id", "") or ""}
-                
-                # Update name or id if they appear later in the stream
-                if getattr(event, "name", None):
-                    tool_call_chunks_acc[idx]["name"] = getattr(event, "name")
-                if getattr(event, "item_id", None):
-                    tool_call_chunks_acc[idx]["id"] = getattr(event, "item_id")
+                # Collect function call argument deltas
+                elif event_type == "response.function_call_arguments.delta":
+                    idx = getattr(event, "call_index", None)
+                    if idx is None:
+                        # Fallback if call_index isn't provided: try to use item_id or default to 0
+                        item_id = getattr(event, "item_id", "")
+                        idx = hash(item_id) if item_id else 0
+                    if idx not in tool_call_chunks_acc:
+                        tool_call_chunks_acc[idx] = {"name": getattr(event, "name", "") or "", "arguments": "", "id": getattr(event, "item_id", "") or ""}
                     
-                delta = getattr(event, "delta", "")
-                if delta:
-                    tool_call_chunks_acc[idx]["arguments"] += delta
+                    # Update name or id if they appear later in the stream
+                    if getattr(event, "name", None):
+                        tool_call_chunks_acc[idx]["name"] = getattr(event, "name")
+                    if getattr(event, "item_id", None):
+                        tool_call_chunks_acc[idx]["id"] = getattr(event, "item_id")
+                        
+                    delta = getattr(event, "delta", "")
+                    if delta:
+                        tool_call_chunks_acc[idx]["arguments"] += delta
+                        
+                elif event_type == "response.function_call_arguments.done":
+                    # Some providers send the full arguments here, others send an empty done event.
+                    # If we have arguments here and haven't accumulated them, use these.
+                    idx = getattr(event, "call_index", None)
+                    if idx is None:
+                        item_id = getattr(event, "item_id", "")
+                        idx = hash(item_id) if item_id else 0
                     
-            elif event_type == "response.function_call_arguments.done":
-                # Some providers send the full arguments here, others send an empty done event.
-                # If we have arguments here and haven't accumulated them, use these.
-                idx = getattr(event, "call_index", None)
-                if idx is None:
-                    item_id = getattr(event, "item_id", "")
-                    idx = hash(item_id) if item_id else 0
-                
-                if idx not in tool_call_chunks_acc:
-                    tool_call_chunks_acc[idx] = {"name": getattr(event, "name", "") or "", "arguments": "", "id": getattr(event, "item_id", "") or ""}
-                
-                done_args = getattr(event, "arguments", None)
-                if done_args and not tool_call_chunks_acc[idx]["arguments"]:
-                    tool_call_chunks_acc[idx]["arguments"] = done_args
+                    if idx not in tool_call_chunks_acc:
+                        tool_call_chunks_acc[idx] = {"name": getattr(event, "name", "") or "", "arguments": "", "id": getattr(event, "item_id", "") or ""}
+                    
+                    done_args = getattr(event, "arguments", None)
+                    if done_args and not tool_call_chunks_acc[idx]["arguments"]:
+                        tool_call_chunks_acc[idx]["arguments"] = done_args
 
-            # Store final response for capture
-            elif event_type == "response.completed":
-                final_response = getattr(event, "response", None)
+                # Store final response for capture
+                elif event_type == "response.completed":
+                    final_response = getattr(event, "response", None)
+        except json.JSONDecodeError as e:
+            logger.warning("OpenAI-compatible stream decode failed in chatbot; retrying without streaming: %s", e)
+            final_response, full_text = _retry_openai_response_without_stream(create_kwargs, full_text, stream_queue)
 
         tool_calls_data = list(tool_call_chunks_acc.values())
         
@@ -2421,23 +2448,27 @@ def _create_supervisor_graph(workers: list[dict]):
                 final_response = None
                 stream_queue = _stream_queue_var.get()
 
-                for event in stream:
-                    event_type = getattr(event, "type", None)
-                    if event_type == "response.output_text.delta":
-                        delta = getattr(event, "delta", "")
-                        if delta:
-                            _set_stream_phase("finalizing")
-                            full_text += delta
-                            if stream_queue is not None:
-                                stream_queue.put(delta)
-                    elif event_type == "response.function_call_arguments.done":
-                        tool_calls_data.append({
-                            "name": getattr(event, "name", None) or "",
-                            "arguments": getattr(event, "arguments", None) or "{}",
-                            "id": getattr(event, "item_id", None) or "",
-                        })
-                    elif event_type == "response.completed":
-                        final_response = getattr(event, "response", None)
+                try:
+                    for event in stream:
+                        event_type = getattr(event, "type", None)
+                        if event_type == "response.output_text.delta":
+                            delta = getattr(event, "delta", "")
+                            if delta:
+                                _set_stream_phase("finalizing")
+                                full_text += delta
+                                if stream_queue is not None:
+                                    stream_queue.put(delta)
+                        elif event_type == "response.function_call_arguments.done":
+                            tool_calls_data.append({
+                                "name": getattr(event, "name", None) or "",
+                                "arguments": getattr(event, "arguments", None) or "{}",
+                                "id": getattr(event, "item_id", None) or "",
+                            })
+                        elif event_type == "response.completed":
+                            final_response = getattr(event, "response", None)
+                except json.JSONDecodeError as e:
+                    logger.warning("OpenAI-compatible stream decode failed in supervisor; retrying without streaming: %s", e)
+                    final_response, full_text = _retry_openai_response_without_stream(create_kwargs, full_text, stream_queue)
 
                 if stream_queue is not None:
                     stream_queue.put(None)

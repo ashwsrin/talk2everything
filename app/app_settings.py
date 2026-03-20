@@ -19,12 +19,18 @@ KEYS = (
     "agent_mode",
     # Supervisor prompt for Supervisor-Worker mode
     "supervisor_prompt",
+    "execution_details_enabled",
+    "sql_sandbox_enabled",
+    "dashboards_enabled",
 )
 
 DEFAULTS = {
     "system_prompt": lambda: "",
     "agent_mode": lambda: "react",  # default = ReAct single-agent mode
     "supervisor_prompt": lambda: "",
+    "execution_details_enabled": lambda: "true",
+    "sql_sandbox_enabled": lambda: "true",
+    "dashboards_enabled": lambda: "true",
 }
 
 
@@ -39,7 +45,7 @@ async def get_app_settings() -> dict[str, str]:
         for k in KEYS:
             raw = rows.get(k)
             val = (raw or "").strip()
-            out[k] = val  # empty = not configured; use default
+            out[k] = val if val else DEFAULTS[k]()  # empty = use default
         _settings_cache = dict(out)
         return out
 

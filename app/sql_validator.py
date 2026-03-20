@@ -17,15 +17,23 @@ _FORBIDDEN_KEYWORDS = re.compile(
 _SELECT_OR_WITH = re.compile(r"^\s*(SELECT|WITH)\s", re.IGNORECASE)
 
 
+def normalize_read_only_sql(sql: str) -> str:
+    """Trim harmless trailing semicolons while preserving statement content."""
+    s = (sql or "").strip()
+    while s.endswith(";"):
+        s = s[:-1].rstrip()
+    return s
+
+
 def validate_read_only_sql(sql: str) -> str | None:
     """Return ``None`` if *sql* is a safe SELECT query; otherwise a short rejection reason."""
-    s = (sql or "").strip()
+    s = normalize_read_only_sql(sql)
     if not s:
         return "query is empty"
-    if ";" in sql:
+    if ";" in s:
         return "semicolons not allowed (statement chaining)"
-    if not _SELECT_OR_WITH.search(sql):
+    if not _SELECT_OR_WITH.search(s):
         return "must start with SELECT or WITH"
-    if _FORBIDDEN_KEYWORDS.search(sql):
+    if _FORBIDDEN_KEYWORDS.search(s):
         return "forbidden keyword detected"
     return None

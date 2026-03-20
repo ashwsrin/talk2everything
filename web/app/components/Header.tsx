@@ -1,8 +1,10 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { useTheme } from '../contexts/ThemeContext';
 import { useNavigation } from '../contexts/NavigationContext';
+import { useApiConfig } from '../contexts/ApiConfigContext';
+import { usePathname } from 'next/navigation';
 
 const THEME_OPTIONS = [
   { id: 'light' as const, label: 'Basic Light' },
@@ -16,11 +18,36 @@ const THEME_OPTIONS = [
 export default function Header() {
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isThemeDropdownOpen, setIsThemeDropdownOpen] = useState(false);
+  const [isDashDropdownOpen, setIsDashDropdownOpen] = useState(false);
+  const [dashboards, setDashboards] = useState<Array<{ id: number; name: string }>>([]);
+  const [dashError, setDashError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const dashDropdownRef = useRef<HTMLDivElement>(null);
   const userName = 'John Doe'; // Default user name for now
   const { theme, setTheme } = useTheme();
-  const { navigateToSettings } = useNavigation();
+  const { navigateToSettings, navigateToChat, navigateToDashboard } = useNavigation();
+  const { apiBaseUrl, appSettings } = useApiConfig();
+  const pathname = usePathname();
+  const isDashboardView = pathname?.startsWith('/dashboard/');
+  const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   const currentThemeLabel = THEME_OPTIONS.find((o) => o.id === theme)?.label ?? theme;
+
+  const fetchDashboards = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/dashboards?user_name=${encodeURIComponent(userName)}`);
+      if (!res.ok) throw new Error('Failed to load dashboards');
+      const data = await res.json();
+      const list = Array.isArray(data) ? data : [];
+      setDashboards(
+        list
+          .filter((d: any) => typeof d?.id === 'number' && typeof d?.name === 'string')
+          .map((d: any) => ({ id: d.id, name: d.name }))
+      );
+      setDashError(null);
+    } catch (e) {
+      setDashError(e instanceof Error ? e.message : 'Failed to load dashboards');
+    }
+  }, [apiBaseUrl, userName]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -29,6 +56,9 @@ export default function Header() {
         setIsDropdownOpen(false);
         setIsThemeDropdownOpen(false);
       }
+      if (dashDropdownRef.current && !dashDropdownRef.current.contains(event.target as Node)) {
+        setIsDashDropdownOpen(false);
+      }
     }
 
     document.addEventListener('mousedown', handleClickOutside);
@@ -36,6 +66,23 @@ export default function Header() {
       document.removeEventListener('mousedown', handleClickOutside);
     };
   }, []);
+
+  useEffect(() => {
+    if (!dashboardsEnabled) return;
+    fetchDashboards();
+  }, [fetchDashboards, dashboardsEnabled]);
+
+  useEffect(() => {
+    if (dashboardsEnabled && isDashDropdownOpen) {
+      fetchDashboards();
+    }
+  }, [isDashDropdownOpen, fetchDashboards, dashboardsEnabled]);
+
+  useEffect(() => {
+    if (!dashboardsEnabled) {
+      setIsDashDropdownOpen(false);
+    }
+  }, [dashboardsEnabled]);
 
   return (
     <header className="w-full h-14 bg-app-surface border-b border-app-border flex items-center justify-between px-6 z-50">
@@ -53,6 +100,61 @@ export default function Header() {
 
       {/* Actions Section */}
       <div className="flex items-center gap-3">
+        {isDashboardView && (
+          <button
+            onClick={() => navigateToChat()}
+            className="p-2 rounded-full hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted hover:text-app-text"
+            title="Home"
+            aria-label="Home"
+          >
+            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 11l9-7 9 7M5 10v10h5v-6h4v6h5V10" />
+            </svg>
+          </button>
+        )}
+
+        {/* Dashboards Dropdown */}
+        {dashboardsEnabled && (
+          <div className="relative" ref={dashDropdownRef}>
+            <button
+              onClick={() => setIsDashDropdownOpen((v) => !v)}
+              className="p-2 rounded-full hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted hover:text-app-text"
+              title="Dashboards"
+              aria-label="Dashboards"
+            >
+              <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 3h8v8H3V3zm10 0h8v5h-8V3zM3 13h8v8H3v-8zm10 7h8v-9h-8v9z" />
+              </svg>
+            </button>
+            {isDashDropdownOpen && (
+              <div className="absolute right-0 mt-2 w-72 bg-app-surface rounded-lg shadow-lg border border-app-border py-1 z-50">
+                <div className="px-3 py-2 border-b border-app-border text-xs uppercase tracking-wide font-semibold text-app-text-muted">
+                  Dashboards
+                </div>
+                {dashError && (
+                  <div className="px-3 py-2 text-xs text-red-600 dark:text-red-400">{dashError}</div>
+                )}
+                {!dashError && dashboards.length === 0 && (
+                  <div className="px-3 py-2 text-sm text-app-text-muted">No dashboards yet</div>
+                )}
+                {dashboards.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => {
+                      setIsDashDropdownOpen(false);
+                      navigateToDashboard(d.id);
+                    }}
+                    className="w-full text-left px-3 py-2 text-sm text-app-text hover:bg-app-sidebar-item-hover"
+                  >
+                    {d.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Settings Icon */}
         <button
           onClick={() => navigateToSettings()}

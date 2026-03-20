@@ -262,6 +262,49 @@ class A2AThreadMapping(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+# User-scoped dashboard containers (user-specific for now; no sharing)
+class Dashboard(Base):
+    __tablename__ = "dashboards"
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    user_name = Column(String(255), nullable=False, default="John Doe", index=True)
+    name = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    visualizations = relationship(
+        "DashboardVisualization",
+        back_populates="dashboard",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class DashboardVisualization(Base):
+    __tablename__ = "dashboard_visualizations"
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    dashboard_id = Column(
+        Integer,
+        ForeignKey("dashboards.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    title = Column(String(255), nullable=False)
+    sql_query = Column(Text, nullable=False)
+    vega_spec = Column(Text, nullable=False)  # JSON string
+    viz_type = Column(String(50), nullable=False, default="bar")
+    x_field = Column(String(255), nullable=True)
+    y_field = Column(String(255), nullable=True)
+    z_field = Column(String(255), nullable=True)
+    size = Column(String(20), nullable=False, default="medium")  # small|medium|large
+    order_index = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    dashboard = relationship("Dashboard", back_populates="visualizations")
+
+
 # Initialize database - create tables if they don't exist
 async def init_db():
     """Create all tables if they don't exist and migrate schema if needed."""
@@ -292,6 +335,8 @@ async def init_db():
             await migrate_worker_agents_tables(conn)
             # Create a2a_thread_mappings table if it doesn't exist
             await migrate_a2a_thread_mapping_table(conn)
+            # Create dashboard tables and align layout columns if needed
+            await migrate_dashboard_tables(conn)
         # Seed app_settings defaults (outside conn so we can use async session)
         await seed_app_settings_defaults_v2()
         # Seed agent_mode default
@@ -664,6 +709,57 @@ async def migrate_a2a_thread_mapping_table(conn):
         traceback.print_exc()
 
 
+async def migrate_dashboard_tables(conn):
+    """Create dashboards and dashboard_visualizations tables and add new columns when missing."""
+    try:
+        def create_if_missing(sync_conn):
+            inspector = inspect(sync_conn)
+            names = [n.lower() for n in inspector.get_table_names()]
+
+            if "dashboards" not in names:
+                Dashboard.__table__.create(sync_conn, checkfirst=True)
+                print("[MIGRATION] Created dashboards table")
+            else:
+                print("[MIGRATION] dashboards table already exists")
+
+            if "dashboard_visualizations" not in names:
+                DashboardVisualization.__table__.create(sync_conn, checkfirst=True)
+                print("[MIGRATION] Created dashboard_visualizations table")
+            else:
+                print("[MIGRATION] dashboard_visualizations table already exists; checking columns...")
+                columns = inspector.get_columns("dashboard_visualizations")
+                col_names = [c["name"].lower() for c in columns]
+                if "viz_type" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD viz_type VARCHAR(50) DEFAULT 'bar'"))
+                    print("[MIGRATION] Added viz_type to dashboard_visualizations")
+                if "x_field" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD x_field VARCHAR(255)"))
+                    print("[MIGRATION] Added x_field to dashboard_visualizations")
+                if "y_field" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD y_field VARCHAR(255)"))
+                    print("[MIGRATION] Added y_field to dashboard_visualizations")
+                if "z_field" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD z_field VARCHAR(255)"))
+                    print("[MIGRATION] Added z_field to dashboard_visualizations")
+                if "size" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD size VARCHAR(20) DEFAULT 'medium'"))
+                    print("[MIGRATION] Added size to dashboard_visualizations")
+                if "order_index" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD order_index INTEGER DEFAULT 0"))
+                    print("[MIGRATION] Added order_index to dashboard_visualizations")
+                if "created_at" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD created_at TIMESTAMP"))
+                    print("[MIGRATION] Added created_at to dashboard_visualizations")
+                if "updated_at" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE dashboard_visualizations ADD updated_at TIMESTAMP"))
+                    print("[MIGRATION] Added updated_at to dashboard_visualizations")
+        await conn.run_sync(create_if_missing)
+    except Exception as e:
+        print(f"[MIGRATION] migrate_dashboard_tables: {e}")
+        import traceback
+        traceback.print_exc()
+
+
 async def seed_agent_mode_default():
     """Seed agent_mode=react in app_settings if not present."""
     from sqlalchemy import select as sa_select, text
@@ -713,6 +809,19 @@ async def seed_app_settings_defaults_v2():
                     {"key": "supervisor_prompt", "value": ""}
                 )
                 print("[INIT_DB] Seeded supervisor_prompt")
+
+            # Seed dashboard SQL execution tool preference (blank = auto-resolve by suffix)
+            result3 = await session.execute(
+                text("SELECT 1 FROM app_settings WHERE key = 'dashboard_sql_tool_name'")
+            )
+            if result3.scalar() is not None:
+                print("[INIT_DB] app_settings: dashboard_sql_tool_name already exists.")
+            else:
+                await session.execute(
+                    text("INSERT INTO app_settings (key, value) VALUES (:key, :value)"),
+                    {"key": "dashboard_sql_tool_name", "value": ""}
+                )
+                print("[INIT_DB] Seeded dashboard_sql_tool_name")
 
             await session.commit()
             

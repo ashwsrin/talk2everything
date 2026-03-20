@@ -6,6 +6,9 @@ const BOOTSTRAP_URL = '';
 
 export interface AppSettings {
   system_prompt: string;
+  execution_details_enabled: boolean;
+  sql_sandbox_enabled: boolean;
+  dashboards_enabled: boolean;
 }
 
 interface ApiConfigContextType {
@@ -34,6 +37,9 @@ export function ApiConfigProvider({ children }: { children: React.ReactNode }) {
       setApiBaseUrlState(BOOTSTRAP_URL);
       setAppSettings({
         system_prompt: data.system_prompt ?? '',
+        execution_details_enabled: data.execution_details_enabled !== false,
+        sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
+        dashboards_enabled: data.dashboards_enabled !== false,
       });
     } catch {
       setApiBaseUrlState(BOOTSTRAP_URL);

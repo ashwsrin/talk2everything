@@ -14,7 +14,7 @@ import logging
 import re
 
 from app.config import settings
-from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping
+from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization
 from app.mcp_manager import mcp_manager, _sanitize_tool_name_for_oci
 from app.tool_visibility import is_tool_enabled, set_tool_visibility
 from app.tool_description import (
@@ -37,7 +37,8 @@ from app.agent import (
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_SUPERVISOR_PROMPT,
 )
-from app.services.title_generator import generate_and_save_conversation_title
+from app.services.title_generator import generate_and_save_conversation_title, generate_visualization_title
+from app.services.dashboard_explainer import generate_visualization_explanation
 from app.app_settings import get_app_settings, set_app_settings
 from datetime import datetime, timedelta
 
@@ -66,12 +67,139 @@ def _encode_stream_event_line(event_payload: Dict[str, Any]) -> str:
     return f"{STREAM_EVENT_PREFIX}{json.dumps(event_payload, default=_safe_json_default)}\n"
 
 
+PENDING_ASSISTANT_PLACEHOLDER = "Generating response..."
+
+
+def _resolve_assistant_response_text(full_response: str, last_state: Optional[Dict[str, Any]]) -> str:
+    text = (full_response or "").strip()
+    if not text and last_state and last_state.get("messages"):
+        msgs = last_state["messages"]
+        if msgs:
+            last = msgs[-1]
+            if isinstance(last, AIMessage):
+                content = getattr(last, "content", None) or ""
+                if isinstance(content, str) and content.strip():
+                    text = content.strip()
+    if not text:
+        messages = last_state.get("messages") or [] if isinstance(last_state, dict) else []
+        tool_invocation_count = sum(1 for m in messages if isinstance(m, ToolMessage))
+        if tool_invocation_count >= MAX_TOOL_INVOCATIONS:
+            return (
+                f"Maximum number of tool invocations ({MAX_TOOL_INVOCATIONS}) reached for this question. "
+                "Execution has been stopped. Use the execution details icon below to view the full trace of prompts, responses, and tool calls."
+            )
+        return "I couldn't generate a response for that request. Please try again or rephrase your question."
+    return text
+
+
+def _build_assistant_execution_metadata(
+    prompt_messages: List[Dict[str, Any]],
+    model_id: str,
+    last_state: Optional[Dict[str, Any]],
+    capture: Optional[Dict[str, Any]],
+    *,
+    pending: bool = False,
+    pending_approval: bool = False,
+) -> Dict[str, Any]:
+    tool_calls = _tool_calls_from_state_messages(last_state.get("messages") or []) if isinstance(last_state, dict) else []
+    if not tool_calls and isinstance(capture, dict):
+        raw_response = capture.get("raw_response") or {}
+        raw_tc = raw_response.get("tool_calls") if isinstance(raw_response, dict) else None
+        if raw_tc and isinstance(raw_tc, list):
+            tool_calls = _tool_calls_from_raw_response(
+                raw_tc,
+                last_state.get("messages") or [] if isinstance(last_state, dict) else [],
+            )
+    if not tool_calls and isinstance(capture, dict) and isinstance(capture.get("raw_response"), dict):
+        tool_calls = _tool_calls_from_raw_response_dict(capture["raw_response"])
+
+    meta: Dict[str, Any] = {
+        "prompt_messages": prompt_messages,
+        "tool_calls": tool_calls,
+        "model_id": model_id,
+    }
+    if pending:
+        meta["pending"] = True
+    if pending_approval:
+        meta["pending_approval"] = True
+    if isinstance(capture, dict):
+        if "full_prompt" in capture:
+            meta["full_prompt"] = capture["full_prompt"]
+        if "raw_response" in capture:
+            meta["raw_response"] = capture["raw_response"]
+        if capture.get("mode"):
+            meta["mode"] = capture["mode"]
+        if capture.get("supervisor_prompt"):
+            meta["supervisor_prompt"] = capture["supervisor_prompt"]
+        if capture.get("worker_executions"):
+            meta["worker_executions"] = capture["worker_executions"]
+    try:
+        graph_mermaid = get_graph_mermaid()
+        if graph_mermaid:
+            meta["graph_mermaid"] = graph_mermaid
+    except Exception:
+        pass
+    return meta
+
+
+async def _save_or_update_assistant_message(
+    conversation_id: int,
+    *,
+    assistant_message_id: Optional[int],
+    content: str,
+    execution_metadata: Dict[str, Any],
+    created_at: Optional[datetime] = None,
+) -> Optional[int]:
+    from app.database import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as db:
+        assistant_msg = None
+        if assistant_message_id is not None:
+            msg_result = await db.execute(select(ChatMessage).where(ChatMessage.id == assistant_message_id))
+            assistant_msg = msg_result.scalar_one_or_none()
+
+        if assistant_msg is None:
+            assistant_msg = ChatMessage(
+                role="assistant",
+                content=content[:10000],
+                created_at=created_at or datetime.utcnow(),
+                conversation_id=conversation_id,
+                execution_metadata=json.dumps(execution_metadata, default=_safe_json_default),
+            )
+            db.add(assistant_msg)
+            await db.flush()
+        else:
+            assistant_msg.content = content[:10000]
+            assistant_msg.execution_metadata = json.dumps(execution_metadata, default=_safe_json_default)
+
+        conv_result = await db.execute(select(Conversation).where(Conversation.id == conversation_id))
+        conversation = conv_result.scalar_one_or_none()
+        if conversation:
+            conversation.updated_at = datetime.utcnow()
+        await db.commit()
+        return int(assistant_msg.id) if getattr(assistant_msg, "id", None) is not None else assistant_message_id
+
+
 router = APIRouter(prefix="/api", tags=["api"])
 
 
 # --- App settings (GET/PUT) ---
 class AppSettingsUpdate(BaseModel):
     system_prompt: Optional[str] = None
+    execution_details_enabled: Optional[bool] = None
+    sql_sandbox_enabled: Optional[bool] = None
+    dashboards_enabled: Optional[bool] = None
+
+
+def _setting_enabled(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if not text:
+        return default
+    return text in {"1", "true", "yes", "on"}
 
 
 @router.get("/settings")
@@ -91,6 +219,9 @@ async def get_settings():
     # Return the default system prompt template when not yet configured
     if not data.get("system_prompt"):
         data["system_prompt"] = DEFAULT_SYSTEM_PROMPT_TEMPLATE.strip()
+    data["execution_details_enabled"] = _setting_enabled(data.get("execution_details_enabled"), True)
+    data["sql_sandbox_enabled"] = _setting_enabled(data.get("sql_sandbox_enabled"), True)
+    data["dashboards_enabled"] = _setting_enabled(data.get("dashboards_enabled"), True)
     return data
 
 
@@ -100,8 +231,11 @@ async def put_settings(body: AppSettingsUpdate):
     data = body.model_dump(exclude_unset=True)
     if "system_prompt" in data:
         data["system_prompt"] = (data["system_prompt"] or "").strip()
+    for key in ("execution_details_enabled", "sql_sandbox_enabled", "dashboards_enabled"):
+        if key in data:
+            data[key] = "true" if bool(data[key]) else "false"
     await set_app_settings(data)
-    return await get_app_settings()
+    return await get_settings()
 
 
 # Admin: model configs (for dropdown selection later)
@@ -310,6 +444,102 @@ class WorkerAgentResponse(BaseModel):
         from_attributes = True
 
 
+class DashboardCreate(BaseModel):
+    name: str
+    user_name: Optional[str] = "John Doe"
+
+
+class DashboardUpdate(BaseModel):
+    name: str
+
+
+class DashboardResponse(BaseModel):
+    id: int
+    name: str
+    user_name: str
+    created_at: str
+    updated_at: str
+
+
+class DashboardVizCreate(BaseModel):
+    title: str
+    sql_query: str
+    viz_type: Literal[
+        "bar",
+        "grouped_bar",
+        "stacked_bar",
+        "normalized_stacked_bar",
+        "line",
+        "area",
+        "point",
+        "scatter_bubble",
+        "histogram",
+        "heatmap",
+        "kpi",
+        "pie",
+        "table",
+    ] = "bar"
+    x_field: Optional[str] = None
+    y_field: Optional[str] = None
+    z_field: Optional[str] = None
+    size: Literal["small", "medium", "large"] = "medium"
+    vega_spec: Optional[Dict[str, Any]] = None
+
+
+class DashboardVizUpdate(BaseModel):
+    title: Optional[str] = None
+    sql_query: Optional[str] = None
+    viz_type: Optional[Literal[
+        "bar",
+        "grouped_bar",
+        "stacked_bar",
+        "normalized_stacked_bar",
+        "line",
+        "area",
+        "point",
+        "scatter_bubble",
+        "histogram",
+        "heatmap",
+        "kpi",
+        "pie",
+        "table",
+    ]] = None
+    x_field: Optional[str] = None
+    y_field: Optional[str] = None
+    z_field: Optional[str] = None
+    size: Optional[Literal["small", "medium", "large"]] = None
+    order_index: Optional[int] = None
+    vega_spec: Optional[Dict[str, Any]] = None
+
+
+class DashboardReorderItem(BaseModel):
+    id: int
+    order_index: int
+
+
+class DashboardReorderRequest(BaseModel):
+    items: List[DashboardReorderItem]
+
+
+class DashboardSuggestRequest(BaseModel):
+    sql_query: str
+    user_question: Optional[str] = None
+
+
+class DashboardSettingUpdate(BaseModel):
+    sql_tool_name: str
+
+
+class DashboardExplainRequest(BaseModel):
+    title: str
+    sql_query: str
+    viz_type: Optional[str] = None
+    x_field: Optional[str] = None
+    y_field: Optional[str] = None
+    z_field: Optional[str] = None
+    rows: List[Dict[str, Any]]
+
+
 def _worker_to_response(worker: WorkerAgent) -> dict:
     """Convert WorkerAgent ORM object to response dict."""
     try:
@@ -344,6 +574,398 @@ def _worker_to_response(worker: WorkerAgent) -> dict:
         "created_at": worker.created_at.isoformat() if worker.created_at else "",
         "tools": [m.tool_name for m in (worker.tool_mappings or [])],
     }
+
+
+def _dashboard_to_response(d: Dashboard) -> Dict[str, Any]:
+    return {
+        "id": d.id,
+        "name": d.name,
+        "user_name": d.user_name,
+        "created_at": d.created_at.isoformat() if d.created_at else "",
+        "updated_at": d.updated_at.isoformat() if d.updated_at else "",
+    }
+
+
+async def _next_table_id(db: AsyncSession, model, id_attr) -> int:
+    result = await db.execute(select(func.max(id_attr)))
+    return int(result.scalar() or 0) + 1
+
+
+def _normalize_rows_from_sql_result(result: Any) -> List[Dict[str, Any]]:
+    """Best-effort normalization of NL2SQL execute_read_only_sql output into list-of-dicts."""
+    if isinstance(result, list):
+        if result and isinstance(result[0], dict):
+            return result
+        return []
+    if not isinstance(result, dict):
+        return []
+
+    # Common shapes seen across MCP adapters
+    rows = result.get("rows")
+    cols = result.get("columns")
+    if isinstance(rows, list):
+        if rows and isinstance(rows[0], dict):
+            return rows
+        if rows and isinstance(rows[0], list) and isinstance(cols, list):
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                if isinstance(r, list):
+                    out.append({str(cols[i]): r[i] if i < len(r) else None for i in range(len(cols))})
+            return out
+        return []
+
+    data = result.get("data")
+    if isinstance(data, list):
+        if data and isinstance(data[0], dict):
+            return data
+        if data and isinstance(data[0], list) and isinstance(cols, list):
+            out2: List[Dict[str, Any]] = []
+            for r in data:
+                if isinstance(r, list):
+                    out2.append({str(cols[i]): r[i] if i < len(r) else None for i in range(len(cols))})
+            return out2
+    if isinstance(result.get("result"), list) and result["result"] and isinstance(result["result"][0], dict):
+        return result["result"]
+    return []
+
+
+def _looks_numeric(value: Any) -> bool:
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        try:
+            float(value.replace(",", ""))
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _looks_datetime(value: Any) -> bool:
+    if isinstance(value, datetime):
+        return True
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s:
+        return False
+    patterns = ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d", "%d-%b-%y", "%d-%b-%Y")
+    for p in patterns:
+        try:
+            datetime.strptime(s, p)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _infer_field_type(rows: List[Dict[str, Any]], field: Optional[str]) -> str:
+    if not field or not rows:
+        return "nominal"
+    values = [r.get(field) for r in rows[:60] if r.get(field) is not None]
+    if not values:
+        return "nominal"
+    numeric_count = sum(1 for v in values if _looks_numeric(v))
+    datetime_count = sum(1 for v in values if _looks_datetime(v))
+    if datetime_count >= max(1, len(values) // 2):
+        return "temporal"
+    if numeric_count >= max(1, len(values) // 2):
+        return "quantitative"
+    return "nominal"
+
+
+def _should_use_series_color(rows: List[Dict[str, Any]], z_field: Optional[str], x_field: Optional[str]) -> bool:
+    if not z_field or not rows:
+        return False
+    z_values = [r.get(z_field) for r in rows if r.get(z_field) is not None]
+    if not z_values:
+        return False
+    unique_z = len(set(z_values))
+    # Single series does not need color split.
+    if unique_z <= 1:
+        return False
+    # Too many series creates noise.
+    if unique_z > 12:
+        return False
+    # If almost every row has a unique series key, line won't visibly connect.
+    if unique_z >= max(2, int(len(z_values) * 0.7)):
+        return False
+    # If x is present, ensure at least one series has >1 point to draw a line.
+    if x_field:
+        counts: Dict[Any, int] = {}
+        for r in rows:
+            z = r.get(z_field)
+            x = r.get(x_field)
+            if z is None or x is None:
+                continue
+            counts[z] = counts.get(z, 0) + 1
+        if counts and max(counts.values()) < 2:
+            return False
+    return True
+
+
+def _pick_fields_for_viz(rows: List[Dict[str, Any]]) -> Dict[str, Optional[str]]:
+    if not rows:
+        return {"x": None, "y": None, "z": None}
+    sample = rows[0]
+    keys = [str(k) for k in sample.keys()]
+    numeric = []
+    categorical = []
+    for k in keys:
+        values = [r.get(k) for r in rows[:30]]
+        num_count = sum(1 for v in values if _looks_numeric(v))
+        if num_count >= max(1, len(values) // 2):
+            numeric.append(k)
+        else:
+            categorical.append(k)
+    temporal = [k for k in keys if _infer_field_type(rows, k) == "temporal"]
+    x = categorical[0] if categorical else (temporal[0] if temporal else (keys[0] if keys else None))
+    y = numeric[0] if numeric else (keys[1] if len(keys) > 1 else None)
+    z = categorical[1] if len(categorical) > 1 else None
+    n2 = numeric[1] if len(numeric) > 1 else None
+    return {"x": x, "y": y, "z": z, "n2": n2}
+
+
+def _collect_fields_by_type(rows: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    if not rows:
+        return {"numeric": [], "categorical": [], "temporal": []}
+    keys = [str(k) for k in rows[0].keys()]
+    numeric: List[str] = []
+    categorical: List[str] = []
+    temporal: List[str] = []
+    for k in keys:
+        t = _infer_field_type(rows, k)
+        if t == "quantitative":
+            numeric.append(k)
+        elif t == "temporal":
+            temporal.append(k)
+        else:
+            categorical.append(k)
+    return {"numeric": numeric, "categorical": categorical, "temporal": temporal}
+
+
+def _build_vega_spec(
+    rows: List[Dict[str, Any]],
+    title: str,
+    viz_type: str,
+    x_field: Optional[str],
+    y_field: Optional[str],
+    z_field: Optional[str] = None,
+) -> Dict[str, Any]:
+    fields_by_type = _collect_fields_by_type(rows)
+    numeric_fields = fields_by_type.get("numeric", [])
+    categorical_fields = fields_by_type.get("categorical", [])
+    base: Dict[str, Any] = {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "title": title,
+        "data": {"values": rows},
+        "width": "container",
+        "height": 320,
+    }
+    if viz_type == "table":
+        return {
+            **base,
+            "mark": "text",
+            "encoding": {
+                "text": {"field": y_field or x_field or ""},
+                "y": {"field": x_field or y_field or "", "type": "nominal"},
+            },
+        }
+    if viz_type == "pie":
+        return {
+            **base,
+            "mark": {"type": "arc", "innerRadius": 40},
+            "encoding": {
+                "theta": {"field": y_field or x_field or "", "type": "quantitative"},
+                "color": {"field": x_field or y_field or "", "type": "nominal"},
+                **({"tooltip": [{"field": x_field}, {"field": y_field}]} if x_field and y_field else {}),
+            },
+        }
+    if viz_type == "kpi":
+        metric_field = y_field if (y_field and _infer_field_type(rows, y_field) == "quantitative") else (numeric_fields[0] if numeric_fields else y_field or x_field or "")
+        return {
+            **base,
+            "mark": {"type": "text", "fontSize": 48, "fontWeight": "bold", "align": "center", "baseline": "middle"},
+            "transform": [{"aggregate": [{"op": "sum", "field": metric_field, "as": "value"}]}],
+            "encoding": {
+                "text": {"field": "value", "type": "quantitative", "format": ",.2f"},
+            },
+            "width": "container",
+            "height": 180,
+        }
+    if viz_type == "histogram":
+        metric_field = x_field if (x_field and _infer_field_type(rows, x_field) == "quantitative") else (y_field if (y_field and _infer_field_type(rows, y_field) == "quantitative") else (numeric_fields[0] if numeric_fields else ""))
+        if not metric_field:
+            viz_type = "bar"
+        else:
+            return {
+                **base,
+                "mark": "bar",
+                "encoding": {
+                    "x": {"field": metric_field, "type": "quantitative", "bin": True},
+                    "y": {"aggregate": "count", "type": "quantitative"},
+                    "tooltip": [{"field": metric_field, "type": "quantitative"}],
+                },
+            }
+    if viz_type == "heatmap":
+        # Uses x + z as two dimensions and y as metric intensity.
+        x_dim = x_field or (categorical_fields[0] if categorical_fields else "")
+        y_dim = z_field or (categorical_fields[1] if len(categorical_fields) > 1 else "")
+        metric_field = y_field if (y_field and _infer_field_type(rows, y_field) == "quantitative") else (numeric_fields[0] if numeric_fields else "")
+        if not (x_dim and y_dim and metric_field):
+            viz_type = "bar"
+        else:
+            return {
+                **base,
+                "mark": "rect",
+                "encoding": {
+                    "x": {"field": x_dim, "type": "nominal"},
+                    "y": {"field": y_dim, "type": "nominal"},
+                    "color": {"field": metric_field, "type": "quantitative", "aggregate": "sum"},
+                    "tooltip": [{"field": x_dim}, {"field": y_dim}, {"field": metric_field}],
+                },
+            }
+    if viz_type == "scatter_bubble":
+        x_num = x_field if (x_field and _infer_field_type(rows, x_field) == "quantitative") else (numeric_fields[0] if numeric_fields else None)
+        y_num = y_field if (y_field and _infer_field_type(rows, y_field) == "quantitative" and y_field != x_num) else (numeric_fields[1] if len(numeric_fields) > 1 else None)
+        if not x_num:
+            x_num = y_field if y_field and _infer_field_type(rows, y_field) == "quantitative" else None
+        if not y_num:
+            y_num = numeric_fields[0] if numeric_fields and numeric_fields[0] != x_num else None
+        if not (x_num and y_num):
+            viz_type = "point"
+        else:
+            size_field = None
+            if len(numeric_fields) > 2:
+                for nf in numeric_fields:
+                    if nf not in (x_num, y_num):
+                        size_field = nf
+                        break
+            use_color_series = _should_use_series_color(rows, z_field, x_field)
+            enc: Dict[str, Any] = {
+                "x": {"field": x_num, "type": "quantitative"},
+                "y": {"field": y_num, "type": "quantitative"},
+                "tooltip": [{"field": f} for f in [x_num, y_num, z_field, size_field] if f],
+            }
+            if use_color_series:
+                enc["color"] = {"field": z_field or "", "type": "nominal"}
+            if size_field:
+                enc["size"] = {"field": size_field, "type": "quantitative"}
+            return {
+                **base,
+                "mark": {"type": "circle", "opacity": 0.75, "stroke": "#111827", "strokeWidth": 0.4},
+                "encoding": enc,
+            }
+    if viz_type == "grouped_bar":
+        # Grouped bars need a usable series split field; fallback to bar if unavailable.
+        use_group = _should_use_series_color(rows, z_field, x_field)
+        if not use_group:
+            viz_type = "bar"
+        else:
+            return {
+                **base,
+                "mark": "bar",
+                "encoding": {
+                    "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
+                    "xOffset": {"field": z_field or ""},
+                    "y": {"field": y_field or x_field or "", "type": "quantitative"},
+                    "color": {"field": z_field or "", "type": "nominal"},
+                    "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
+                },
+            }
+    if viz_type == "stacked_bar":
+        # Stacked bars also depend on a meaningful series field.
+        use_stack = _should_use_series_color(rows, z_field, x_field)
+        if not use_stack:
+            viz_type = "bar"
+        else:
+            return {
+                **base,
+                "mark": "bar",
+                "encoding": {
+                    "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
+                    "y": {"field": y_field or x_field or "", "type": "quantitative", "stack": "zero"},
+                    "color": {"field": z_field or "", "type": "nominal"},
+                    "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
+                },
+            }
+    if viz_type == "normalized_stacked_bar":
+        use_stack = _should_use_series_color(rows, z_field, x_field)
+        if not use_stack:
+            viz_type = "bar"
+        else:
+            return {
+                **base,
+                "mark": "bar",
+                "encoding": {
+                    "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
+                    "y": {"field": y_field or x_field or "", "type": "quantitative", "stack": "normalize"},
+                    "color": {"field": z_field or "", "type": "nominal"},
+                    "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
+                },
+            }
+    mark: Any = viz_type if viz_type in ("bar", "line", "area", "point") else "bar"
+    x_type = _infer_field_type(rows, x_field or y_field)
+    if viz_type == "line":
+        # For line charts, categorical sequence renders better as ordinal.
+        if x_type == "nominal":
+            x_type = "ordinal"
+        mark = {"type": "line", "point": True}
+    use_color_series = _should_use_series_color(rows, z_field, x_field)
+    encoding: Dict[str, Any] = {
+        "x": {"field": x_field or y_field or "", "type": x_type},
+        "y": {"field": y_field or x_field or "", "type": "quantitative"},
+    }
+    if use_color_series:
+        encoding["color"] = {"field": z_field, "type": "nominal"}
+    tooltip_fields = [x_field, y_field]
+    if use_color_series:
+        tooltip_fields.append(z_field)
+    encoding["tooltip"] = [{"field": f} for f in tooltip_fields if f]
+    return {**base, "mark": mark, "encoding": encoding}
+
+
+async def _get_dashboard_sql_tool_name() -> str:
+    app_settings = await get_app_settings()
+    return (app_settings.get("dashboard_sql_tool_name") or "").strip()
+
+
+async def _resolve_dashboard_sql_tool():
+    from app.mcp_manager import ACTIVE_TOOLS
+    preferred = await _get_dashboard_sql_tool_name()
+    tool = None
+    if preferred:
+        for t in ACTIVE_TOOLS:
+            if t.name == preferred:
+                tool = t
+                break
+    if tool is None:
+        for t in ACTIVE_TOOLS:
+            if t.name.endswith("execute_read_only_sql"):
+                tool = t
+                break
+    return tool
+
+
+async def _execute_dashboard_sql(sql_query: str) -> Any:
+    from app.sql_validator import validate_read_only_sql, normalize_read_only_sql
+    normalized_sql = normalize_read_only_sql(sql_query)
+    rejection = validate_read_only_sql(normalized_sql)
+    if rejection is not None:
+        raise HTTPException(status_code=400, detail=f"Read-only violation: {rejection}")
+    tool = await _resolve_dashboard_sql_tool()
+    if tool is None:
+        raise HTTPException(status_code=503, detail="No SQL execution tool available for dashboards")
+    try:
+        result = await tool.ainvoke({"sql_query": normalized_sql})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Dashboard SQL execution failed: {str(e)}")
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except Exception:
+            pass
+    return result
 
 
 @router.get("/workers")
@@ -503,6 +1125,464 @@ async def set_worker_tools(worker_id: int, body: dict, db: AsyncSession = Depend
     worker = result.scalar_one()
     await _rebuild_graph_if_supervisor()
     return _worker_to_response(worker)
+
+
+# --- Dashboards ---
+
+@router.get("/dashboards")
+async def get_dashboards(user_name: str = "John Doe", db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(Dashboard).where(Dashboard.user_name == user_name).order_by(Dashboard.updated_at.desc(), Dashboard.id.desc())
+    )
+    dashboards = result.scalars().all()
+    return [_dashboard_to_response(d) for d in dashboards]
+
+
+@router.post("/dashboards")
+async def create_dashboard(body: DashboardCreate, db: AsyncSession = Depends(get_db)):
+    name = (body.name or "").strip()
+    user_name = (body.user_name or "John Doe").strip() or "John Doe"
+    if not name:
+        raise HTTPException(status_code=400, detail="Dashboard name is required")
+    existing = await db.execute(
+        select(Dashboard).where(Dashboard.user_name == user_name, Dashboard.name == name)
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"Dashboard '{name}' already exists")
+    next_id = await _next_table_id(db, Dashboard, Dashboard.id)
+    d = Dashboard(id=next_id, name=name, user_name=user_name, created_at=datetime.utcnow(), updated_at=datetime.utcnow())
+    db.add(d)
+    await db.commit()
+    await db.refresh(d)
+    return _dashboard_to_response(d)
+
+
+@router.get("/dashboards/{dashboard_id}")
+async def get_dashboard(dashboard_id: int, user_name: str = "John Doe", db: AsyncSession = Depends(get_db)):
+    from sqlalchemy.orm import selectinload
+    result = await db.execute(
+        select(Dashboard)
+        .options(selectinload(Dashboard.visualizations))
+        .where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name)
+    )
+    d = result.scalar_one_or_none()
+    if not d:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    return {
+        **_dashboard_to_response(d),
+        "visualizations": [
+            {
+                "id": v.id,
+                "title": v.title,
+                "sql_query": v.sql_query,
+                "viz_type": v.viz_type,
+                "x_field": v.x_field,
+                "y_field": v.y_field,
+                "z_field": v.z_field,
+                "size": v.size,
+                "order_index": v.order_index,
+                "vega_spec": json.loads(v.vega_spec) if v.vega_spec else {},
+            }
+            for v in sorted(d.visualizations, key=lambda x: (x.order_index, x.id))
+        ],
+    }
+
+
+@router.put("/dashboards/{dashboard_id}")
+async def update_dashboard(dashboard_id: int, body: DashboardUpdate, user_name: str = "John Doe", db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    d = result.scalar_one_or_none()
+    if not d:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    new_name = (body.name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Dashboard name is required")
+    dup = await db.execute(
+        select(Dashboard).where(Dashboard.user_name == user_name, Dashboard.name == new_name, Dashboard.id != dashboard_id)
+    )
+    if dup.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"Dashboard '{new_name}' already exists")
+    d.name = new_name
+    d.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(d)
+    return _dashboard_to_response(d)
+
+
+@router.delete("/dashboards/{dashboard_id}")
+async def delete_dashboard(dashboard_id: int, user_name: str = "John Doe", db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    d = result.scalar_one_or_none()
+    if not d:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    await db.delete(d)
+    await db.commit()
+    return {"status": "deleted", "id": dashboard_id}
+
+
+@router.get("/dashboard-sql-tools")
+async def get_dashboard_sql_tools():
+    from app.mcp_manager import ACTIVE_TOOLS
+    tools = [
+        {"name": t.name, "description": str(getattr(t, "description", "") or "")[:200]}
+        for t in ACTIVE_TOOLS
+        if "sql" in t.name.lower() or t.name.endswith("execute_read_only_sql")
+    ]
+    current = await _get_dashboard_sql_tool_name()
+    return {"tools": tools, "selected": current}
+
+
+@router.put("/dashboard-sql-tools")
+async def set_dashboard_sql_tool(body: DashboardSettingUpdate):
+    name = (body.sql_tool_name or "").strip()
+    await set_app_settings({"dashboard_sql_tool_name": name})
+    return {"selected": name}
+
+
+@router.post("/dashboards/suggestions")
+async def get_dashboard_suggestions(body: DashboardSuggestRequest, user_name: str = "John Doe", db: AsyncSession = Depends(get_db)):
+    from app.sql_validator import normalize_read_only_sql
+    sql_query = normalize_read_only_sql((body.sql_query or "").strip())
+    if not sql_query:
+        raise HTTPException(status_code=400, detail="sql_query is required")
+    raw = await _execute_dashboard_sql(sql_query)
+    rows = _normalize_rows_from_sql_result(raw)
+    fields = _pick_fields_for_viz(rows)
+    fields_by_type = _collect_fields_by_type(rows)
+    numeric_fields = fields_by_type.get("numeric", [])
+    categorical_fields = fields_by_type.get("categorical", [])
+    can_split_series = _should_use_series_color(rows, fields.get("z"), fields.get("x"))
+    base_viz_type = "grouped_bar" if (fields.get("y") and can_split_series) else ("bar" if fields.get("y") else "table")
+    generated_title = await generate_visualization_title(
+        body.user_question,
+        sql_query,
+        base_viz_type,
+        fields.get("x"),
+        fields.get("y"),
+    )
+    default_title = (generated_title or "Visualization").strip()[:120] or "Visualization"
+
+    if fields.get("y"):
+        candidates = ["bar", "line", "point"]
+        if can_split_series:
+            candidates = ["grouped_bar", "stacked_bar", "normalized_stacked_bar"] + candidates
+        if len(categorical_fields) >= 2 and len(numeric_fields) >= 1:
+            candidates.append("heatmap")
+        if len(numeric_fields) >= 1:
+            candidates.extend(["histogram", "kpi"])
+        if len(numeric_fields) >= 2:
+            candidates.append("scatter_bubble")
+    else:
+        candidates = ["table"]
+        if len(numeric_fields) >= 1:
+            candidates.extend(["histogram", "kpi"])
+        if len(categorical_fields) >= 2 and len(numeric_fields) >= 1:
+            candidates.append("heatmap")
+        if len(numeric_fields) >= 2:
+            candidates.append("scatter_bubble")
+
+    # Keep order but de-duplicate
+    deduped_candidates: List[str] = []
+    seen: set[str] = set()
+    for c in candidates:
+        if c not in seen:
+            seen.add(c)
+            deduped_candidates.append(c)
+    candidates = deduped_candidates
+    suggestions = []
+    for vt in candidates:
+        sx = fields.get("x")
+        sy = fields.get("y")
+        sz = fields.get("z")
+        if vt == "scatter_bubble":
+            sx = numeric_fields[0] if len(numeric_fields) > 0 else sx
+            sy = numeric_fields[1] if len(numeric_fields) > 1 else (numeric_fields[0] if len(numeric_fields) > 0 else sy)
+            sz = categorical_fields[0] if categorical_fields else sz
+        elif vt == "histogram":
+            sx = numeric_fields[0] if numeric_fields else (sy or sx)
+            sy = None
+            sz = None
+        elif vt == "kpi":
+            sy = numeric_fields[0] if numeric_fields else sy
+            sx = None
+            sz = None
+        elif vt == "heatmap":
+            sx = categorical_fields[0] if len(categorical_fields) > 0 else sx
+            sz = categorical_fields[1] if len(categorical_fields) > 1 else sz
+            sy = numeric_fields[0] if numeric_fields else sy
+
+        suggestions.append({
+            "title": default_title,
+            "viz_type": vt,
+            "x_field": sx,
+            "y_field": sy,
+            "z_field": sz,
+            "size": "medium",
+            "vega_spec": _build_vega_spec(rows, default_title, vt, sx, sy, sz),
+        })
+
+    dashboards_result = await db.execute(
+        select(Dashboard).where(Dashboard.user_name == user_name).order_by(Dashboard.updated_at.desc(), Dashboard.id.desc())
+    )
+    dashboards = dashboards_result.scalars().all()
+
+    return {
+        "rows_preview_count": len(rows),
+        "columns": list(rows[0].keys()) if rows else [],
+        "suggestions": suggestions,
+        "dashboards": [_dashboard_to_response(d) for d in dashboards],
+    }
+
+
+@router.post("/dashboards/{dashboard_id}/visualizations")
+async def create_dashboard_visualization(
+    dashboard_id: int,
+    body: DashboardVizCreate,
+    user_name: str = "John Doe",
+    db: AsyncSession = Depends(get_db),
+):
+    result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    d = result.scalar_one_or_none()
+    if not d:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+
+    from app.sql_validator import normalize_read_only_sql
+    sql_query = normalize_read_only_sql((body.sql_query or "").strip())
+    if not sql_query:
+        raise HTTPException(status_code=400, detail="sql_query is required")
+    raw = await _execute_dashboard_sql(sql_query)
+    rows = _normalize_rows_from_sql_result(raw)
+    fields = _pick_fields_for_viz(rows)
+    x_field = body.x_field or fields.get("x")
+    y_field = body.y_field or fields.get("y")
+    z_field = body.z_field or fields.get("z")
+    viz_type = (body.viz_type or "bar").strip().lower()
+    title_input = (body.title or "").strip()
+    if title_input:
+        title = title_input[:255]
+    else:
+        title = (await generate_visualization_title(
+            None,
+            sql_query,
+            viz_type,
+            x_field,
+            y_field,
+        ))[:255]
+        if not title:
+            title = "Visualization"
+    size = (body.size or "medium").strip().lower()
+    if size not in ("small", "medium", "large"):
+        size = "medium"
+
+    if body.vega_spec is not None:
+        vega_spec = body.vega_spec
+    else:
+        vega_spec = _build_vega_spec(rows, title, viz_type, x_field, y_field, z_field)
+
+    order_result = await db.execute(
+        select(func.max(DashboardVisualization.order_index)).where(DashboardVisualization.dashboard_id == dashboard_id)
+    )
+    next_order = int(order_result.scalar() or 0) + 1
+    next_id = await _next_table_id(db, DashboardVisualization, DashboardVisualization.id)
+    v = DashboardVisualization(
+        id=next_id,
+        dashboard_id=dashboard_id,
+        title=title,
+        sql_query=sql_query,
+        vega_spec=json.dumps(vega_spec, default=_safe_json_default),
+        viz_type=viz_type,
+        x_field=x_field,
+        y_field=y_field,
+        z_field=z_field,
+        size=size,
+        order_index=next_order,
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow(),
+    )
+    d.updated_at = datetime.utcnow()
+    db.add(v)
+    await db.commit()
+    await db.refresh(v)
+    return {
+        "id": v.id,
+        "dashboard_id": v.dashboard_id,
+        "title": v.title,
+        "sql_query": v.sql_query,
+        "viz_type": v.viz_type,
+        "x_field": v.x_field,
+        "y_field": v.y_field,
+        "z_field": v.z_field,
+        "size": v.size,
+        "order_index": v.order_index,
+        "vega_spec": json.loads(v.vega_spec) if v.vega_spec else {},
+    }
+
+
+@router.put("/dashboards/{dashboard_id}/visualizations/{viz_id}")
+async def update_dashboard_visualization(
+    dashboard_id: int,
+    viz_id: int,
+    body: DashboardVizUpdate,
+    user_name: str = "John Doe",
+    db: AsyncSession = Depends(get_db),
+):
+    dashboard_result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    dashboard = dashboard_result.scalar_one_or_none()
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    result = await db.execute(
+        select(DashboardVisualization).where(DashboardVisualization.id == viz_id, DashboardVisualization.dashboard_id == dashboard_id)
+    )
+    v = result.scalar_one_or_none()
+    if not v:
+        raise HTTPException(status_code=404, detail="Visualization not found")
+
+    if body.title is not None:
+        v.title = (body.title or "").strip()[:255] or v.title
+    if body.sql_query is not None:
+        from app.sql_validator import normalize_read_only_sql
+        v.sql_query = normalize_read_only_sql((body.sql_query or "").strip()) or v.sql_query
+    if body.viz_type is not None:
+        v.viz_type = body.viz_type
+    if body.x_field is not None:
+        v.x_field = body.x_field
+    if body.y_field is not None:
+        v.y_field = body.y_field
+    if body.z_field is not None:
+        v.z_field = body.z_field
+    if body.size is not None:
+        v.size = body.size
+    if body.order_index is not None:
+        v.order_index = int(body.order_index)
+    if body.vega_spec is not None:
+        v.vega_spec = json.dumps(body.vega_spec, default=_safe_json_default)
+
+    v.updated_at = datetime.utcnow()
+    dashboard.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(v)
+    return {"status": "updated", "id": v.id}
+
+
+@router.put("/dashboards/{dashboard_id}/visualizations/reorder")
+async def reorder_dashboard_visualizations(
+    dashboard_id: int,
+    body: DashboardReorderRequest,
+    user_name: str = "John Doe",
+    db: AsyncSession = Depends(get_db),
+):
+    dashboard_result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    dashboard = dashboard_result.scalar_one_or_none()
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    id_to_order = {int(i.id): int(i.order_index) for i in body.items}
+    result = await db.execute(select(DashboardVisualization).where(DashboardVisualization.dashboard_id == dashboard_id))
+    items = result.scalars().all()
+    for v in items:
+        if v.id in id_to_order:
+            v.order_index = id_to_order[v.id]
+            v.updated_at = datetime.utcnow()
+    dashboard.updated_at = datetime.utcnow()
+    await db.commit()
+    return {"status": "ok"}
+
+
+@router.delete("/dashboards/{dashboard_id}/visualizations/{viz_id}")
+async def delete_dashboard_visualization(
+    dashboard_id: int,
+    viz_id: int,
+    user_name: str = "John Doe",
+    db: AsyncSession = Depends(get_db),
+):
+    dashboard_result = await db.execute(select(Dashboard).where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name))
+    dashboard = dashboard_result.scalar_one_or_none()
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+    result = await db.execute(
+        select(DashboardVisualization).where(DashboardVisualization.id == viz_id, DashboardVisualization.dashboard_id == dashboard_id)
+    )
+    v = result.scalar_one_or_none()
+    if not v:
+        raise HTTPException(status_code=404, detail="Visualization not found")
+    await db.delete(v)
+    dashboard.updated_at = datetime.utcnow()
+    await db.commit()
+    return {"status": "deleted", "id": viz_id}
+
+
+@router.get("/dashboards/{dashboard_id}/runtime")
+async def get_dashboard_runtime(
+    dashboard_id: int,
+    user_name: str = "John Doe",
+    db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy.orm import selectinload
+    result = await db.execute(
+        select(Dashboard)
+        .options(selectinload(Dashboard.visualizations))
+        .where(Dashboard.id == dashboard_id, Dashboard.user_name == user_name)
+    )
+    dashboard = result.scalar_one_or_none()
+    if not dashboard:
+        raise HTTPException(status_code=404, detail="Dashboard not found")
+
+    visualizations_out: List[Dict[str, Any]] = []
+    for v in sorted(dashboard.visualizations, key=lambda x: (x.order_index, x.id)):
+        runtime_error = None
+        rows: List[Dict[str, Any]] = []
+        try:
+            raw = await _execute_dashboard_sql(v.sql_query)
+            rows = _normalize_rows_from_sql_result(raw)
+        except Exception as e:
+            runtime_error = str(e)
+        try:
+            stored_spec = json.loads(v.vega_spec) if v.vega_spec else {}
+        except Exception:
+            stored_spec = {}
+        if isinstance(stored_spec, dict):
+            stored_spec["data"] = {"values": rows}
+            if "title" not in stored_spec or not stored_spec.get("title"):
+                stored_spec["title"] = v.title
+        visualizations_out.append({
+            "id": v.id,
+            "title": v.title,
+            "sql_query": v.sql_query,
+            "viz_type": v.viz_type,
+            "x_field": v.x_field,
+            "y_field": v.y_field,
+            "z_field": v.z_field,
+            "size": v.size,
+            "order_index": v.order_index,
+            "vega_spec": stored_spec,
+            "rows_count": len(rows),
+            "runtime_error": runtime_error,
+        })
+
+    return {
+        **_dashboard_to_response(dashboard),
+        "visualizations": visualizations_out,
+    }
+
+
+@router.post("/dashboards/explain")
+async def explain_dashboard_visualization(body: DashboardExplainRequest):
+    rows = [
+        row for row in (body.rows or [])
+        if isinstance(row, dict)
+    ]
+    if not rows:
+        raise HTTPException(status_code=400, detail="Visualization data is required for explanation")
+
+    explanation = await generate_visualization_explanation(
+        title=body.title or "",
+        sql_query=body.sql_query or "",
+        viz_type=body.viz_type or "",
+        x_field=body.x_field,
+        y_field=body.y_field,
+        z_field=body.z_field,
+        rows=rows,
+    )
+    return explanation
 
 
 # --- Agent Mode (react / supervisor) ---
@@ -1047,6 +2127,7 @@ class MessageResponse(BaseModel):
     conversation_id: int
     attachments: Optional[List[Dict[str, Any]]] = None
     model_id: Optional[str] = None
+    is_pending: Optional[bool] = None
     worker_sequence: Optional[List[Dict[str, Any]]] = None
 
     class Config:
@@ -1514,6 +2595,8 @@ async def get_conversation_messages(
                 if isinstance(meta, dict) and meta.get("model_id"):
                     item["model_id"] = meta["model_id"]
                 if isinstance(meta, dict):
+                    if bool(meta.get("pending")) or bool(meta.get("pending_approval")):
+                        item["is_pending"] = True
                     worker_execs = meta.get("worker_executions")
                     if isinstance(worker_execs, list) and worker_execs:
                         sequence: List[Dict[str, Any]] = []
@@ -1525,12 +2608,21 @@ async def get_conversation_messages(
                                 continue
                             tool_calls = we.get("tool_calls")
                             tool_count = len(tool_calls) if isinstance(tool_calls, list) else 0
+                            tool_names: List[str] = []
+                            if isinstance(tool_calls, list):
+                                for tc in tool_calls:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    name = str(tc.get("name") or "").strip()
+                                    if name:
+                                        tool_names.append(name)
                             duration_ms_raw = we.get("duration_ms")
                             duration_ms = int(duration_ms_raw) if isinstance(duration_ms_raw, (int, float)) else None
                             sequence.append({
                                 "step": idx,
                                 "worker_name": worker_name,
                                 "tool_count": tool_count,
+                                "tool_names": tool_names,
                                 "duration_ms": duration_ms,
                             })
                         if sequence:
@@ -1575,6 +2667,9 @@ async def get_message_execution_details(
     db: AsyncSession = Depends(get_db),
 ):
     """Get execution metadata (prompt, tool invocations) for an assistant message. On demand for popup."""
+    app_settings = await get_app_settings()
+    if not _setting_enabled(app_settings.get("execution_details_enabled"), True):
+        raise HTTPException(status_code=404, detail="Execution details are disabled")
     conv_result = await db.execute(
         select(Conversation).where(Conversation.id == conversation_id)
     )
@@ -1828,6 +2923,25 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                 stream_queue: Queue = Queue()
                 thread_id = f"chat_{conversation_id}_{user_message_id or 0}"
                 stream_config = {"configurable": {"thread_id": thread_id}}
+                pending_meta = {
+                    "prompt_messages": prompt_messages,
+                    "tool_calls": [],
+                    "model_id": model_id,
+                    "pending": True,
+                    "thread_id": thread_id,
+                }
+                assistant_msg = ChatMessage(
+                    role="assistant",
+                    content=PENDING_ASSISTANT_PLACEHOLDER,
+                    created_at=datetime.utcnow(),
+                    conversation_id=conversation_id,
+                    execution_metadata=json.dumps(pending_meta, default=_safe_json_default),
+                )
+                db.add(assistant_msg)
+                await db.commit()
+                await db.refresh(assistant_msg)
+                assistant_message_id = int(assistant_msg.id)
+
                 # Load supervisor prompt for supervisor-worker mode
                 _supervisor_prompt_raw = (_app_settings.get("supervisor_prompt") or "").strip() or None
                 loop = asyncio.get_running_loop()
@@ -1844,6 +2958,58 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         supervisor_prompt=_supervisor_prompt_raw,
                     ),
                 )
+                persistence_state: Dict[str, Any] = {
+                    "full_response": "",
+                    "ended_with_pending_approval": False,
+                }
+
+                async def finalize_stream_result() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str, Optional[str]]:
+                    try:
+                        last_state, capture = await future
+                        final_text = _resolve_assistant_response_text(
+                            str(persistence_state.get("full_response") or ""),
+                            last_state,
+                        )
+                        execution_meta = _build_assistant_execution_metadata(
+                            prompt_messages,
+                            model_id,
+                            last_state,
+                            capture if isinstance(capture, dict) else {},
+                            pending=bool(persistence_state.get("ended_with_pending_approval")),
+                            pending_approval=bool(persistence_state.get("ended_with_pending_approval")),
+                        )
+                        if persistence_state.get("ended_with_pending_approval") and not final_text.strip():
+                            final_text = "Awaiting your approval for the suggested action below."
+                        await _save_or_update_assistant_message(
+                            int(conversation_id),
+                            assistant_message_id=assistant_message_id,
+                            content=final_text,
+                            execution_metadata=execution_meta,
+                        )
+                        return last_state, capture if isinstance(capture, dict) else {}, final_text, None
+                    except Exception as e:
+                        import traceback
+
+                        error_msg = f"Error in chat: {str(e)}\n{traceback.format_exc()}"
+                        fallback_content = str(persistence_state.get("full_response") or "").strip()
+                        if not fallback_content:
+                            fallback_content = (
+                                "The request encountered an error. Please try again.\n\nError: "
+                                + str(e)[:800]
+                            )
+                        await _save_or_update_assistant_message(
+                            int(conversation_id),
+                            assistant_message_id=assistant_message_id,
+                            content=fallback_content[:10000],
+                            execution_metadata={
+                                "error": error_msg[:10000],
+                                "error_type": type(e).__name__,
+                                "model_id": model_id,
+                            },
+                        )
+                        return None, {"error": error_msg}, fallback_content[:10000], error_msg
+
+                persistence_task = asyncio.create_task(finalize_stream_result())
                 ended_with_pending_approval = False
                 while True:
                     item = await loop.run_in_executor(None, stream_queue.get)
@@ -1856,6 +3022,7 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         continue
                     if isinstance(item, dict) and item.get("type") == PENDING_APPROVAL:
                         ended_with_pending_approval = True
+                        persistence_state["ended_with_pending_approval"] = True
                         pending_line = "\n" + json.dumps({
                             "type": "pending_approval",
                             "thread_id": item.get("thread_id", ""),
@@ -1866,139 +3033,24 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         continue
                     if item is not None and not isinstance(item, dict):
                         full_response += item
+                        persistence_state["full_response"] = full_response
                         yield item
-                last_state, capture = await future
+                last_state, capture, persisted_response, persisted_error = await persistence_task
 
                 if ended_with_pending_approval:
-                    # Persist any streamed assistant content before HITL interrupt so partial worker
-                    # outputs are not lost when the UI refreshes messages.
-                    if full_response.strip() and conversation_id:
-                        pending_meta: Dict[str, Any] = {
-                            "prompt_messages": prompt_messages,
-                            "tool_calls": [],
-                            "model_id": model_id,
-                            "pending_approval": True,
-                        }
-                        if isinstance(capture, dict):
-                            if capture.get("mode"):
-                                pending_meta["mode"] = capture["mode"]
-                            if capture.get("supervisor_prompt"):
-                                pending_meta["supervisor_prompt"] = capture["supervisor_prompt"]
-                            if capture.get("worker_executions"):
-                                pending_meta["worker_executions"] = capture["worker_executions"]
-                        try:
-                            assistant_msg = ChatMessage(
-                                role="assistant",
-                                content=full_response,
-                                created_at=datetime.utcnow(),
-                                conversation_id=conversation_id,
-                                execution_metadata=json.dumps(pending_meta, default=_safe_json_default),
-                            )
-                            db.add(assistant_msg)
-                            conv_result = await db.execute(
-                                select(Conversation).where(Conversation.id == conversation_id)
-                            )
-                            conversation = conv_result.scalar_one_or_none()
-                            if conversation:
-                                conversation.updated_at = datetime.utcnow()
-                            await db.commit()
-                        except Exception:
-                            # Best-effort persistence only; resume flow should continue regardless.
-                            pass
                     # Do not run normal post-stream finalization; client will call /resume.
                     return
 
-                # If no tokens were streamed (e.g. non-OCI or empty reply), yield full content once from final state
-                if not full_response and last_state and last_state.get("messages"):
-                    msgs = last_state["messages"]
-                    if msgs:
-                        last = msgs[-1]
-                        if isinstance(last, AIMessage):
-                            content = getattr(last, "content", None) or ""
-                            if isinstance(content, str) and content.strip():
-                                full_response = content
-                                yield content
-                # If still no content (model returned empty), yield a fallback so the user always sees a response
-                if not full_response or not full_response.strip():
-                    fallback = (
-                        "I couldn't generate a response for that request. Please try again or rephrase your question."
-                    )
-                    full_response = fallback
-                    yield fallback
+                if persisted_error:
+                    yield f"\n\nError: {persisted_error}"
+                    return
 
-                # When MAX_TOOL_INVOCATIONS was hit, show user-friendly message and still save with execution_metadata.
-                # We set full_response here but yield it only after saving, so the client's loadMessages() sees the message.
-                yield_limit_message = False
-                messages = last_state.get("messages") or [] if last_state else []
-                tool_invocation_count = sum(1 for m in messages if isinstance(m, ToolMessage))
-                if tool_invocation_count >= MAX_TOOL_INVOCATIONS and (not full_response or not full_response.strip()):
-                    full_response = (
-                        f"Maximum number of tool invocations ({MAX_TOOL_INVOCATIONS}) reached for this question. "
-                        "Execution has been stopped. Use the execution details icon below to view the full trace of prompts, responses, and tool calls."
-                    )
-                    yield_limit_message = True
-
-                # Derive tool_calls from final state messages (AIMessage + ToolMessage pairs)
-                tool_calls = _tool_calls_from_state_messages(last_state.get("messages") or [])
-
-                # Fallback: if derived list is empty but capture has raw_response.tool_calls, build from that
-                if not tool_calls and isinstance(capture, dict):
-                    raw_response = capture.get("raw_response") or {}
-                    raw_tc = raw_response.get("tool_calls") if isinstance(raw_response, dict) else None
-                    if raw_tc and isinstance(raw_tc, list):
-                        tool_calls = _tool_calls_from_raw_response(
-                            raw_tc,
-                            last_state.get("messages") or [],
-                        )
-                # Second fallback: derive from raw_response dict (e.g. accumulated list or output) so we persist order
-                if not tool_calls and isinstance(capture, dict) and isinstance(capture.get("raw_response"), dict):
-                    tool_calls = _tool_calls_from_raw_response_dict(capture["raw_response"])
-
-                # Save assistant response to database after streaming completes.
-                # Always persist execution_metadata (at least prompt_messages, tool_calls, model_id)
-                # so the execution details popup can show content instead of 404.
-                meta: Dict[str, Any] = {"prompt_messages": prompt_messages, "tool_calls": tool_calls, "model_id": model_id}
-                if isinstance(capture, dict):
-                    if "full_prompt" in capture:
-                        meta["full_prompt"] = capture["full_prompt"]
-                    if "raw_response" in capture:
-                        meta["raw_response"] = capture["raw_response"]
-                    # Supervisor-Worker mode fields
-                    if capture.get("mode"):
-                        meta["mode"] = capture["mode"]
-                    if capture.get("supervisor_prompt"):
-                        meta["supervisor_prompt"] = capture["supervisor_prompt"]
-                    if capture.get("worker_executions"):
-                        meta["worker_executions"] = capture["worker_executions"]
-                try:
-                    graph_mermaid = get_graph_mermaid()
-                    if graph_mermaid:
-                        meta["graph_mermaid"] = graph_mermaid
-                except Exception:
-                    pass
-                execution_metadata_value = json.dumps(meta, default=_safe_json_default)
-                if full_response and conversation_id:
-                    assistant_msg = ChatMessage(
-                        role="assistant",
-                        content=full_response,
-                        created_at=datetime.utcnow(),
-                        conversation_id=conversation_id,
-                        execution_metadata=execution_metadata_value,
-                    )
-                    db.add(assistant_msg)
-                    # Update conversation's updated_at timestamp
-                    conv_result = await db.execute(
-                        select(Conversation).where(Conversation.id == conversation_id)
-                    )
-                    conversation = conv_result.scalar_one_or_none()
-                    if conversation:
-                        conversation.updated_at = datetime.utcnow()
-                    await db.commit()
-
-                # Yield limit message after save so the client sees it and loadMessages() will find it in DB
-                if yield_limit_message and full_response:
-                    yield full_response
+                if (not full_response or not full_response.strip()) and persisted_response:
+                    full_response = persisted_response
+                    yield persisted_response
                 
+            except asyncio.CancelledError:
+                return
             except Exception as e:
                 import traceback
                 logger = logging.getLogger("app.api")
@@ -2014,26 +3066,17 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                             "The request encountered an error. Please try again.\n\nError: "
                             + str(e)[:800]
                         )
-                    execution_metadata_value = json.dumps({
-                        "error": error_msg[:10000],
-                        "error_type": type(e).__name__,
-                    })
                     try:
-                        assistant_msg = ChatMessage(
-                            role="assistant",
+                        await _save_or_update_assistant_message(
+                            int(conversation_id),
+                            assistant_message_id=locals().get("assistant_message_id"),
                             content=fallback_content[:10000],
-                            created_at=datetime.utcnow(),
-                            conversation_id=conversation_id,
-                            execution_metadata=execution_metadata_value,
+                            execution_metadata={
+                                "error": error_msg[:10000],
+                                "error_type": type(e).__name__,
+                                "model_id": locals().get("model_id", "openai.gpt-4o"),
+                            },
                         )
-                        db.add(assistant_msg)
-                        conv_result = await db.execute(
-                            select(Conversation).where(Conversation.id == conversation_id)
-                        )
-                        conv = conv_result.scalar_one_or_none()
-                        if conv:
-                            conv.updated_at = datetime.utcnow()
-                        await db.commit()
                     except Exception:
                         pass
     
@@ -2202,10 +3245,13 @@ async def sql_sandbox_execute(request: dict):
     Layer 2 validation runs here; Layer 3 runs inside the MCP tool.
     Only SELECT / WITH queries are allowed.
     """
-    from app.sql_validator import validate_read_only_sql
+    app_settings = await get_app_settings()
+    if not _setting_enabled(app_settings.get("sql_sandbox_enabled"), True):
+        raise HTTPException(status_code=403, detail="SQL sandbox is disabled")
+    from app.sql_validator import validate_read_only_sql, normalize_read_only_sql
     from app.mcp_manager import ACTIVE_TOOLS
 
-    sql = (request.get("sql") or "").strip()
+    sql = normalize_read_only_sql((request.get("sql") or "").strip())
     if not sql:
         raise HTTPException(status_code=400, detail="sql is required")
 
@@ -2251,6 +3297,9 @@ async def sql_sandbox_reanalyze(request: dict, background_tasks: BackgroundTasks
 
     Streams the LLM response. Saves it as a new assistant message.
     """
+    app_settings = await get_app_settings()
+    if not _setting_enabled(app_settings.get("sql_sandbox_enabled"), True):
+        raise HTTPException(status_code=403, detail="SQL sandbox is disabled")
     sql = (request.get("sql") or "").strip()
     results = request.get("results")
     conversation_id = request.get("conversation_id")

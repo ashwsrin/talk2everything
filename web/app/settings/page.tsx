@@ -50,6 +50,40 @@ interface ModelConfigRow {
   web_search: boolean;
 }
 
+interface DashboardSqlToolOption {
+  name: string;
+  description: string;
+}
+
+type AppSettingsFormState = {
+  system_prompt: string;
+  execution_details_enabled: boolean;
+  sql_sandbox_enabled: boolean;
+  dashboards_enabled: boolean;
+};
+
+function extractApiErrorMessage(payload: unknown, fallback: string): string {
+  if (!payload) return fallback;
+  if (typeof payload === 'string') return payload;
+  if (typeof payload === 'object') {
+    const p = payload as any;
+    if (typeof p.detail === 'string') return p.detail;
+    if (Array.isArray(p.detail)) {
+      const first = p.detail[0];
+      if (typeof first === 'string') return first;
+      if (typeof first?.msg === 'string') return first.msg;
+      return JSON.stringify(p.detail);
+    }
+    if (typeof p.message === 'string') return p.message;
+    try {
+      return JSON.stringify(payload);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 export default function SettingsPage() {
   const { apiBaseUrl, refreshSettings } = useApiConfig();
   const [activeTab, setActiveTab] = useState<SettingsTab>('application');
@@ -62,13 +96,22 @@ export default function SettingsPage() {
     cors_origins: '',
   });
   // Editable settings (stored in DB)
-  const [appSettingsForm, setAppSettingsForm] = useState({
+  const [appSettingsForm, setAppSettingsForm] = useState<AppSettingsFormState>({
     system_prompt: '',
+    execution_details_enabled: true,
+    sql_sandbox_enabled: true,
+    dashboards_enabled: true,
   });
   const [appSettingsLoading, setAppSettingsLoading] = useState(false);
   const [appSettingsSaving, setAppSettingsSaving] = useState(false);
   const [appSettingsError, setAppSettingsError] = useState<string | null>(null);
   const [appSettingsSuccess, setAppSettingsSuccess] = useState<string | null>(null);
+  const [dashboardSqlTools, setDashboardSqlTools] = useState<DashboardSqlToolOption[]>([]);
+  const [selectedDashboardSqlTool, setSelectedDashboardSqlTool] = useState('');
+  const [dashboardSqlLoading, setDashboardSqlLoading] = useState(false);
+  const [dashboardSqlSaving, setDashboardSqlSaving] = useState(false);
+  const [dashboardSqlError, setDashboardSqlError] = useState<string | null>(null);
+  const [dashboardSqlSuccess, setDashboardSqlSuccess] = useState<string | null>(null);
   const [servers, setServers] = useState<Server[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -375,6 +418,9 @@ export default function SettingsPage() {
       });
       setAppSettingsForm({
         system_prompt: data.system_prompt ?? '',
+        execution_details_enabled: data.execution_details_enabled !== false,
+        sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
+        dashboards_enabled: data.dashboards_enabled !== false,
       });
     } catch (err) {
       setAppSettingsError(isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')
@@ -384,6 +430,64 @@ export default function SettingsPage() {
       setAppSettingsLoading(false);
     }
   }, [apiBaseUrl]);
+
+  const loadDashboardSqlTools = useCallback(async () => {
+    setDashboardSqlLoading(true);
+    setDashboardSqlError(null);
+    setDashboardSqlSuccess(null);
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/dashboard-sql-tools`);
+      let data: any = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (!response.ok) {
+        throw new Error(extractApiErrorMessage(data, 'Failed to load dashboard SQL tools'));
+      }
+      setDashboardSqlTools(Array.isArray(data?.tools) ? data.tools : []);
+      setSelectedDashboardSqlTool((data?.selected || '').trim());
+    } catch (err) {
+      setDashboardSqlError(err instanceof Error ? err.message : 'Failed to load dashboard SQL tools');
+    } finally {
+      setDashboardSqlLoading(false);
+    }
+  }, [apiBaseUrl]);
+
+  const updateAppSettings = useCallback(async (patch: Partial<AppSettingsFormState>) => {
+    const response = await fetch(`${apiBaseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error((err as any).detail || response.statusText || 'Failed to save settings');
+    }
+    await refreshSettings();
+  }, [apiBaseUrl, refreshSettings]);
+
+  const handleToggleAppSetting = useCallback(async (
+    key: keyof Pick<AppSettingsFormState, 'execution_details_enabled' | 'sql_sandbox_enabled' | 'dashboards_enabled'>,
+    label: string,
+  ) => {
+    const previousValue = appSettingsForm[key];
+    const nextValue = !previousValue;
+    setAppSettingsError(null);
+    setAppSettingsSuccess(null);
+    setAppSettingsSaving(true);
+    setAppSettingsForm((current) => ({ ...current, [key]: nextValue }));
+    try {
+      await updateAppSettings({ [key]: nextValue });
+      setAppSettingsSuccess(`${label} ${nextValue ? 'enabled' : 'disabled'}.`);
+    } catch (err) {
+      setAppSettingsForm((current) => ({ ...current, [key]: previousValue }));
+      setAppSettingsError(err instanceof Error ? err.message : 'Failed to save settings');
+    } finally {
+      setAppSettingsSaving(false);
+    }
+  }, [appSettingsForm, updateAppSettings]);
 
   function buildArgsFromToolInputs(
     toolName: string,
@@ -486,8 +590,9 @@ export default function SettingsPage() {
   useEffect(() => {
     if (activeTab === 'application') {
       loadAppSettings();
+      loadDashboardSqlTools();
     }
-  }, [activeTab, loadAppSettings]);
+  }, [activeTab, loadAppSettings, loadDashboardSqlTools]);
 
   const saveSystemPrompt = async () => {
     setSystemPromptSaving(true);
@@ -723,23 +828,44 @@ export default function SettingsPage() {
     setAppSettingsError(null);
     setAppSettingsSuccess(null);
     try {
-      const response = await fetch(`${apiBaseUrl}/api/settings`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_prompt: (appSettingsForm.system_prompt || '').trim(),
-        }),
+      await updateAppSettings({
+        system_prompt: (appSettingsForm.system_prompt || '').trim(),
+        execution_details_enabled: !!appSettingsForm.execution_details_enabled,
+        sql_sandbox_enabled: !!appSettingsForm.sql_sandbox_enabled,
+        dashboards_enabled: !!appSettingsForm.dashboards_enabled,
       });
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        throw new Error((err as any).detail || response.statusText || 'Failed to save settings');
-      }
-      await refreshSettings();
       setAppSettingsSuccess('Settings saved.');
     } catch (err) {
       setAppSettingsError(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       setAppSettingsSaving(false);
+    }
+  };
+
+  const saveDashboardSqlTool = async () => {
+    setDashboardSqlSaving(true);
+    setDashboardSqlError(null);
+    setDashboardSqlSuccess(null);
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/dashboard-sql-tools`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql_tool_name: selectedDashboardSqlTool }),
+      });
+      let data: any = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (!response.ok) {
+        throw new Error(extractApiErrorMessage(data, 'Failed to save dashboard SQL tool'));
+      }
+      setDashboardSqlSuccess('Dashboard SQL tool updated.');
+    } catch (err) {
+      setDashboardSqlError(err instanceof Error ? err.message : 'Failed to save dashboard SQL tool');
+    } finally {
+      setDashboardSqlSaving(false);
     }
   };
 
@@ -1476,6 +1602,58 @@ export default function SettingsPage() {
                   {/* Editable settings */}
                   <div className="pt-4 mt-6 border-t border-gray-200 dark:border-gray-700">
                     <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">
+                      Feature Toggles
+                    </h3>
+                    <div className="space-y-3">
+                      {[
+                        {
+                          key: 'execution_details_enabled' as const,
+                          label: 'Execution Details',
+                          description: 'Show or hide the execution details popup for assistant responses.',
+                        },
+                        {
+                          key: 'sql_sandbox_enabled' as const,
+                          label: 'SQL Sandbox',
+                          description: 'Allow or block Edit & Re-run for SQL queries.',
+                        },
+                        {
+                          key: 'dashboards_enabled' as const,
+                          label: 'Dashboards',
+                          description: 'Show or hide dashboard entry points in the header and SQL actions.',
+                        },
+                      ].map((item) => (
+                        <label
+                          key={item.key}
+                          className="flex items-center justify-between gap-4 rounded-xl border border-gray-200 dark:border-gray-700 px-4 py-3"
+                        >
+                          <div>
+                            <div className="text-sm font-medium text-gray-900 dark:text-gray-100">{item.label}</div>
+                            <div className="mt-1 text-xs text-gray-500 dark:text-gray-400">{item.description}</div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={appSettingsForm[item.key]}
+                            aria-label={`${item.label} ${appSettingsForm[item.key] ? 'enabled' : 'disabled'}`}
+                            onClick={() => handleToggleAppSetting(item.key, item.label)}
+                            disabled={appSettingsSaving}
+                            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors ${
+                              appSettingsForm[item.key] ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-600'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                                appSettingsForm[item.key] ? 'translate-x-6' : 'translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-4 mt-6 border-t border-gray-200 dark:border-gray-700">
+                    <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">
                       System Prompt
                     </h3>
                     <p className="text-sm text-gray-500 dark:text-gray-400 mb-3">
@@ -1498,6 +1676,61 @@ export default function SettingsPage() {
                     {appSettingsSaving ? 'Saving…' : 'Save'}
                   </button>
                 </form>
+              )}
+            </div>
+
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
+              <h2 className="text-xl font-semibold mb-2 text-gray-900 dark:text-gray-100">
+                Dashboard SQL Execution Tool
+              </h2>
+              <p className="text-sm text-app-text-muted mb-4">
+                Pick which SQL tool dashboards should use when running saved visualization queries.
+              </p>
+              {dashboardSqlError && (
+                <div className="mb-3 rounded-lg border border-red-400/50 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-300">
+                  {dashboardSqlError}
+                </div>
+              )}
+              {dashboardSqlSuccess && (
+                <div className="mb-3 rounded-lg border border-green-400/50 bg-green-500/10 px-3 py-2 text-sm text-green-700 dark:text-green-300">
+                  {dashboardSqlSuccess}
+                </div>
+              )}
+              {dashboardSqlLoading ? (
+                <p className="text-app-text-muted">Loading tools...</p>
+              ) : (
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                      SQL tool
+                    </label>
+                    <select
+                      value={selectedDashboardSqlTool}
+                      onChange={(e) => setSelectedDashboardSqlTool(e.target.value)}
+                      className="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100"
+                    >
+                      <option value="">Auto-select first compatible SQL tool</option>
+                      {dashboardSqlTools.map((tool) => (
+                        <option key={tool.name} value={tool.name}>
+                          {tool.name}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDashboardSqlTool && (
+                      <p className="mt-1 text-xs text-app-text-muted">
+                        {dashboardSqlTools.find((tool) => tool.name === selectedDashboardSqlTool)?.description || ''}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={saveDashboardSqlTool}
+                    disabled={dashboardSqlSaving}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+                  >
+                    {dashboardSqlSaving ? 'Saving...' : 'Save Dashboard SQL Tool'}
+                  </button>
+                </div>
               )}
             </div>
 
