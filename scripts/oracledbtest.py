@@ -6,8 +6,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Load .env from the same directory as this script
-load_dotenv(Path(__file__).resolve().parent / ".env")
+# Load .env from the project root
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import os
 import oracledb

@@ -3,7 +3,7 @@ name = "talk2everything-app"
 version = "0.1.0"
 description = "Talk2Everything – FastAPI API and agent for AI chat"
 authors = ["Your Name <you@example.com>"]
-readme = "README.md"
+readme = "docs/README.md"
 packages = [{include = "app"}]
 
 [tool.poetry.dependencies]

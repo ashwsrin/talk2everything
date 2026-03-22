@@ -1,41 +1,111 @@
 # NL2SQL MCP Server (Talk2Everything)
 
-MCP server that exposes placeholder tools for natural-language-to-SQL on an **Oracle** database. Intended for use with the Talk2Everything application; tools can be implemented incrementally.
+NL2SQL MCP server for Talk2Everything, implemented with **FastMCP** and designed for Oracle-backed analytics workflows.
 
-## Tools
+This server runs as an MCP endpoint (SSE) and exposes tools for:
 
-| Tool | Purpose | Input | Output |
-|------|---------|--------|--------|
-| **list_subject_areas** | First step: check if the question fits a known domain | — | `List[str]` e.g. `['Human Resources', 'Supply Chain', 'Financials']` |
-| **search_schema_objects** | Semantic search for relevant tables from natural language | `query: str` | `List[Dict]` with `table_name`, `similarity_score`, `reasoning` |
-| **get_table_metadata** | Enhanced DDL: columns, types, FKs, annotations | `table_names: List[str]` | Structured text/markdown |
-| **get_sample_data** | Sample rows to resolve values (e.g. "USA" vs "US") | `table_name: str`, `limit: int` (default 3) | `List[Dict]` (rows) |
-| **execute_read_only_sql** | Safely run generated SQL | `sql_query: str` | JSON result set or structured error |
-| **analyze_data_insights** | Statistical analysis of result rows | `data_rows: List[Dict]`, `user_question: str` | Narrative string |
-| **generate_vega_spec** | Vega-Lite chart spec for web app | `data_summary: Dict`, `user_intent: str` | Vega-Lite JSON spec |
+1. schema discovery,
+2. metadata inspection,
+3. sample-data retrieval,
+4. read-only SQL execution,
+5. statistical insight generation,
+6. Vega-Lite spec generation.
 
-## Run the server
+## Current Tool Catalog
+
+| Tool | Purpose | Inputs | Output |
+|---|---|---|---|
+| `list_subject_areas` | Domain discovery starter step | none | `list[str]` |
+| `search_schema_objects` | Find candidate tables for a user query | `query: str` | `list[dict]` (`table_name`, `similarity_score`, `reasoning`) |
+| `get_table_metadata` | Rich table metadata (columns, comments, PK/FK, annotations when available) | `table_names: str` (comma-separated table names) | markdown text |
+| `get_sample_data` | Sample rows for value validation and SQL drafting | `table_name: str`, `limit: int = 3` | `dict` with `data`, `guidance`, optional `error` |
+| `execute_read_only_sql` | Execute safe read-only SQL | `sql_query: str` | `dict` (`status`, `columns`, `data`) or structured error |
+| `analyze_data_insights` | Statistical summary, anomalies, trend, correlations | `data_rows: list[dict] or str`, `user_question: str` | markdown report string |
+| `generate_vega_spec` | Build Vega-Lite v5 spec for common chart patterns | `data`, `chart_type`, `x_field`, `y_field`, optional `title`, `category_field`, `secondary_y_field` | Vega-Lite JSON string |
+
+## Important Runtime Limits and Guardrails
+
+1. **Sample data row limit:** clamped to `1..100`.
+2. **SQL result row cap:** `execute_read_only_sql` returns up to `100` rows.
+3. **Chart data cap:** `generate_vega_spec` includes up to `2000` rows and marks truncation in `meta`.
+4. **Read-only SQL checks:**
+   - must start with `SELECT` or `WITH`,
+   - semicolons are blocked,
+   - mutation/DDL keywords are blocked (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `GRANT`, `REVOKE`, `EXECUTE`).
+5. **Sample-data safety:** table names are restricted to `[A-Za-z0-9_]` and LOB columns are excluded.
+6. `list_subject_areas` and `search_schema_objects` currently return placeholder/stub outputs and are intended to be replaced with domain-aware implementations.
+7. `get_table_metadata` is defined as comma-separated string input, and also tolerates list-like input defensively.
+
+## Environment Configuration
+
+The server loads configuration from `.env.nl2sql` using this precedence:
+
+1. `NL2SQL_CONFIG_PATH` (if set),
+2. `.env.nl2sql` in current working directory,
+3. `.env.nl2sql` next to `nl2sql_mcp_server.py`.
+
+Key variables:
+
+```env
+# Oracle connection (required)
+ORACLE_NL2SQL_DSN=<dsn_or_tns_alias>
+ORACLE_NL2SQL_USER=<user>
+ORACLE_NL2SQL_PASSWORD=<password>
+
+# Wallet/mTLS (optional but typical for ADB)
+ORACLE_NL2SQL_WALLET_PATH=/wallet
+ORACLE_NL2SQL_WALLET_PASSWORD=<wallet_password>
+```
+
+Notes:
+
+1. The server uses an Oracle connection pool (`min=1`, `max=5`).
+2. If Oracle config is missing/invalid, tools return structured error text instead of crashing the process.
+
+## Run Locally
+
+From repo root:
 
 ```bash
-# From repo root, with fastmcp installed (e.g. same env as agentic_tools_mcp_server.py, or poetry install)
 python nl2sql_mcp_server.py
 ```
 
-Server runs with **SSE** on **port 8082** (Agentic Tools server uses 8081). Use the same virtualenv as `agentic_tools_mcp_server.py` if you already have FastMCP there.
+Default runtime:
 
-## Configure in Talk2Everything
+- transport: `sse`
+- host: `0.0.0.0`
+- port: `8082`
+- MCP endpoint URL: `http://localhost:8082/sse`
 
-1. Add an MCP server in settings.
-2. **Transport:** SSE  
-3. **URL:** `http://localhost:8082/sse` (or your host/port).
-4. Enable the NL2SQL server and the tools you want to expose to the agent.
+## Register in Talk2Everything
 
-## Implementing tools
+In Settings -> MCP Servers:
 
-- **list_subject_areas:** Load from config or Oracle metadata (e.g. table comments / subject-area mapping).
-- **search_schema_objects:** Use embeddings over table/column names and comments, or a small vector store.
-- **get_table_metadata:** Query `ALL_TAB_COLUMNS`, `ALL_CONSTRAINTS`, `ALL_CONS_COLUMNS` (and optionally comments).
-- **get_sample_data:** `SELECT * FROM &lt;table&gt; FETCH FIRST n ROWS ONLY` (or `ROWNUM`).
-- **execute_read_only_sql:** Enforce read-only (e.g. block DML/DDL, use a read-only Oracle user/session).
-- **analyze_data_insights:** Use pandas/numpy for stats, trends, and anomaly detection; return a short narrative.
-- **generate_vega_spec:** Map column types and `user_intent` to Vega-Lite mark/encoding (bar, line, scatter, etc.).
+1. Add server
+2. Name: `NL2SQL` (recommended)
+3. Transport: `sse`
+4. URL: `http://localhost:8082/sse` (or service URL in your environment)
+5. Enable server and refresh tools
+6. Optionally set server `system_instruction` and per-tool visibility/approval rules
+
+## Expected NL2SQL Workflow
+
+Recommended agent flow:
+
+1. `list_subject_areas`
+2. `search_schema_objects`
+3. `get_table_metadata`
+4. `get_sample_data`
+5. `execute_read_only_sql`
+6. `analyze_data_insights`
+7. `generate_vega_spec` (if chart requested)
+
+## Troubleshooting
+
+| Symptom | Likely Cause | Fix |
+|---|---|---|
+| Tools return Oracle-not-configured error | Missing NL2SQL env vars | Set `ORACLE_NL2SQL_*` correctly |
+| Connection failures | Wallet path/password or DSN issue | Validate wallet mount/path and credentials |
+| No tools in UI | MCP server not reachable from backend | Verify URL/port and backend network reachability |
+| SQL rejected by tool | Query violates read-only checks | Use single `SELECT`/`WITH` query without semicolon/DDL/DML |
+| Empty/partial chart output | Large dataset truncated | Check chart `meta` in returned spec; pre-aggregate if needed |
