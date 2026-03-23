@@ -60,6 +60,9 @@ type AppSettingsFormState = {
   execution_details_enabled: boolean;
   sql_sandbox_enabled: boolean;
   dashboards_enabled: boolean;
+  clipboard_image_paste_enabled: boolean;
+  file_upload_enabled: boolean;
+  web_search_enabled: boolean;
 };
 
 function extractApiErrorMessage(payload: unknown, fallback: string): string {
@@ -101,6 +104,9 @@ export default function SettingsPage() {
     execution_details_enabled: true,
     sql_sandbox_enabled: true,
     dashboards_enabled: true,
+    clipboard_image_paste_enabled: true,
+    file_upload_enabled: true,
+    web_search_enabled: true,
   });
   const [appSettingsLoading, setAppSettingsLoading] = useState(false);
   const [appSettingsSaving, setAppSettingsSaving] = useState(false);
@@ -421,6 +427,9 @@ export default function SettingsPage() {
         execution_details_enabled: data.execution_details_enabled !== false,
         sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
         dashboards_enabled: data.dashboards_enabled !== false,
+        clipboard_image_paste_enabled: data.clipboard_image_paste_enabled !== false,
+        file_upload_enabled: data.file_upload_enabled !== false,
+        web_search_enabled: data.web_search_enabled !== false,
       });
     } catch (err) {
       setAppSettingsError(isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')
@@ -469,7 +478,7 @@ export default function SettingsPage() {
   }, [apiBaseUrl, refreshSettings]);
 
   const handleToggleAppSetting = useCallback(async (
-    key: keyof Pick<AppSettingsFormState, 'execution_details_enabled' | 'sql_sandbox_enabled' | 'dashboards_enabled'>,
+    key: keyof Pick<AppSettingsFormState, 'execution_details_enabled' | 'sql_sandbox_enabled' | 'dashboards_enabled' | 'clipboard_image_paste_enabled' | 'file_upload_enabled' | 'web_search_enabled'>,
     label: string,
   ) => {
     const previousValue = appSettingsForm[key];
@@ -833,6 +842,9 @@ export default function SettingsPage() {
         execution_details_enabled: !!appSettingsForm.execution_details_enabled,
         sql_sandbox_enabled: !!appSettingsForm.sql_sandbox_enabled,
         dashboards_enabled: !!appSettingsForm.dashboards_enabled,
+        clipboard_image_paste_enabled: !!appSettingsForm.clipboard_image_paste_enabled,
+        file_upload_enabled: !!appSettingsForm.file_upload_enabled,
+        web_search_enabled: !!appSettingsForm.web_search_enabled,
       });
       setAppSettingsSuccess('Settings saved.');
     } catch (err) {
@@ -1620,6 +1632,21 @@ export default function SettingsPage() {
                           key: 'dashboards_enabled' as const,
                           label: 'Dashboards',
                           description: 'Show or hide dashboard entry points in the header and SQL actions.',
+                        },
+                        {
+                          key: 'clipboard_image_paste_enabled' as const,
+                          label: 'Clipboard Image Paste',
+                          description: 'Allow or block pasting images from clipboard into chat.',
+                        },
+                        {
+                          key: 'file_upload_enabled' as const,
+                          label: 'File Upload',
+                          description: 'Allow or block file uploads from the chat attachment button.',
+                        },
+                        {
+                          key: 'web_search_enabled' as const,
+                          label: 'Web Search',
+                          description: 'Allow or block web search in chat.',
                         },
                       ].map((item) => (
                         <label

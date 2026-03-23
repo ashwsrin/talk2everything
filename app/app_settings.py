@@ -22,6 +22,9 @@ KEYS = (
     "execution_details_enabled",
     "sql_sandbox_enabled",
     "dashboards_enabled",
+    "clipboard_image_paste_enabled",
+    "file_upload_enabled",
+    "web_search_enabled",
 )
 
 DEFAULTS = {
@@ -31,6 +34,9 @@ DEFAULTS = {
     "execution_details_enabled": lambda: "true",
     "sql_sandbox_enabled": lambda: "true",
     "dashboards_enabled": lambda: "true",
+    "clipboard_image_paste_enabled": lambda: "true",
+    "file_upload_enabled": lambda: "true",
+    "web_search_enabled": lambda: "true",
 }
 
 

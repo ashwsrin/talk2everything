@@ -9,6 +9,9 @@ export interface AppSettings {
   execution_details_enabled: boolean;
   sql_sandbox_enabled: boolean;
   dashboards_enabled: boolean;
+  clipboard_image_paste_enabled: boolean;
+  file_upload_enabled: boolean;
+  web_search_enabled: boolean;
 }
 
 interface ApiConfigContextType {
@@ -40,6 +43,9 @@ export function ApiConfigProvider({ children }: { children: React.ReactNode }) {
         execution_details_enabled: data.execution_details_enabled !== false,
         sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
         dashboards_enabled: data.dashboards_enabled !== false,
+        clipboard_image_paste_enabled: data.clipboard_image_paste_enabled !== false,
+        file_upload_enabled: data.file_upload_enabled !== false,
+        web_search_enabled: data.web_search_enabled !== false,
       });
     } catch {
       setApiBaseUrlState(BOOTSTRAP_URL);

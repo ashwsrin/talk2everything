@@ -189,6 +189,9 @@ class AppSettingsUpdate(BaseModel):
     execution_details_enabled: Optional[bool] = None
     sql_sandbox_enabled: Optional[bool] = None
     dashboards_enabled: Optional[bool] = None
+    clipboard_image_paste_enabled: Optional[bool] = None
+    file_upload_enabled: Optional[bool] = None
+    web_search_enabled: Optional[bool] = None
 
 
 def _setting_enabled(value: Any, default: bool = True) -> bool:
@@ -222,6 +225,9 @@ async def get_settings():
     data["execution_details_enabled"] = _setting_enabled(data.get("execution_details_enabled"), True)
     data["sql_sandbox_enabled"] = _setting_enabled(data.get("sql_sandbox_enabled"), True)
     data["dashboards_enabled"] = _setting_enabled(data.get("dashboards_enabled"), True)
+    data["clipboard_image_paste_enabled"] = _setting_enabled(data.get("clipboard_image_paste_enabled"), True)
+    data["file_upload_enabled"] = _setting_enabled(data.get("file_upload_enabled"), True)
+    data["web_search_enabled"] = _setting_enabled(data.get("web_search_enabled"), True)
     return data
 
 
@@ -231,7 +237,7 @@ async def put_settings(body: AppSettingsUpdate):
     data = body.model_dump(exclude_unset=True)
     if "system_prompt" in data:
         data["system_prompt"] = (data["system_prompt"] or "").strip()
-    for key in ("execution_details_enabled", "sql_sandbox_enabled", "dashboards_enabled"):
+    for key in ("execution_details_enabled", "sql_sandbox_enabled", "dashboards_enabled", "clipboard_image_paste_enabled", "file_upload_enabled", "web_search_enabled"):
         if key in data:
             data[key] = "true" if bool(data[key]) else "false"
     await set_app_settings(data)
@@ -2919,7 +2925,9 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                 prompt_messages = _serialize_messages_for_execution_metadata(langchain_messages)
 
                 # 3. Run agent with queue-based streaming (tokens from OCI path; non-OCI yields nothing until done)
-                web_search_enabled = bool(request.get("web_search_enabled", False))
+                web_search_requested = bool(request.get("web_search_enabled", False))
+                web_search_globally_enabled = _setting_enabled(_app_settings.get("web_search_enabled"), True)
+                web_search_enabled = web_search_requested and web_search_globally_enabled
                 stream_queue: Queue = Queue()
                 thread_id = f"chat_{conversation_id}_{user_message_id or 0}"
                 stream_config = {"configurable": {"thread_id": thread_id}}

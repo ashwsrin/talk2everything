@@ -20,6 +20,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const executionDetailsEnabled = appSettings?.execution_details_enabled !== false;
   const sqlSandboxEnabled = appSettings?.sql_sandbox_enabled !== false;
   const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
+  const clipboardImagePasteEnabled = appSettings?.clipboard_image_paste_enabled !== false;
+  const fileUploadEnabled = appSettings?.file_upload_enabled !== false;
+  const globalWebSearchEnabled = appSettings?.web_search_enabled !== false;
   // Local state for messages
   const [messages, setMessages] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -195,16 +198,15 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
     return found ?? fallbackModelConfig;
   }, [availableModels, selectedModelId]);
   const fileAccept = useMemo(() => {
-    const { image_input, pdf_input } = selectedModelConfig;
-    if (image_input && pdf_input) return 'image/jpeg,image/png,image/gif,image/webp,application/pdf';
-    if (image_input) return 'image/jpeg,image/png,image/gif,image/webp';
-    if (pdf_input) return 'application/pdf';
-    return 'image/jpeg,image/png,image/gif,image/webp,application/pdf';
-  }, [selectedModelConfig]);
-  const uploadDisabledByModel = !selectedModelConfig.image_input && !selectedModelConfig.pdf_input;
+    if (!fileUploadEnabled || !selectedModelConfig.pdf_input) return '';
+    return 'application/pdf';
+  }, [fileUploadEnabled, selectedModelConfig.pdf_input]);
+  const uploadDisabledByPolicy = !fileUploadEnabled || !selectedModelConfig.pdf_input;
+  const imagePasteAllowed = clipboardImagePasteEnabled && selectedModelConfig.image_input;
+  const webSearchAllowed = globalWebSearchEnabled && selectedModelConfig.web_search;
   useEffect(() => {
-    if (!selectedModelConfig.web_search && webSearchEnabled) setWebSearchEnabled(false);
-  }, [selectedModelConfig.web_search, webSearchEnabled]);
+    if (!webSearchAllowed && webSearchEnabled) setWebSearchEnabled(false);
+  }, [webSearchAllowed, webSearchEnabled]);
 
   // Defensive: never render image data URLs (base64) inside execution-details prompt view.
   const sanitizeExecutionPromptContent = (raw: unknown): string => {
@@ -768,6 +770,7 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
+    if (!imagePasteAllowed) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     const files: File[] = [];
@@ -787,8 +790,12 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    if (uploadDisabledByPolicy) {
+      e.target.value = '';
+      return;
+    }
     const toAdd = Array.from(files).filter(
-      (f) => ALLOWED_IMAGE_TYPES.includes(f.type) || f.type === PDF_MIME
+      (f) => f.type === PDF_MIME
     );
     addAttachmentsFromFiles(toAdd);
     e.target.value = '';
@@ -1166,7 +1173,7 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
             })),
             lastUserMessage,
           ],
-          web_search_enabled: webSearchEnabled,
+          web_search_enabled: webSearchAllowed && webSearchEnabled,
           model_id: selectedModelId,
         }),
       });
@@ -2227,9 +2234,9 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isLoading || attachments.length >= MAX_ATTACHMENTS || uploadDisabledByModel}
+                  disabled={isLoading || attachments.length >= MAX_ATTACHMENTS || uploadDisabledByPolicy}
                   className="p-1.5 rounded-full text-app-text-muted hover:text-app-text hover:bg-app-surface transition-colors disabled:opacity-50"
-                  title="Upload image or PDF"
+                  title="Upload PDF"
                 >
                   <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
@@ -2280,12 +2287,18 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
                 <button
                   type="button"
                   onClick={() => setWebSearchEnabled((v) => !v)}
-                  disabled={!selectedModelConfig.web_search}
+                  disabled={!webSearchAllowed}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${webSearchEnabled
                     ? 'bg-app-accent/10 text-app-accent border border-app-accent/20'
                     : 'text-app-text-muted hover:text-app-text hover:bg-app-surface'
                     } disabled:opacity-50 disabled:cursor-not-allowed`}
-                  title={!selectedModelConfig.web_search ? 'This model does not support web search' : webSearchEnabled ? 'Web search is on' : 'Turn on web search'}
+                  title={!globalWebSearchEnabled
+                    ? 'Web search is disabled globally'
+                    : !selectedModelConfig.web_search
+                      ? 'This model does not support web search'
+                      : webSearchEnabled
+                        ? 'Web search is on'
+                        : 'Turn on web search'}
                 >
                   <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" />
