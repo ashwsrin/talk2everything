@@ -8,14 +8,19 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency files and code
+# Copy dependency files
 COPY pyproject.toml docs/README.md ./
-COPY . .
 
-# Install dependencies via pip
+# Install dependencies with Poetry
 RUN pip install --upgrade pip && \
-    pip install --no-cache-dir . && \
-    pip install --no-cache-dir --no-deps fakeredis==2.32.1
+    pip install --no-cache-dir poetry && \
+    poetry config virtualenvs.create false && \
+    poetry install --no-root --no-interaction --no-ansi
+
+# Copy only required source files after dependency install
+COPY nl2sql_mcp_server.py ./
+COPY .env.nl2sql ./
+COPY secrets ./secrets
 
 # Expose SSE port
 EXPOSE 8082

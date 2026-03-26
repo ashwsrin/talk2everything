@@ -4,7 +4,7 @@ FROM node:20-alpine AS base
 FROM base AS builder
 WORKDIR /app
 RUN apk add --no-cache libc6-compat
-COPY package.json package-lock.json* ./
+COPY web/package.json web/package-lock.json* ./
 
 # Registry/proxy controls for enterprise environments
 ARG NPM_REGISTRY=
@@ -21,7 +21,8 @@ RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi 
 # Install dependencies from lockfile (includes devDependencies required for build)
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --fund=false; else echo "Lockfile not found." && exit 1; fi
 
-COPY . .
+COPY web/ .
+COPY .env ./
 
 # Disable telemetry during build
 ENV NEXT_TELEMETRY_DISABLED=1

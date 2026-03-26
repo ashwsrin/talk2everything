@@ -72,7 +72,7 @@ print(f"[STARTUP] CORS allowed origins: {_cors_origins}")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -86,3 +86,10 @@ app.include_router(intent_router)
 async def health_check():
     """Health check endpoint."""
     return {"status": "healthy", "message": "AI Agent Backend is running"}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    # Direct run support: python -m app.main
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)

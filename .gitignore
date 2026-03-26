@@ -46,3 +46,10 @@ build/
 
 # Project-local backups/tmp
 .git.backup/
+
+
+# Secrets
+secrets/.oci
+secrets/wallet
+
+*.lock

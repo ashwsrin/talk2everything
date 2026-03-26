@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: talk2everything-frontend
+  namespace: talk2everything-ns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: talk2everything-frontend
+  template:
+    metadata:
+      labels:
+        app: talk2everything-frontend
+    spec:
+      imagePullSecrets:
+        - name: ocirsecret
+      containers:
+        - name: frontend
+          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-frontend:0.0.1
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3000
+          env:
+            - name: API_URL
+              value: "http://talk2everything-backend:8000"
+            - name: HOSTNAME
+              value: "0.0.0.0"
+            - name: PORT
+              value: "3000"
