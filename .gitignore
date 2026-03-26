@@ -5,10 +5,9 @@
 .idea/
 
 # Secrets and local env
-.env
-.env.*
-!.env.example
-!.env.template
+.env*
+!*.example
+!*.template
 
 # Python
 __pycache__/
@@ -29,7 +28,6 @@ mcpenv/
 *.sqlite3
 *.log
 
-# Node/Next (including nested web app)
 node_modules/
 .next/
 out/
