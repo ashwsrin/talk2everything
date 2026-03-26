@@ -8,13 +8,18 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency files and code
+# Copy dependency files first for better layer caching
 COPY pyproject.toml docs/README.md ./
-COPY . .
 
-# Install dependencies via pip
+# Install dependencies with Poetry (no uv, no virtualenv)
 RUN pip install --upgrade pip && \
-    pip install --no-cache-dir .
+    pip install --no-cache-dir poetry && \
+    poetry config virtualenvs.create false && \
+    poetry install --no-root --no-interaction --no-ansi
+
+# Copy only required source files after dependency install
+COPY agentic_tools_mcp_server.py ./
+COPY .env.agentic_tools ./
 
 # Expose SSE port
 EXPOSE 8081

@@ -1,0 +1,3 @@
+# Intentionally no Kubernetes resource in this file.
+# One-time create command (if needed):
+# kubectl create namespace talk2everything-ns

@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: talk2everything-mcp-agentic
+  namespace: talk2everything-ns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: talk2everything-mcp-agentic
+  template:
+    metadata:
+      labels:
+        app: talk2everything-mcp-agentic
+    spec:
+      imagePullSecrets:
+        - name: ocirsecret
+      containers:
+        - name: mcp-agentic
+          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-agentic-tools:0.0.1
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8081

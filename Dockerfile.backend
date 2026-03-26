@@ -2,9 +2,6 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Create symlink so Mac absolute paths in ~/.oci/config work inside container
-RUN mkdir -p /Users/ashwins && ln -s /root/.oci /Users/ashwins/.oci
-
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     curl \
@@ -13,11 +10,17 @@ RUN apt-get update && apt-get install -y \
 
 # Copy dependency files
 COPY pyproject.toml docs/README.md ./
-COPY . .
 
-# Install dependencies via pip (uses build-system in pyproject.toml)
+# Install dependencies with Poetry
 RUN pip install --upgrade pip && \
-    pip install --no-cache-dir .
+    pip install --no-cache-dir poetry && \
+    poetry config virtualenvs.create false && \
+    poetry install --no-root --no-interaction --no-ansi
+
+# Copy application code after dependencies
+COPY app ./app
+COPY .env ./
+COPY secrets ./secrets
 
 # Expose port
 EXPOSE 8000

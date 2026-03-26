@@ -11,7 +11,12 @@ import logging
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langchain_oci import ChatOCIGenAI
-from oci_openai import OciOpenAI, OciUserPrincipalAuth
+from oci_openai import (
+    OciOpenAI,
+    OciUserPrincipalAuth,
+    OciInstancePrincipalAuth,
+    OciResourcePrincipalAuth,
+)
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt, Command
@@ -327,6 +332,54 @@ os.environ['OCI_CONFIG_FILE'] = settings.oci_config_file
 os.environ['OCI_CONFIG_PROFILE'] = settings.oci_profile
 
 
+def _get_authentication_mode() -> str:
+    """
+    Resolve authentication mode from env.
+
+    Supported values (case-insensitive):
+    - API_KEY
+    - INSTANCE_PRINCIPAL
+    - RESOURCE_PRINCIPAL
+    - OKE_WORKLOAD_IDENTITY (treated as RESOURCE_PRINCIPAL)
+    """
+    mode = (os.environ.get("OCI_AUTHENTICATION_MODE") or os.environ.get("AUTHENTICATION_MODE") or "API_KEY").strip().upper()
+    aliases = {
+        "API_KEY": "API_KEY",
+        "USER_PRINCIPAL": "API_KEY",
+        "INSTANCE": "INSTANCE_PRINCIPAL",
+        "RP": "RESOURCE_PRINCIPAL",
+        "OKE": "OKE_WORKLOAD_IDENTITY",
+    }
+    return aliases.get(mode, mode)
+
+
+def _build_openai_auth(oci_config_file: str, oci_profile: str):
+    """Build oci_openai auth object based on configured authentication mode."""
+    mode = _get_authentication_mode()
+    if mode == "INSTANCE_PRINCIPAL":
+        return OciInstancePrincipalAuth()
+    if mode in {"RESOURCE_PRINCIPAL", "OKE_WORKLOAD_IDENTITY"}:
+        # OKE workload identity is resource-principal based.
+        return OciResourcePrincipalAuth()
+    # Default: API key/user principal auth from OCI config file + profile.
+    return OciUserPrincipalAuth(config_file=oci_config_file, profile_name=oci_profile)
+
+
+def _build_genai_auth_kwargs(oci_config_file: str, oci_profile: str) -> dict:
+    """Build ChatOCIGenAI auth kwargs based on configured authentication mode."""
+    mode = _get_authentication_mode()
+    if mode == "INSTANCE_PRINCIPAL":
+        return {"auth_type": "INSTANCE_PRINCIPAL"}
+    if mode in {"RESOURCE_PRINCIPAL", "OKE_WORKLOAD_IDENTITY"}:
+        return {"auth_type": "RESOURCE_PRINCIPAL"}
+    # Default: API key / user principal via OCI config file.
+    return {
+        "auth_type": "API_KEY",
+        "auth_file_location": oci_config_file,
+        "auth_profile": oci_profile,
+    }
+
+
 def create_llm(
     model_id: str,
     compartment_id: str,
@@ -355,20 +408,25 @@ def create_llm(
     Returns:
         OciOpenAI instance for OpenAI models, ChatOCIGenAI instance for others
     """
+    mode = _get_authentication_mode()
+
     if model_id.startswith("openai.") or model_id.startswith("xai."):
         # Use native OciOpenAI client (client.responses.create) for OpenAI and xAI models
         return OciOpenAI(
             region=region,
-            auth=OciUserPrincipalAuth(config_file=oci_config_file, profile_name=oci_profile),
+            auth=_build_openai_auth(oci_config_file=oci_config_file, oci_profile=oci_profile),
             compartment_id=compartment_id,
         )
     else:
         # Use ChatOCIGenAI for other models (Cohere, Gemini, etc.)
+        auth_kwargs = _build_genai_auth_kwargs(oci_config_file=oci_config_file, oci_profile=oci_profile)
+        logger.info("Initializing ChatOCIGenAI with auth mode: %s", mode)
         return ChatOCIGenAI(
             model_id=model_id,
             compartment_id=compartment_id,
             model_kwargs=model_kwargs,
-            is_stream=is_stream
+            is_stream=is_stream,
+            **auth_kwargs,
         )
 
 

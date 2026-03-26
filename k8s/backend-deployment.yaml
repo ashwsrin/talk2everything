@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: talk2everything-backend
+  namespace: talk2everything-ns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: talk2everything-backend
+  template:
+    metadata:
+      labels:
+        app: talk2everything-backend
+    spec:
+      imagePullSecrets:
+        - name: ocirsecret
+      containers:
+        - name: backend
+          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-backend:0.0.1 
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
