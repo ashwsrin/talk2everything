@@ -15,6 +15,331 @@ interface ChatInterfaceProps {
   refreshConversations?: () => void;
 }
 
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
+
+const normalizeAssistantMarkdown = (raw: unknown): string => {
+  const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+  if (!s) return '';
+  let out = s;
+  out = out.replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href: string, text: string) => {
+    const label = String(text || '').replace(/<[^>]+>/g, '').trim() || href;
+    return `[${label}](${href})`;
+  });
+  return out.replace(/\n{3,}/g, '\n\n');
+};
+
+const codeBlockCopyKey = (codeString: string) =>
+  `code-${codeString.slice(0, 40)}`;
+
+function StreamingStatusCard({
+  streamPhase,
+  streamTools,
+}: {
+  streamPhase: string | null;
+  streamTools: Array<{
+    key: string;
+    name: string;
+    status: 'running' | 'completed' | 'error';
+    startedAtMs: number;
+    durationMs?: number;
+  }>;
+}) {
+  const [nowMs, setNowMs] = useState<number>(() => {
+    const firstRunningTool = streamTools.find((tool) => tool.status === 'running');
+    return firstRunningTool?.startedAtMs ?? 0;
+  });
+
+  useEffect(() => {
+    const hasRunningTool = streamTools.some((tool) => tool.status === 'running');
+    if (!hasRunningTool) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [streamTools]);
+
+  return (
+    <div className="flex justify-start">
+      <div className="bg-app-message-bg rounded-lg px-4 py-3 min-w-[320px] border border-app-border">
+        <div className="flex items-center gap-2 mb-2">
+          <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black dark:border-white"></div>
+          <p className="text-sm text-black dark:text-white">
+            {streamPhase
+              ? `Phase: ${streamPhase.charAt(0).toUpperCase()}${streamPhase.slice(1)}`
+              : 'Thinking...'}
+          </p>
+        </div>
+        {streamTools.length > 0 && (
+          <div className="space-y-1.5">
+            {streamTools.map((tool) => {
+              const elapsed = tool.status === 'running'
+                ? Math.max(0, Math.round((nowMs - tool.startedAtMs) / 10) / 100)
+                : Math.max(0, Math.round((Number(tool.durationMs || 0) / 1000) * 100) / 100);
+              return (
+                <div key={tool.key} className="text-xs flex items-center justify-between gap-3">
+                  <span className="truncate text-app-text">
+                    {tool.name}
+                  </span>
+                  <span className={`shrink-0 ${tool.status === 'error' ? 'text-red-500' : 'text-app-text-muted'}`}>
+                    {`${elapsed.toFixed(2)}s`}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+type AssistantMessageContentProps = {
+  apiBaseUrl: string;
+  content: string;
+  copiedCodeBlockKey: string | null;
+  currentConversationId: number | null;
+  dashboardsEnabled: boolean;
+  disableSandboxEdit?: boolean;
+  messageId: string;
+  onCopyCodeBlock: (codeString: string) => void;
+  onSandboxRun: (editedSql: string) => void;
+  sqlSandboxEnabled: boolean;
+  userQuestion?: string;
+};
+
+const AssistantMessageContent = React.memo(function AssistantMessageContent({
+  apiBaseUrl,
+  content,
+  copiedCodeBlockKey,
+  currentConversationId,
+  dashboardsEnabled,
+  disableSandboxEdit = false,
+  messageId,
+  onCopyCodeBlock,
+  onSandboxRun,
+  sqlSandboxEnabled,
+  userQuestion,
+}: AssistantMessageContentProps) {
+  const markdownComponents = useMemo(() => ({
+    a: ({ href, children, ...props }: any) => {
+      if (!href) {
+        return <span {...props}>{children}</span>;
+      }
+      return (
+        <a
+          href={href}
+          {...props}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline underline-offset-2 hover:opacity-90"
+        >
+          {children}
+        </a>
+      );
+    },
+    code: ({ inline, className, children, ...props }: any) => {
+      const match = /language-(\w+)/.exec(className || '');
+      const language = match ? match[1] : '';
+      const codeString = String(children).replace(/\n$/, '');
+
+      const clipboardSvg = (
+        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h2m8 0h2a2 2 0 012 2v2m2 4a2 2 0 01-2 2h-8a2 2 0 01-2-2v-8a2 2 0 012-2h2" />
+        </svg>
+      );
+
+      if (language === 'html' && !inline) {
+        const key = codeBlockCopyKey(codeString);
+        return (
+          <div className="relative my-2">
+            <div className="absolute top-2 right-2 z-10">
+              <button
+                type="button"
+                onClick={() => onCopyCodeBlock(codeString)}
+                className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+                title="Copy to clipboard"
+                aria-label="Copy code"
+              >
+                {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+              </button>
+            </div>
+            <ArtifactRenderer html={codeString} />
+          </div>
+        );
+      }
+
+      if (!inline) {
+        try {
+          const parsed = JSON.parse(codeString) as Record<string, unknown>;
+          if (parsed?._sandboxTable === true) {
+            return (
+              <PaginatedTable
+                columns={parsed.columns as string[]}
+                data={parsed.data as Record<string, unknown>[]}
+                pageSize={20}
+              />
+            );
+          }
+
+          const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
+          if (schema.includes('vega-lite')) {
+            const key = codeBlockCopyKey(codeString);
+            return (
+              <div className="relative my-2">
+                <div className="absolute top-2 right-2 z-10">
+                  <button
+                    type="button"
+                    onClick={() => onCopyCodeBlock(codeString)}
+                    className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+                    title="Copy to clipboard"
+                    aria-label="Copy code"
+                  >
+                    {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+                  </button>
+                </div>
+                <VegaLiteEmbed spec={parsed} />
+              </div>
+            );
+          }
+        } catch {
+          // Fall through to normal code rendering.
+        }
+      }
+
+      if (inline) {
+        return (
+          <code className="px-1.5 py-0.5 bg-gray-200 dark:bg-gray-700 rounded text-sm" {...props}>
+            {children}
+          </code>
+        );
+      }
+
+      const isSqlBlock = language === 'sql' || (!language && /^\s*(SELECT|WITH)\s/i.test(codeString.trim()));
+      if (isSqlBlock) {
+        return (
+          <SqlSandboxPanel
+            originalSql={codeString}
+            apiBaseUrl={apiBaseUrl}
+            conversationId={currentConversationId}
+            messageId={messageId}
+            messages={[]}
+            userQuestion={userQuestion}
+            onSandboxRun={onSandboxRun}
+            disableEdit={disableSandboxEdit || !sqlSandboxEnabled}
+            dashboardsEnabled={dashboardsEnabled}
+          />
+        );
+      }
+
+      const key = codeBlockCopyKey(codeString);
+      return (
+        <div className="relative my-2">
+          <div className="absolute top-2 right-2 z-10">
+            <button
+              type="button"
+              onClick={() => onCopyCodeBlock(codeString)}
+              className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+              title="Copy to clipboard"
+              aria-label="Copy code"
+            >
+              {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+            </button>
+          </div>
+          <pre className="my-2 rounded-lg bg-gray-700 p-4 pr-12 dark:bg-gray-800 whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden">
+            <code className="text-sm text-gray-100 whitespace-pre-wrap break-words [overflow-wrap:anywhere]" {...props}>
+              {children}
+            </code>
+          </pre>
+        </div>
+      );
+    },
+    p: ({ node, children, ...props }: any) => {
+      const hasBlockCodeInAst = node?.children?.some((child: any) =>
+        child.type === 'code' || child.tagName === 'code' || child.tagName === 'pre'
+      );
+
+      const hasPreInRenderedChildren = (elements: React.ReactNode): boolean => {
+        return React.Children.toArray(elements).some((child: any) => {
+          if (!React.isValidElement(child)) return false;
+          if (child.type === 'pre') return true;
+          if (child.type === React.Fragment) return hasPreInRenderedChildren((child.props as { children?: React.ReactNode })?.children);
+          const childProps = child.props as { className?: string; children?: React.ReactNode };
+          if (typeof childProps?.className === 'string' && (childProps.className.includes('bg-gray-700') || childProps.className.includes('bg-gray-800'))) return true;
+          return hasPreInRenderedChildren(childProps?.children ?? []);
+        });
+      };
+
+      if (hasBlockCodeInAst || hasPreInRenderedChildren(children)) {
+        return <div className="mb-2 last:mb-0">{children}</div>;
+      }
+      return <p className="mb-2 last:mb-0" {...props}>{children}</p>;
+    },
+    ul: ({ children }: any) => <ul className="list-disc list-inside mb-2 space-y-1">{children}</ul>,
+    ol: ({ children }: any) => <ol className="list-decimal list-inside mb-2 space-y-1">{children}</ol>,
+    li: ({ children }: any) => <li className="ml-4">{children}</li>,
+    h1: ({ children }: any) => <h1 className="text-2xl font-bold mb-2 mt-4 first:mt-0">{children}</h1>,
+    h2: ({ children }: any) => <h2 className="text-xl font-bold mb-2 mt-4 first:mt-0">{children}</h2>,
+    h3: ({ children }: any) => <h3 className="text-lg font-bold mb-2 mt-4 first:mt-0">{children}</h3>,
+    blockquote: ({ children }: any) => (
+      <blockquote className="border-l-4 border-gray-300 dark:border-gray-600 pl-4 italic my-2">
+        {children}
+      </blockquote>
+    ),
+    table: ({ children }: any) => (
+      <div className="my-3 overflow-x-hidden">
+        <table className="w-full table-fixed border border-gray-300 dark:border-gray-600 border-collapse text-sm">
+          {children}
+        </table>
+      </div>
+    ),
+    thead: ({ children }: any) => <thead className="bg-gray-100 dark:bg-gray-800">{children}</thead>,
+    tbody: ({ children }: any) => <tbody>{children}</tbody>,
+    tr: ({ children }: any) => <tr className="border-b border-gray-200 dark:border-gray-700">{children}</tr>,
+    th: ({ children }: any) => (
+      <th className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-left font-semibold text-gray-900 dark:text-gray-100 whitespace-normal break-words [overflow-wrap:anywhere]">
+        {children}
+      </th>
+    ),
+    td: ({ children }: any) => (
+      <td className="border border-gray-300 dark:border-gray-600 px-3 py-2 text-gray-800 dark:text-gray-200 whitespace-normal break-words [overflow-wrap:anywhere] align-top">
+        {children}
+      </td>
+    ),
+  }), [
+    apiBaseUrl,
+    copiedCodeBlockKey,
+    currentConversationId,
+    dashboardsEnabled,
+    disableSandboxEdit,
+    messageId,
+    onCopyCodeBlock,
+    onSandboxRun,
+    sqlSandboxEnabled,
+    userQuestion,
+  ]);
+
+  const normalizedContent = useMemo(() => normalizeAssistantMarkdown(content), [content]);
+
+  return (
+    <div className="text-sm">
+      <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents}>
+        {normalizedContent}
+      </ReactMarkdown>
+    </div>
+  );
+}, (prevProps, nextProps) => (
+  prevProps.apiBaseUrl === nextProps.apiBaseUrl &&
+  prevProps.content === nextProps.content &&
+  prevProps.copiedCodeBlockKey === nextProps.copiedCodeBlockKey &&
+  prevProps.currentConversationId === nextProps.currentConversationId &&
+  prevProps.dashboardsEnabled === nextProps.dashboardsEnabled &&
+  prevProps.disableSandboxEdit === nextProps.disableSandboxEdit &&
+  prevProps.messageId === nextProps.messageId &&
+  prevProps.onCopyCodeBlock === nextProps.onCopyCodeBlock &&
+  prevProps.onSandboxRun === nextProps.onSandboxRun &&
+  prevProps.sqlSandboxEnabled === nextProps.sqlSandboxEnabled &&
+  prevProps.userQuestion === nextProps.userQuestion
+));
+
 export default function ChatInterface({ conversationId, onConversationCreated, refreshConversations }: ChatInterfaceProps) {
   const { apiBaseUrl, appSettings } = useApiConfig();
   const executionDetailsEnabled = appSettings?.execution_details_enabled !== false;
@@ -36,8 +361,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const fileInputRef = useRef<HTMLInputElement>(null);
   const MAX_ATTACHMENTS = 6;
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-const PDF_MIME = 'application/pdf';
-const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
+  const PDF_MIME = 'application/pdf';
 
   // Ref to track if we're currently sending a message (to prevent reload overwriting local state)
   const isSendingMessage = useRef(false);
@@ -100,13 +424,12 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
   };
   const [streamPhase, setStreamPhase] = useState<StreamPhase | null>(null);
   const [streamTools, setStreamTools] = useState<StreamToolRun[]>([]);
-  const [streamNowMs, setStreamNowMs] = useState<number>(Date.now());
   const [isExporting, setIsExporting] = useState(false);
+  const messagesRef = useRef<any[]>(messages);
+  const loadMessagesRef = useRef<null | ((convId: number, options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }) => Promise<void>)>(null);
   useEffect(() => {
-    if (!isLoading) return;
-    const t = window.setInterval(() => setStreamNowMs(Date.now()), 250);
-    return () => window.clearInterval(t);
-  }, [isLoading]);
+    messagesRef.current = messages;
+  }, [messages]);
 
   // Friendly title for draft card (business-readable instead of raw tool name)
   const getFriendlyDraftTitle = (toolName: string): string => {
@@ -249,20 +572,7 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
     return out;
   };
 
-  const normalizeAssistantMarkdown = (raw: unknown): string => {
-    const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
-    if (!s) return '';
-    let out = s;
-    // Convert HTML anchors to markdown links so they render/click consistently.
-    out = out.replace(/<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href: string, text: string) => {
-      const label = String(text || '').replace(/<[^>]+>/g, '').trim() || href;
-      return `[${label}](${href})`;
-    });
-    // Normalize line breaks around converted links.
-    return out.replace(/\n{3,}/g, '\n\n');
-  };
-
-  const copyExecutionSection = (text: string, sectionKey: string) => {
+  const copyExecutionSection = useCallback((text: string, sectionKey: string) => {
     navigator.clipboard.writeText(text).then(
       () => {
         setCopiedSection(sectionKey);
@@ -270,9 +580,9 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
       },
       () => { }
     );
-  };
+  }, []);
 
-  const copyMessageContent = (content: string, messageKey: string) => {
+  const copyMessageContent = useCallback((content: string, messageKey: string) => {
     const text = typeof content === 'string' ? content : '';
     navigator.clipboard.writeText(text).then(
       () => {
@@ -281,20 +591,17 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
       },
       () => { }
     );
-  };
-
-  const codeBlockCopyKey = (codeString: string) =>
-    `code-${codeString.slice(0, 40)}`;
+  }, []);
 
   const workerPathStepKey = (messageId: string | number | undefined, stepIndex: number) =>
     `${String(messageId ?? 'msg')}-worker-step-${stepIndex}`;
 
-  const copyCodeBlock = (codeString: string) => {
+  const copyCodeBlock = useCallback((codeString: string) => {
     navigator.clipboard.writeText(codeString).then(() => {
       setCopiedCodeBlockKey(codeBlockCopyKey(codeString));
       setTimeout(() => setCopiedCodeBlockKey(null), 2000);
     });
-  };
+  }, []);
 
   const handleStreamEvent = (event: any) => {
     if (!event || typeof event !== 'object') return;
@@ -629,7 +936,7 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
 
 
   // --- SQL Sandbox: edit → execute → stream analysis as new message ---
-  const handleSandboxRun = async (editedSql: string) => {
+  const handleSandboxRun = useCallback(async (editedSql: string) => {
     if (!currentConversationId) return;
 
     // Step 1: Execute the edited SQL
@@ -687,7 +994,7 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
     }]);
 
     // Step 4: Stream LLM analysis into the message
-    const userMsgs = (messages || []).filter((m: any) => m.role === 'user');
+    const userMsgs = (messagesRef.current || []).filter((m: any) => m.role === 'user');
     const originalQuestion = userMsgs.length > 0 ? userMsgs[userMsgs.length - 1].content : '';
 
     try {
@@ -724,8 +1031,8 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
     } catch { /* non-fatal: results are already shown */ }
 
     // Step 5: Refresh messages to pick up the persisted DB copy
-    await loadMessages(currentConversationId, { keepStreamedAssistantIfMissing: true });
-  };
+    await loadMessagesRef.current?.(currentConversationId, { keepStreamedAssistantIfMissing: true });
+  }, [apiBaseUrl, currentConversationId, PDF_MIME]);
 
   // Input change handler
   const onInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -1034,6 +1341,10 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
       setMessagesLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    loadMessagesRef.current = loadMessages as (convId: number, options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }) => Promise<void>;
+  }, [loadMessages]);
 
   const hasPendingAssistantMessage = useMemo(
     () => messages.some((msg: any) => msg?.role === 'assistant' && msg?.is_pending === true),
@@ -1585,6 +1896,18 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
     ),
   });
 
+  const userQuestionByMessageId = useMemo(() => {
+    const map = new Map<string, string>();
+    let lastUserQuestion = '';
+    for (const message of messages) {
+      if (message?.role === 'user' && typeof message?.content === 'string' && message.content.trim()) {
+        lastUserQuestion = message.content.trim();
+      }
+      map.set(String(message?.id ?? ''), lastUserQuestion);
+    }
+    return map;
+  }, [messages]);
+
   return (
     <div className="relative h-full w-full flex flex-col bg-app-bg">
       {/* Messages area */}
@@ -1677,11 +2000,18 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
                         <span>Generating response...</span>
                       </div>
                     ) : (
-                      <div className="text-sm">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]} components={getMarkdownComponents(message)}>
-                          {normalizeAssistantMarkdown(message.content || '')}
-                        </ReactMarkdown>
-                      </div>
+                      <AssistantMessageContent
+                        apiBaseUrl={apiBaseUrl}
+                        content={message.content || ''}
+                        copiedCodeBlockKey={copiedCodeBlockKey}
+                        currentConversationId={currentConversationId}
+                        dashboardsEnabled={dashboardsEnabled}
+                        messageId={String(message?.id ?? '')}
+                        onCopyCodeBlock={copyCodeBlock}
+                        onSandboxRun={handleSandboxRun}
+                        sqlSandboxEnabled={sqlSandboxEnabled}
+                        userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
+                      />
                     )}
                     {Array.isArray((message as any).attachments) && (message as any).attachments.length > 0 && (
                       <div className={`mt-3 flex flex-wrap gap-2 ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
@@ -2101,37 +2431,10 @@ const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
           </div>
         )}
         {isLoading && (
-          <div className="flex justify-start">
-            <div className="bg-app-message-bg rounded-lg px-4 py-3 min-w-[320px] border border-app-border">
-              <div className="flex items-center gap-2 mb-2">
-                <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black dark:border-white"></div>
-                <p className="text-sm text-black dark:text-white">
-                  {streamPhase
-                    ? `Phase: ${streamPhase.charAt(0).toUpperCase()}${streamPhase.slice(1)}`
-                    : 'Thinking...'}
-                </p>
-              </div>
-              {streamTools.length > 0 && (
-                <div className="space-y-1.5">
-                  {streamTools.map((t) => {
-                    const elapsed = t.status === 'running'
-                      ? Math.max(0, Math.round((streamNowMs - t.startedAtMs) / 10) / 100)
-                      : Math.max(0, Math.round((Number(t.durationMs || 0) / 1000) * 100) / 100);
-                    return (
-                      <div key={t.key} className="text-xs flex items-center justify-between gap-3">
-                        <span className="truncate text-app-text">
-                          {t.name}
-                        </span>
-                        <span className={`shrink-0 ${t.status === 'error' ? 'text-red-500' : 'text-app-text-muted'}`}>
-                          {t.status === 'running' ? `${elapsed.toFixed(2)}s` : `${elapsed.toFixed(2)}s`}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+          <StreamingStatusCard
+            streamPhase={streamPhase}
+            streamTools={streamTools}
+          />
         )}
         {error && (
           <div className="flex justify-start">

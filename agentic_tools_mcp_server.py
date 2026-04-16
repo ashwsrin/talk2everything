@@ -219,4 +219,6 @@ def fetch_url_content(url: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="sse", host="0.0.0.0", port=8081)
+    # Stateless HTTP avoids Docket-backed session storage, which is unnecessary
+    # for this local SSE deployment and can fail when transitive redis shims drift.
+    mcp.run(transport="sse", host="0.0.0.0", port=8081, stateless_http=True)

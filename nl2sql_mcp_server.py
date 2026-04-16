@@ -883,4 +883,6 @@ def generate_vega_spec(
 
 if __name__ == "__main__":
     # Run with SSE on a dedicated port for Talk2Everything (e.g. 8082 to avoid clashing with Agentic Tools on 8081)
-    mcp.run(transport="sse", host="0.0.0.0", port=8082)
+    # Stateless HTTP avoids Docket-backed session storage, which is unnecessary
+    # for this local SSE deployment and can fail when transitive redis shims drift.
+    mcp.run(transport="sse", host="0.0.0.0", port=8082, stateless_http=True)

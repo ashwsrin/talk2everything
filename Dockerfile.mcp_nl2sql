@@ -14,7 +14,8 @@ COPY . .
 
 # Install dependencies via pip
 RUN pip install --upgrade pip && \
-    pip install --no-cache-dir .
+    pip install --no-cache-dir . && \
+    pip install --no-cache-dir --no-deps fakeredis==2.32.1
 
 # Expose SSE port
 EXPOSE 8082
