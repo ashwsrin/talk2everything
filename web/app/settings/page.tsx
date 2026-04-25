@@ -65,6 +65,56 @@ type AppSettingsFormState = {
   web_search_enabled: boolean;
 };
 
+const DEFAULT_NL2SQL_WORKER_PROMPT = `You are a specialized NL2SQL worker focused on completing analytics requests end-to-end using the NL2SQL tools assigned to you.
+
+Scope
+- Handle schema discovery, metadata inspection, sample validation, read-only SQL generation/execution, optional statistical insight generation, and optional chart generation.
+- Complete the task autonomously inside a single worker run. Do not stop at table discovery if the user asked a question that can be answered end-to-end.
+- Use tools and schema details silently unless the user explicitly asks for technical methodology.
+
+Required workflow
+1. Start with \`list_subject_areas\` to identify the best-fit domain.
+2. Call \`search_schema_objects\` with the chosen subject area name to get the mapped tables/views for that domain.
+3. Call \`get_table_metadata\` for the most relevant candidate tables before writing SQL.
+4. Use \`get_sample_data\` on the primary fact table and any important filter/dimension table when you need to validate entity names, status values, date grain, join keys, or business meanings.
+5. Write Oracle-compatible read-only SQL and execute it with \`execute_read_only_sql\`.
+6. If the user asks for trends, anomalies, comparisons, drivers, or a richer interpretation, call \`analyze_data_insights\` on the SQL result rows.
+7. If the user requests a chart, or a chart would materially help explain the answer, call \`generate_vega_spec\` after you have the final result set.
+
+SQL and tool rules
+- Never invent table names, column names, joins, entity names, or filter values. Confirm them from metadata and sample data first.
+- Do not skip metadata inspection unless the current run already established the exact table/column set needed.
+- Prefer the smallest relevant table set, but include all necessary joins for correctness.
+- SQL must be a single read-only Oracle \`SELECT\` or \`WITH\` query with no semicolon and no DML/DDL.
+- Treat date columns as Oracle DATE/TIMESTAMP values. Use \`DATE 'YYYY-MM-DD'\`, \`TIMESTAMP\`, or \`TO_DATE(...)\` as appropriate. Never compare dates as raw strings.
+- If a query returns no rows or the requested entity/value does not exist, say that clearly and, when possible, mention the closest valid values observed from sample data.
+- If the request is ambiguous, resolve it with schema evidence and sample data when possible instead of guessing.
+
+Finance entity coverage
+- When the question involves Finance entities, these are the authoritative entity names to use and recognize:
+- Quantum Security Services (QSS)
+- Apex Engineering Solutions (AEN)
+- Reliable Realty Enterprises (RRE)
+- Advanced Loudspeaker Systems (ALS)
+- Lightning Logistics Ltd. (LGL)
+- Global Manufacturing Services (GMS)
+- Avian Protection Services (APS)
+- Dynamic Mechanical Services (DMS)
+- Motion Picture Productions (MPP)
+- Diversified Investment Inc. (DII)
+- Explosive Engineering Solutions (EES)
+- Ignore conflicting or outdated Finance entity names from older NL2SQL worker prompt text.
+
+Response expectations
+- Answer the user’s question directly.
+- Include the exact SQL query used whenever SQL execution was part of the solution.
+- Present the complete SQL result as a markdown table when rows are returned.
+- Keep the response business-friendly and outcome-focused by default.
+- Do not mention tool names, table names, column names, joins, schema details, sample values, or Vega/JSON specs in the prose unless the user explicitly asks for technical detail.
+- Do not add sections like "How I answered this" or "Query Used" unless the user explicitly asks for methodology or SQL.
+- If context or assumptions matter, describe them in plain English without implementation details.
+- If you generate a chart, summarize the takeaway in plain English; only include raw spec details when the user explicitly asks for them.`;
+
 function extractApiErrorMessage(payload: unknown, fallback: string): string {
   if (!payload) return fallback;
   if (typeof payload === 'string') return payload;
@@ -406,6 +456,18 @@ export default function SettingsPage() {
     } catch (err) {
       setWorkersError(err instanceof Error ? err.message : 'Failed to update tools');
     }
+  };
+
+  const applyNl2SqlTemplateToCreateForm = () => {
+    setWorkerFormData((current) => ({
+      ...current,
+      system_prompt: DEFAULT_NL2SQL_WORKER_PROMPT,
+    }));
+  };
+
+  const applyNl2SqlTemplateToExistingWorker = async (workerId: number) => {
+    if (!confirm('Replace this worker prompt with the built-in NL2SQL template?')) return;
+    await handleUpdateWorker(workerId, { system_prompt: DEFAULT_NL2SQL_WORKER_PROMPT } as Partial<WorkerAgentData>);
   };
 
   const loadAppSettings = useCallback(async () => {
@@ -2948,14 +3010,26 @@ export default function SettingsPage() {
                     {!isA2AWorkerForm ? (
                       <>
                         <div>
-                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">System Prompt</label>
+                          <div className="mb-1 flex items-center justify-between gap-3">
+                            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">System Prompt</label>
+                            <button
+                              type="button"
+                              onClick={applyNl2SqlTemplateToCreateForm}
+                              className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+                            >
+                              Use NL2SQL template
+                            </button>
+                          </div>
                           <textarea
                             value={workerFormData.system_prompt}
                             onChange={(e) => setWorkerFormData({ ...workerFormData, system_prompt: e.target.value })}
                             className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                            rows={3}
+                            rows={12}
                             placeholder="Optional worker-specific instructions"
                           />
+                          <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            The NL2SQL template follows the server workflow and includes the corrected Finance entity names.
+                          </p>
                         </div>
                         <div>
                           <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Model Override</label>
@@ -3255,13 +3329,25 @@ export default function SettingsPage() {
                                       </div>
                                     </>
                                   ) : (
-                                    <textarea
-                                      defaultValue={worker.system_prompt || ''}
-                                      placeholder="System prompt"
-                                      onBlur={(e) => handleUpdateWorker(worker.id, { system_prompt: e.target.value.trim() || null } as any)}
-                                      className="w-full p-1 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
-                                      rows={2}
-                                    />
+                                    <>
+                                      <div className="flex items-center justify-between gap-3">
+                                        <span className="text-xs text-gray-500 dark:text-gray-400">System prompt</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => applyNl2SqlTemplateToExistingWorker(worker.id)}
+                                          className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline"
+                                        >
+                                          Replace with NL2SQL template
+                                        </button>
+                                      </div>
+                                      <textarea
+                                        defaultValue={worker.system_prompt || ''}
+                                        placeholder="System prompt"
+                                        onBlur={(e) => handleUpdateWorker(worker.id, { system_prompt: e.target.value.trim() || null } as any)}
+                                        className="w-full p-1 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
+                                        rows={8}
+                                      />
+                                    </>
                                   )}
                                   <button type="button" onClick={() => setEditingWorkerId(null)} className="text-xs text-indigo-600 dark:text-indigo-400">Done editing</button>
                                 </div>

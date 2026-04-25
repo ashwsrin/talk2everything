@@ -399,7 +399,271 @@ Default local endpoints:
 
 ---
 
-## 12. Conclusion
+## 12. AGUI Canvas + Schema Panel Implementation Plan
+
+This section translates the proposed AGUI/NL2SQL canvas idea into a **repo-accurate**
+implementation plan for the current Talk2Everything codebase.
+
+### 12.1 Feasibility Summary
+
+The feature is implementable without replacing the existing architecture.
+
+Why it fits the current app:
+
+1. The backend already emits structured stream events for phases and tool execution.
+2. The frontend already parses those control frames and renders live progress plus approval UI.
+3. NL2SQL tool execution, SQL sandboxing, execution metadata, and message persistence already exist.
+4. The chat UI is a single large component today, but it is still practical to extend into a conditional multi-panel layout.
+
+### 12.2 Important Adaptations From the Original AGUI Draft
+
+The original AGUI instructions should be treated as a **product/UI spec**, not a literal patch plan.
+
+Required adaptations for this repo:
+
+1. `app/agent.py` does **not** directly yield HTTP/SSE chunks. It pushes text and structured events into a queue that `app/api.py` streams to the browser.
+2. `/api/chat` and `/api/chat/resume` currently stream `text/plain`, not standard SSE. The frontend parses plain text plus `__T2E_EVENT__` event frames.
+3. Router registration belongs in `app/main.py` (FastAPI app object), not in `app/api.py`, which exposes an `APIRouter`.
+4. NL2SQL SQL results should be normalized through the backend's existing helper logic because tool payloads are not guaranteed to use the sample shape from the AGUI draft.
+
+### 12.3 Recommended Delivery Strategy
+
+Recommended approach: **extend the current internal stream protocol first**, then decide whether full AG-UI protocol adoption is worth the additional transport migration.
+
+This keeps the implementation incremental:
+
+1. Add NL2SQL-specific structured events and state snapshots to the existing queue/event flow.
+2. Build the canvas + schema panel UI on top of those events.
+3. Keep chat streaming behavior stable for current users.
+4. Optionally introduce true AG-UI/SSE later if interoperability with AG-UI clients becomes a requirement.
+
+### 12.4 Phase 1: Backend Event Contract
+
+Primary files:
+
+- `app/agent.py`
+- `app/api.py`
+- optional new helper: `app/agui_adapter.py`
+
+Work items:
+
+1. Add a small adapter/helper that maps internal execution moments into a stable NL2SQL canvas event schema.
+2. Keep using `_emit_stream_event(...)` in `app/agent.py` rather than adding direct `yield` statements there.
+3. Emit a dedicated NL2SQL detection event as soon as any NL2SQL tool is started.
+4. Emit structured snapshot events after key NL2SQL steps such as:
+   - schema discovery,
+   - metadata retrieval,
+   - SQL execution,
+   - insight generation,
+   - chart generation.
+5. Continue passing these events through `app/api.py` using the existing prefixed event-frame mechanism.
+
+Recommended event additions:
+
+- `nl2sql_detected`
+- `nl2sql_state_snapshot`
+- `nl2sql_schema_context`
+- `nl2sql_lineage`
+- `nl2sql_suggestions`
+
+Suggested payload responsibilities:
+
+1. `nl2sql_detected`: identifies that the right-side panels should become eligible to render.
+2. `nl2sql_state_snapshot`: provides chart data, summary metrics, anomalies, SQL text, and run status.
+3. `nl2sql_schema_context`: provides table name, columns, dimensions, metrics, and periods.
+4. `nl2sql_lineage`: provides the sequence of NL2SQL steps and the relevant tool outputs/artifacts.
+5. `nl2sql_suggestions`: provides follow-up prompts/drill-down suggestions.
+
+### 12.5 Phase 2: NL2SQL Normalization and Intent Endpoints
+
+Primary files:
+
+- new file: `app/routers/intent.py`
+- `app/main.py`
+- `app/api.py`
+
+Work items:
+
+1. Add `app/routers/intent.py` with:
+   - `POST /api/intent/parse`
+   - `GET /api/intent/schema-options/{table_name}`
+2. Register the new router from `app/main.py`.
+3. Keep the initial implementation lightweight and domain-aware for the FCCS workflow rather than pretending it is fully generic.
+4. Reuse backend normalization logic when converting NL2SQL tool results into chart/table state.
+
+Backend guidance:
+
+1. Use the existing SQL-result normalization helper as the base for canvas data extraction.
+2. Preserve failure-tolerant behavior: if snapshot derivation fails, the chat should still complete normally.
+3. Keep all snapshot enrichment optional and non-blocking.
+
+### 12.6 Phase 3: Frontend State Store and Panel Components
+
+Primary files:
+
+- `web/app/components/ChatInterface.tsx`
+- new file: `web/lib/agui-store.ts`
+- new file: `web/app/components/nl2sql/AGUICanvas.tsx`
+- new file: `web/app/components/nl2sql/SchemaPanel.tsx`
+- optional support components under `web/app/components/nl2sql/`
+- `web/package.json`
+
+Recommended dependency additions:
+
+- `zustand`
+- `recharts`
+- `clsx`
+
+AG-UI package note:
+
+1. `@ag-ui/react` and `@ag-ui/client` should be treated as **optional** for the first implementation pass.
+2. They become more compelling if the app later migrates `/api/chat` to real SSE and wants protocol-native clients.
+
+Work items:
+
+1. Create a small client store for canvas visibility, run status, steps, metrics, chart data, anomalies, schema, lineage, and suggestions.
+2. Split the new UI into focused components instead of growing `ChatInterface.tsx` further.
+3. Update `ChatInterface.tsx` stream parsing so it can:
+   - keep current text streaming behavior,
+   - keep current approval handling,
+   - also hydrate the NL2SQL store from new prefixed control frames.
+4. Reset canvas state cleanly on each new user query.
+5. Render the right-side panels only after NL2SQL is detected for the active run.
+
+### 12.7 Phase 4: Layout Refactor
+
+Primary files:
+
+- `web/app/components/ChatInterface.tsx`
+- optionally `web/app/HomeContent.tsx`
+
+Recommended approach:
+
+1. Keep the existing sidebar and page shell in `HomeContent.tsx`.
+2. Make `ChatInterface.tsx` responsible for the conditional 1-column vs 3-column chat-area layout.
+3. Preserve the existing message list and composer behavior in the left/main pane.
+4. Add responsive behavior so the extra panels collapse on smaller widths instead of forcing an unreadable desktop-only grid.
+
+Recommended responsive behavior:
+
+1. Desktop: chat + canvas + schema panel.
+2. Tablet: chat + one auxiliary panel at a time, or collapsible tabs/drawer.
+3. Mobile: keep chat primary and move canvas/schema into a slide-over or tabbed secondary view.
+
+### 12.8 Phase 5: NL2SQL Snapshot Content
+
+Primary files:
+
+- `app/agent.py`
+- `app/api.py`
+- `docs/NL2SQL_MCP_SERVER.md` (documentation update after implementation)
+
+Recommended snapshot contents after `execute_read_only_sql`:
+
+1. normalized rows,
+2. chosen entity/value fields,
+3. top-N chart data,
+4. summary metrics,
+5. anomaly flags,
+6. SQL text used,
+7. table or subject-area context when known.
+
+Recommended lineage contents:
+
+1. `list_subject_areas` result,
+2. `search_schema_objects` candidates,
+3. chosen table(s),
+4. metadata call outcome,
+5. sample-data call outcome,
+6. final SQL execution step,
+7. optional insight/chart generation steps.
+
+Important note:
+
+`list_subject_areas` and `search_schema_objects` are currently documented as placeholder/stub style tools, so lineage UX should tolerate sparse or low-value outputs until those tools are hardened.
+
+### 12.9 Phase 6: Validation and Testing
+
+Validation should include both manual checks and focused regression coverage.
+
+Manual scenarios:
+
+1. Non-NL2SQL chat request:
+   - no canvas,
+   - no layout break,
+   - no interference with current chat streaming.
+2. NL2SQL request:
+   - canvas appears only after NL2SQL detection,
+   - step timeline updates live,
+   - chart/anomaly cards populate after SQL results arrive.
+3. Approval flow:
+   - existing pending-approval card still works,
+   - canvas state survives resume where appropriate.
+4. Supervisor mode:
+   - non-NL2SQL workers do not trigger the canvas,
+   - NL2SQL-capable delegated runs still surface the right-side panels if those tools are invoked.
+5. New conversation / follow-up question:
+   - canvas resets correctly,
+   - prior run artifacts do not bleed into the next run.
+
+Recommended regression coverage:
+
+1. backend helper tests for SQL-result normalization into snapshot payloads,
+2. frontend parsing tests for new event frame types,
+3. component tests for conditional panel rendering,
+4. smoke test for approval + stream parsing coexistence.
+
+### 12.10 Exact File Change Order
+
+Suggested implementation order:
+
+1. `app/agent.py`
+   - add NL2SQL event/snapshot emission through the existing queue event path.
+2. `app/api.py`
+   - pass through new event types and, if useful, persist derived artifacts in execution metadata.
+3. `app/routers/intent.py`
+   - add intent/schema endpoints.
+4. `app/main.py`
+   - register the new router.
+5. `web/package.json`
+   - add any accepted frontend libraries.
+6. `web/lib/agui-store.ts`
+   - add client-side canvas store.
+7. `web/app/components/nl2sql/AGUICanvas.tsx`
+   - add canvas/timeline/summary/chart/anomaly UI.
+8. `web/app/components/nl2sql/SchemaPanel.tsx`
+   - add schema/lineage/suggestions UI.
+9. `web/app/components/ChatInterface.tsx`
+   - wire stream parsing, store updates, and conditional multi-panel rendering.
+10. `docs/NL2SQL_MCP_SERVER.md`
+   - document any new snapshot assumptions or event artifacts.
+
+### 12.11 Risks and Tradeoffs
+
+Main implementation risks:
+
+1. `ChatInterface.tsx` is already large, so changing layout and stream handling in-place will increase maintenance cost unless some logic is extracted at the same time.
+2. Introducing AG-UI protocol packages before transport migration to true SSE may add conceptual complexity without immediate payoff.
+3. Snapshot derivation that is too FCCS-specific may work well for the current demo path but will need abstraction before broader NL2SQL reuse.
+4. Supervisor/worker and approval flows must be retested carefully because they share the same stream parser.
+
+Recommended mitigation:
+
+1. Keep the first version intentionally scoped to NL2SQL runs only.
+2. Make all canvas/state enrichment best-effort rather than required for chat completion.
+3. Avoid transport migration and protocol changes in the same pull request as the UI feature.
+4. Extract reusable frontend pieces while implementing the panel work, especially event parsing and right-panel rendering.
+
+### 12.12 Future Enhancement Path
+
+Once the first version is stable, the next logical upgrades are:
+
+1. migrate `/api/chat` and `/api/chat/resume` to standard SSE,
+2. adopt AG-UI protocol/client packages more fully,
+3. persist NL2SQL lineage/snapshot artifacts in execution metadata for reloadable post-run inspection,
+4. generalize intent/schema suggestion logic beyond the FCCS-specific table assumptions.
+
+## 13. Conclusion
 
 The current Talk2Everything architecture is no longer a basic single-agent chat app; it is a configurable orchestration platform with:
 

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { inferFieldTypeFromRows, isRecord, parseVegaLiteSpec } from '../../lib/vega-lite';
 
 interface VegaLiteEmbedProps {
   spec: string | Record<string, unknown>;
@@ -8,31 +9,6 @@ interface VegaLiteEmbedProps {
 }
 
 const DEFAULT_NUMBER_FORMAT = ',.2~f';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function looksNumeric(value: unknown): boolean {
-  if (typeof value === 'number') return Number.isFinite(value);
-  if (typeof value !== 'string') return false;
-  const normalized = value.replace(/,/g, '').trim();
-  if (!normalized) return false;
-  return Number.isFinite(Number(normalized));
-}
-
-function inferFieldTypeFromRows(rows: Record<string, unknown>[], field: string | undefined): string | null {
-  if (!field || rows.length === 0) return null;
-  const values = rows
-    .map((row) => row[field])
-    .filter((value) => value !== null && value !== undefined);
-  if (values.length === 0) return null;
-  const numericCount = values.filter(looksNumeric).length;
-  if (numericCount >= Math.max(1, Math.floor(values.length / 2))) {
-    return 'quantitative';
-  }
-  return 'nominal';
-}
 
 function applyNumericFormat(channel: Record<string, unknown>, channelName: string) {
   if ((channel.type || '').toString().toLowerCase() !== 'quantitative') return;
@@ -119,23 +95,70 @@ function normalizeSpecFormats(node: unknown, rows: Record<string, unknown>[]) {
   }
 }
 
+function hasNominalColorEncoding(channel: unknown) {
+  return isRecord(channel) && String(channel.type || '').toLowerCase() === 'nominal'
+}
+
+function ensureBarColors(node: unknown, rows: Record<string, unknown>[]) {
+  if (Array.isArray(node)) {
+    node.forEach((item) => ensureBarColors(item, rows))
+    return
+  }
+  if (!isRecord(node)) return
+
+  const mark = node.mark
+  const markType = typeof mark === 'string'
+    ? mark.toLowerCase()
+    : isRecord(mark) && typeof mark.type === 'string'
+      ? mark.type.toLowerCase()
+      : ''
+
+  if (markType === 'bar' && isRecord(node.encoding)) {
+    const encoding = node.encoding as Record<string, unknown>
+    const xChannel = isRecord(encoding.x) ? encoding.x : null
+    const colorChannel = encoding.color
+    const xField = typeof xChannel?.field === 'string' ? xChannel.field : null
+    const xType = typeof xChannel?.type === 'string' ? xChannel.type.toLowerCase() : inferFieldTypeFromRows(rows, xField || undefined)
+
+    if (
+      xField
+      && !colorChannel
+      && (xType === 'nominal' || xType === 'ordinal')
+    ) {
+      encoding.color = {
+        field: xField,
+        type: 'nominal',
+        legend: null,
+        scale: { scheme: 'tableau10' },
+      }
+    } else if (hasNominalColorEncoding(colorChannel) && isRecord(colorChannel) && colorChannel.scale == null) {
+      colorChannel.scale = { scheme: 'tableau10' }
+    }
+  }
+
+  for (const value of Object.values(node)) {
+    ensureBarColors(value, rows)
+  }
+}
+
 export default function VegaLiteEmbed({ spec, minHeightClassName = 'min-h-[420px]' }: VegaLiteEmbedProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
+  const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
     setError(null);
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = typeof spec === 'string'
-        ? (JSON.parse(spec) as Record<string, unknown>)
-        : (JSON.parse(JSON.stringify(spec)) as Record<string, unknown>);
-    } catch (e) {
+    const parsedResult = parseVegaLiteSpec(spec);
+    if (!parsedResult.spec) {
+      setRecoveryNote(null);
       setError('Invalid Vega-Lite JSON');
       return;
     }
+    const parsed = parsedResult.spec;
+    setRecoveryNote(parsedResult.recovered ? parsedResult.recoveryNote || 'Recovered partial Vega-Lite JSON.' : null);
     if (!parsed || typeof parsed !== 'object') {
+      setRecoveryNote(null);
       setError('Invalid spec');
       return;
     }
@@ -143,6 +166,7 @@ export default function VegaLiteEmbed({ spec, minHeightClassName = 'min-h-[420px
       ? ((parsed.data as { values?: unknown[] }).values ?? []).filter((row): row is Record<string, unknown> => isRecord(row))
       : [];
     normalizeSpecFormats(parsed, specRows);
+    ensureBarColors(parsed, specRows);
     // Patch spec with default width/height when missing so chart is not shrunk
     if (!('width' in parsed) || parsed.width == null) {
       parsed.width = 700;
@@ -177,5 +201,14 @@ export default function VegaLiteEmbed({ spec, minHeightClassName = 'min-h-[420px
       </div>
     );
   }
-  return <div ref={containerRef} className={`vega-lite-embed my-3 w-full ${minHeightClassName}`} />;
+  return (
+    <div className="my-3">
+      {recoveryNote && (
+        <div className="mb-2 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-800 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-200">
+          {recoveryNote}
+        </div>
+      )}
+      <div ref={containerRef} className={`vega-lite-embed w-full ${minHeightClassName}`} />
+    </div>
+  );
 }

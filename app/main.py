@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import router as api_router
+from app.routers.intent import router as intent_router
 from app.config import settings
 from app.database import init_db
 from app.app_settings import get_app_settings
@@ -78,6 +79,7 @@ app.add_middleware(
 
 # Include API router
 app.include_router(api_router)
+app.include_router(intent_router)
 
 
 @app.get("/")

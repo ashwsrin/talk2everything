@@ -32,6 +32,8 @@ from app.mcp_manager import (
 )
 from app.tool_visibility import is_tool_enabled
 from app.tool_approval import tool_requires_approval, get_tool_approval_config
+from app.nl2sql_canvas import build_nl2sql_state_snapshot, is_nl2sql_tool, merge_nl2sql_artifacts
+from app.services.clarification import evaluate_clarification_need, clarification_messages_for_resume
 
 logger = logging.getLogger(__name__)
 
@@ -74,8 +76,8 @@ class WorkerInterruptRequest(Exception):
 # Sentinel for "graph finished" so API stops reading from queue
 STREAM_GRAPH_DONE = object()
 
-# Sentinel for "stream ended with pending approval" (human-in-the-loop)
-PENDING_APPROVAL = "PENDING_APPROVAL"
+# Sentinel for "stream ended with a pending interrupt" (human-in-the-loop or clarification)
+PENDING_INTERRUPT = "PENDING_INTERRUPT"
 
 # Prefix used for structured event frames streamed to the UI.
 STREAM_EVENT_PREFIX = "__T2E_EVENT__"
@@ -84,7 +86,7 @@ STREAM_EVENT_PREFIX = "__T2E_EVENT__"
 _checkpointer = MemorySaver()
 
 # Maximum tool invocations allowed per user question. Change this value to adjust the limit.
-MAX_TOOL_INVOCATIONS = 10
+MAX_TOOL_INVOCATIONS = 15
 
 # Maximum supervisor-to-worker delegations per user question (caps how many times the supervisor calls workers)
 MAX_SUPERVISOR_DELEGATIONS = 3
@@ -133,6 +135,48 @@ def _set_stream_phase(phase: str) -> None:
     _emit_stream_event("phase", phase=phase, status="started")
 
 
+def _emit_nl2sql_detection(tool_name: str, tool_call_id: str, args: Dict[str, Any], *, mode: str) -> None:
+    if not is_nl2sql_tool(tool_name):
+        return
+    capture = _execution_capture_var.get()
+    if isinstance(capture, dict):
+        capture["nl2sql_artifacts"] = merge_nl2sql_artifacts(
+            capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
+            tool_name=tool_name,
+            args=args,
+        )
+    _emit_stream_event(
+        "nl2sql_detected",
+        mode=mode,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        table_name=str(args.get("table_name") or "").strip() or None,
+        table_names=str(args.get("table_names") or "").strip() or None,
+    )
+
+
+def _emit_nl2sql_snapshot(tool_name: str, args: Dict[str, Any], result: Any, *, mode: str) -> None:
+    if not is_nl2sql_tool(tool_name):
+        return
+    snapshot = build_nl2sql_state_snapshot(tool_name, args, result)
+    if not snapshot:
+        return
+    capture = _execution_capture_var.get()
+    if isinstance(capture, dict):
+        capture["nl2sql_artifacts"] = merge_nl2sql_artifacts(
+            capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
+            tool_name=tool_name,
+            args=args,
+            snapshot=snapshot,
+        )
+    _emit_stream_event(
+        "nl2sql_state_snapshot",
+        mode=mode,
+        tool_name=tool_name,
+        snapshot=snapshot,
+    )
+
+
 # Default supervisor prompt template (the editable body for Supervisor-Worker mode).
 # Admins can override this via Settings → Agent → Supervisor Prompt.
 DEFAULT_SUPERVISOR_PROMPT = """\
@@ -151,11 +195,21 @@ the full task autonomously without needing follow-up delegations.
 4. **NEVER delegate to the same worker more than once** for the same user request. \
 Each worker has an internal ReAct loop that handles multi-step tool usage automatically.
 5. Only delegate to DIFFERENT workers if the task genuinely requires multiple specializations.
-6. Once you receive a worker's result, present it clearly to the user. \
-If the worker has already generated a clean summary or formatted data (e.g. a markdown table), \
-present it EXACTLY AS-IS without redundantly summarizing it again. \
-Do NOT delegate again to refine or continue — the worker's result is final.
-7. If no worker is appropriate, answer directly from your own knowledge.
+6. For analytics and NL2SQL tasks, ask the worker for a **business-facing answer** by default. \
+Unless the user explicitly asks for technical detail, do NOT ask for or expose:
+   - tool names or tool-call sequences,
+   - table names, column names, joins, schema details, or sample values,
+   - Vega/JSON specs or raw implementation details,
+   - headings such as "How I answered this" or "Query Used".
+7. For NL2SQL answers, it is acceptable to include the generated SQL query as a dedicated SQL code block, \
+because users often want to see the exact query. However, keep the surrounding explanation non-technical.
+8. When presenting a worker's result, keep the answer user-friendly and outcome-focused. \
+Lead with the answer, include the SQL block when relevant, include a concise markdown table when useful, \
+and add 1-2 short insights or caveats in plain English. If the worker includes additional technical material \
+that the user did not ask for, rewrite or omit it.
+9. Only surface extra technical details when the user explicitly asks for them \
+(for example: explain how it was calculated, which table was used, or how the tools worked).
+10. If no worker is appropriate, answer directly from your own knowledge.
 """
 
 
@@ -1515,6 +1569,7 @@ def timed_tools_node(state: dict) -> dict:
             primary_label = (approval_cfg or {}).get("primary_action_label") or "Approve"
             secondary_label = (approval_cfg or {}).get("secondary_action_label") or "Reject"
             payload = {
+                "interrupt_type": "approval",
                 "tool_name": name,
                 "tool_call_id": tc_id,
                 "args": args,
@@ -1544,15 +1599,17 @@ def timed_tools_node(state: dict) -> dict:
             name=name,
             args=args,
         )
+        _emit_nl2sql_detection(name, tc_id, args, mode="react")
         tool_obj = tools_by_name.get(name)
         status = "completed"
+        raw_result: Any = None
         if tool_obj is None:
             content = f"Error: Tool '{name}' not found."
             status = "error"
         else:
             try:
-                result = tool_obj.invoke(args)
-                content = result if isinstance(result, str) else str(result)
+                raw_result = tool_obj.invoke(args)
+                content = raw_result if isinstance(raw_result, str) else str(raw_result)
             except Exception as e:
                 content = f"Error: {e}"
                 status = "error"
@@ -1574,7 +1631,46 @@ def timed_tools_node(state: dict) -> dict:
             duration_ms=round(duration_ms),
             status=status,
         )
+        if status == "completed":
+            _emit_nl2sql_snapshot(name, args, raw_result, mode="react")
 
+    return {"messages": new_messages}
+
+
+def clarification_gate(state: AgentState) -> AgentState:
+    """
+    Ask a clarifying question only when the user's latest turn cannot be handled
+    reliably with the existing conversation context.
+    """
+    messages = list(state.get("messages") or [])
+    payload = evaluate_clarification_need(messages)
+    if not payload:
+        return {"messages": []}
+
+    resume_value = interrupt(payload)
+    if not isinstance(resume_value, dict):
+        return {"messages": []}
+
+    question_text, user_text, clarification_context = clarification_messages_for_resume(payload, resume_value)
+    capture = _execution_capture_var.get()
+    if isinstance(capture, dict):
+        used = capture.get("clarification_context_used")
+        if not isinstance(used, list):
+            used = []
+        used.append(clarification_context)
+        capture["clarification_context_used"] = used
+        resolved_subject_area = clarification_context.get("resolved_subject_area")
+        resolved_timeframe = clarification_context.get("resolved_timeframe")
+        if resolved_subject_area:
+            capture["resolved_subject_area"] = resolved_subject_area
+        if resolved_timeframe:
+            capture["resolved_timeframe"] = resolved_timeframe
+
+    new_messages: list[BaseMessage] = []
+    if question_text:
+        new_messages.append(AIMessage(content=question_text))
+    if user_text:
+        new_messages.append(HumanMessage(content=user_text))
     return {"messages": new_messages}
 
 
@@ -1583,9 +1679,11 @@ def _create_react_graph():
     tools_node = timed_tools_node
 
     graph = StateGraph(AgentState)
+    graph.add_node("clarification", clarification_gate)
     graph.add_node("chatbot", chatbot)
     graph.add_node("tools", tools_node)
-    graph.set_entry_point("chatbot")
+    graph.set_entry_point("clarification")
+    graph.add_edge("clarification", "chatbot")
     graph.add_conditional_edges(
         "chatbot",
         should_continue,
@@ -1647,7 +1745,7 @@ async def _load_active_workers() -> list[dict]:
 # ── Supervisor-Worker graph builder ────────────────────────────────────────────
 
 # Max tool invocations *per worker* in supervisor mode (each worker has its own budget)
-MAX_WORKER_TOOL_INVOCATIONS = 8
+MAX_WORKER_TOOL_INVOCATIONS = 15
 
 
 def _make_worker_tools_node(worker_tool_names: set):
@@ -1707,6 +1805,7 @@ def _make_worker_tools_node(worker_tool_names: set):
                     primary_label = (approval_cfg or {}).get("primary_action_label") or "Approve"
                     secondary_label = (approval_cfg or {}).get("secondary_action_label") or "Reject"
                     payload = {
+                        "interrupt_type": "approval",
                         "tool_name": name,
                         "tool_call_id": tc_id,
                         "args": args,
@@ -1717,15 +1816,29 @@ def _make_worker_tools_node(worker_tool_names: set):
                     raise WorkerInterruptRequest(payload)
 
             start = time.perf_counter()
+            _set_stream_phase("running")
+            _emit_stream_event(
+                "tool_started",
+                phase="running",
+                mode="worker",
+                tool_call_id=tc_id,
+                name=name,
+                args=args,
+            )
+            _emit_nl2sql_detection(name, tc_id, args, mode="worker")
             tool_obj = tools_by_name.get(name)
+            raw_result: Any = None
+            status = "completed"
             if tool_obj is None:
                 content = f"Error: Tool '{name}' not available for this worker."
+                status = "error"
             else:
                 try:
-                    result = tool_obj.invoke(args)
-                    content = result if isinstance(result, str) else str(result)
+                    raw_result = tool_obj.invoke(args)
+                    content = raw_result if isinstance(raw_result, str) else str(raw_result)
                 except Exception as e:
                     content = f"Error: {e}"
+                    status = "error"
 
             duration_ms = (time.perf_counter() - start) * 1000
             new_messages.append(ToolMessage(
@@ -1733,6 +1846,17 @@ def _make_worker_tools_node(worker_tool_names: set):
                 tool_call_id=tc_id,
                 additional_kwargs={"invoked_at": invoked_at, "duration_ms": round(duration_ms)},
             ))
+            _emit_stream_event(
+                "tool_completed",
+                phase="running",
+                mode="worker",
+                tool_call_id=tc_id,
+                name=name,
+                duration_ms=round(duration_ms),
+                status=status,
+            )
+            if status == "completed":
+                _emit_nl2sql_snapshot(name, args, raw_result, mode="worker")
 
         return {"messages": new_messages}
 
@@ -2792,6 +2916,7 @@ def _create_supervisor_graph(workers: list[dict]):
 
     # Build the supervisor graph with individual worker nodes
     graph = StateGraph(AgentState)
+    graph.add_node("clarification", clarification_gate)
     graph.add_node("supervisor", supervisor_chatbot)
 
     # Add one node per worker
@@ -2808,7 +2933,8 @@ def _create_supervisor_graph(workers: list[dict]):
         )
         conditional_map[node_name] = node_name
 
-    graph.set_entry_point("supervisor")
+    graph.set_entry_point("clarification")
+    graph.add_edge("clarification", "supervisor")
     graph.add_conditional_edges(
         "supervisor",
         supervisor_should_continue,
@@ -2904,8 +3030,8 @@ def run_graph_streaming(
     Run the graph in the current thread with queue-based token streaming.
     Call from an executor thread; sets _stream_queue_var so the chatbot node
     (OCI path) pushes each token delta to the queue and None at end of each message.
-    Puts STREAM_GRAPH_DONE when the graph finishes. If the run is interrupted for
-    human approval, puts a pending_approval dict on the queue then STREAM_GRAPH_DONE.
+    Puts STREAM_GRAPH_DONE when the graph finishes. If the run is interrupted,
+    puts a pending interrupt dict on the queue then STREAM_GRAPH_DONE.
     stream_config: optional {"configurable": {"thread_id": "..."}} for checkpointer and resume.
     If main_loop is provided, MCP tool calls run on that loop (required for existing sessions).
     Returns (last_state, execution_capture) for the API to build full_response and metadata.
@@ -2941,7 +3067,7 @@ def run_graph_streaming(
                     first = raw_interrupt[0] if isinstance(raw_interrupt, (list, tuple)) else raw_interrupt
                     payload = getattr(first, "value", first) if not isinstance(first, dict) else first
                     thread_id = (config.get("configurable") or {}).get("thread_id") or ""
-                    pending = {"type": PENDING_APPROVAL, "thread_id": thread_id, "payload": payload}
+                    pending = {"type": PENDING_INTERRUPT, "thread_id": thread_id, "payload": payload}
                 except (IndexError, TypeError, AttributeError):
                     pass
         if pending is not None:
@@ -2995,7 +3121,7 @@ def run_graph_resume_streaming(
                 try:
                     first = raw_interrupt[0] if isinstance(raw_interrupt, (list, tuple)) else raw_interrupt
                     payload = getattr(first, "value", first) if not isinstance(first, dict) else first
-                    pending = {"type": PENDING_APPROVAL, "thread_id": thread_id, "payload": payload}
+                    pending = {"type": PENDING_INTERRUPT, "thread_id": thread_id, "payload": payload}
                 except (IndexError, TypeError, AttributeError):
                     pass
         if pending is not None:

@@ -27,7 +27,7 @@ from app.agent import (
     run_graph_streaming,
     run_graph_resume_streaming,
     STREAM_GRAPH_DONE,
-    PENDING_APPROVAL,
+    PENDING_INTERRUPT,
     STREAM_EVENT_PREFIX,
     ensure_graph_uses_current_tools,
     get_graph_mermaid,
@@ -39,6 +39,7 @@ from app.agent import (
 )
 from app.services.title_generator import generate_and_save_conversation_title, generate_visualization_title
 from app.services.dashboard_explainer import generate_visualization_explanation
+from app.services.nl2sql_suggestions import generate_nl2sql_suggestions
 from app.app_settings import get_app_settings, set_app_settings
 from datetime import datetime, timedelta
 
@@ -70,6 +71,90 @@ def _encode_stream_event_line(event_payload: Dict[str, Any]) -> str:
 PENDING_ASSISTANT_PLACEHOLDER = "Generating response..."
 
 
+def _interrupt_type(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return "approval"
+    raw = str(payload.get("interrupt_type") or "").strip().lower()
+    return raw or ("clarification" if payload.get("clarification_type") else "approval")
+
+
+def _pending_interrupt_event_type(payload: Any) -> str:
+    return "pending_clarification" if _interrupt_type(payload) == "clarification" else "pending_approval"
+
+
+def _build_pending_interrupt_line(payload: Dict[str, Any], *, thread_id: str, conversation_id: int) -> str:
+    return "\n" + json.dumps({
+        "type": _pending_interrupt_event_type(payload),
+        "thread_id": thread_id,
+        "conversation_id": conversation_id,
+        "payload": payload,
+    }, default=_safe_json_default) + "\n"
+
+
+def _clarification_request_metadata(payload: Dict[str, Any], *, thread_id: str, model_id: str) -> Dict[str, Any]:
+    clarification = {
+        "thread_id": thread_id,
+        "clarification_id": str(payload.get("clarification_id") or "").strip(),
+        "clarification_type": str(payload.get("clarification_type") or "").strip(),
+        "question": str(payload.get("question") or "").strip(),
+        "options": payload.get("options") if isinstance(payload.get("options"), list) else [],
+        "allow_free_text": bool(payload.get("allow_free_text")),
+        "status": "pending",
+    }
+    if payload.get("metric_id"):
+        clarification["metric_id"] = str(payload.get("metric_id") or "").strip()
+    if payload.get("metric_label"):
+        clarification["metric_label"] = str(payload.get("metric_label") or "").strip()
+    if payload.get("resolved_subject_area"):
+        clarification["resolved_subject_area"] = str(payload.get("resolved_subject_area") or "").strip()
+    return {
+        "model_id": model_id,
+        "message_kind": "clarification_request",
+        "thread_id": thread_id,
+        "clarification": clarification,
+    }
+
+
+def _clarification_response_text(response: Dict[str, Any]) -> str:
+    free_text = str(response.get("free_text") or "").strip()
+    if free_text:
+        return free_text
+    label = str(response.get("label") or "").strip()
+    if label:
+        return label
+    return str(response.get("value") or "").strip()
+
+
+def _clarification_response_metadata(
+    payload: Dict[str, Any],
+    response: Dict[str, Any],
+    *,
+    thread_id: str,
+) -> Dict[str, Any]:
+    clarification_type = str(payload.get("clarification_type") or "").strip()
+    selected_text = _clarification_response_text(response)
+    clarification: Dict[str, Any] = {
+        "thread_id": thread_id,
+        "clarification_id": str(payload.get("clarification_id") or "").strip(),
+        "clarification_type": clarification_type,
+        "selected_value": str(response.get("value") or "").strip(),
+        "selected_label": selected_text,
+        "status": "resolved",
+    }
+    free_text = str(response.get("free_text") or "")
+    if free_text.strip():
+        clarification["free_text"] = free_text
+    if clarification_type == "subject_area_ambiguous":
+        clarification["resolved_subject_area"] = str(response.get("value") or selected_text).strip()
+    if clarification_type == "missing_timeframe":
+        clarification["resolved_timeframe"] = str(response.get("value") or selected_text).strip()
+    return {
+        "message_kind": "clarification_response",
+        "thread_id": thread_id,
+        "clarification": clarification,
+    }
+
+
 def _resolve_assistant_response_text(full_response: str, last_state: Optional[Dict[str, Any]]) -> str:
     text = (full_response or "").strip()
     if not text and last_state and last_state.get("messages"):
@@ -92,6 +177,20 @@ def _resolve_assistant_response_text(full_response: str, last_state: Optional[Di
     return text
 
 
+def _resolve_resumed_assistant_response_text(full_response: str, last_state: Optional[Dict[str, Any]]) -> str:
+    text = (full_response or "").strip()
+    if text:
+        return text
+    if last_state and last_state.get("messages"):
+        msgs = last_state["messages"]
+        for msg in reversed(msgs):
+            if isinstance(msg, AIMessage):
+                content = getattr(msg, "content", None) or ""
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+    return ""
+
+
 def _build_assistant_execution_metadata(
     prompt_messages: List[Dict[str, Any]],
     model_id: str,
@@ -100,6 +199,7 @@ def _build_assistant_execution_metadata(
     *,
     pending: bool = False,
     pending_approval: bool = False,
+    pending_interrupt_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     tool_calls = _tool_calls_from_state_messages(last_state.get("messages") or []) if isinstance(last_state, dict) else []
     if not tool_calls and isinstance(capture, dict):
@@ -122,6 +222,8 @@ def _build_assistant_execution_metadata(
         meta["pending"] = True
     if pending_approval:
         meta["pending_approval"] = True
+    if pending_interrupt_type:
+        meta["pending_interrupt_type"] = pending_interrupt_type
     if isinstance(capture, dict):
         if "full_prompt" in capture:
             meta["full_prompt"] = capture["full_prompt"]
@@ -133,6 +235,14 @@ def _build_assistant_execution_metadata(
             meta["supervisor_prompt"] = capture["supervisor_prompt"]
         if capture.get("worker_executions"):
             meta["worker_executions"] = capture["worker_executions"]
+        if isinstance(capture.get("nl2sql_artifacts"), dict):
+            meta["nl2sql_artifacts"] = capture["nl2sql_artifacts"]
+        if isinstance(capture.get("clarification_context_used"), list) and capture.get("clarification_context_used"):
+            meta["clarification_context_used"] = capture["clarification_context_used"]
+        if capture.get("resolved_subject_area"):
+            meta["resolved_subject_area"] = capture["resolved_subject_area"]
+        if capture.get("resolved_timeframe"):
+            meta["resolved_timeframe"] = capture["resolved_timeframe"]
     try:
         graph_mermaid = get_graph_mermaid()
         if graph_mermaid:
@@ -140,6 +250,59 @@ def _build_assistant_execution_metadata(
     except Exception:
         pass
     return meta
+
+
+def _collect_nl2sql_tool_context(
+    last_state: Optional[Dict[str, Any]],
+    capture: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if isinstance(capture, dict):
+        worker_execs = capture.get("worker_executions")
+        if isinstance(worker_execs, list) and worker_execs:
+            flattened: List[Dict[str, Any]] = []
+            for execution in worker_execs:
+                if not isinstance(execution, dict):
+                    continue
+                tool_calls = execution.get("tool_calls")
+                if not isinstance(tool_calls, list):
+                    continue
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    name = str(call.get("name") or "")
+                    if not name:
+                        continue
+                    flattened.append(call)
+            if flattened:
+                return flattened
+
+    tool_calls = _tool_calls_from_state_messages(last_state.get("messages") or []) if isinstance(last_state, dict) else []
+    if tool_calls:
+        return tool_calls
+    if isinstance(capture, dict):
+        raw_response = capture.get("raw_response")
+        if isinstance(raw_response, dict):
+            return _tool_calls_from_raw_response_dict(raw_response)
+    return []
+
+
+def _extract_latest_primary_user_question(db_messages: List[Any]) -> str:
+    for msg in reversed(db_messages or []):
+        if getattr(msg, "role", None) != "user":
+            continue
+        meta = {}
+        raw_meta = getattr(msg, "execution_metadata", None)
+        if raw_meta:
+            try:
+                meta = json.loads(raw_meta)
+            except Exception:
+                meta = {}
+        if isinstance(meta, dict) and str(meta.get("message_kind") or "").strip() == "clarification_response":
+            continue
+        content = str(getattr(msg, "content", "") or "").strip()
+        if content:
+            return content
+    return ""
 
 
 async def _save_or_update_assistant_message(
@@ -178,6 +341,20 @@ async def _save_or_update_assistant_message(
             conversation.updated_at = datetime.utcnow()
         await db.commit()
         return int(assistant_msg.id) if getattr(assistant_msg, "id", None) is not None else assistant_message_id
+
+
+def _apply_normalized_message_metadata(item: Dict[str, Any], meta: Dict[str, Any]) -> None:
+    if not isinstance(meta, dict):
+        return
+    message_kind = str(meta.get("message_kind") or "").strip()
+    if message_kind:
+        item["message_kind"] = message_kind
+    clarification = meta.get("clarification")
+    if isinstance(clarification, dict):
+        item["clarification"] = clarification
+    clarification_context_used = meta.get("clarification_context_used")
+    if isinstance(clarification_context_used, list) and clarification_context_used:
+        item["clarification_context_used"] = clarification_context_used
 
 
 router = APIRouter(prefix="/api", tags=["api"])
@@ -768,6 +945,12 @@ def _build_vega_spec(
         "width": "container",
         "height": 320,
     }
+    nominal_color = {
+        "field": x_field or y_field or "",
+        "type": "nominal",
+        "legend": None,
+        "scale": {"scheme": "tableau10"},
+    }
     if viz_type == "table":
         return {
             **base,
@@ -875,7 +1058,7 @@ def _build_vega_spec(
                     "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
                     "xOffset": {"field": z_field or ""},
                     "y": {"field": y_field or x_field or "", "type": "quantitative"},
-                    "color": {"field": z_field or "", "type": "nominal"},
+                    "color": {"field": z_field or "", "type": "nominal", "scale": {"scheme": "tableau10"}},
                     "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
                 },
             }
@@ -891,7 +1074,7 @@ def _build_vega_spec(
                 "encoding": {
                     "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
                     "y": {"field": y_field or x_field or "", "type": "quantitative", "stack": "zero"},
-                    "color": {"field": z_field or "", "type": "nominal"},
+                    "color": {"field": z_field or "", "type": "nominal", "scale": {"scheme": "tableau10"}},
                     "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
                 },
             }
@@ -906,7 +1089,7 @@ def _build_vega_spec(
                 "encoding": {
                     "x": {"field": x_field or y_field or "", "type": _infer_field_type(rows, x_field or y_field)},
                     "y": {"field": y_field or x_field or "", "type": "quantitative", "stack": "normalize"},
-                    "color": {"field": z_field or "", "type": "nominal"},
+                    "color": {"field": z_field or "", "type": "nominal", "scale": {"scheme": "tableau10"}},
                     "tooltip": [{"field": f} for f in [x_field, y_field, z_field] if f],
                 },
             }
@@ -923,7 +1106,9 @@ def _build_vega_spec(
         "y": {"field": y_field or x_field or "", "type": "quantitative"},
     }
     if use_color_series:
-        encoding["color"] = {"field": z_field, "type": "nominal"}
+        encoding["color"] = {"field": z_field, "type": "nominal", "scale": {"scheme": "tableau10"}}
+    elif mark == "bar":
+        encoding["color"] = nominal_color
     tooltip_fields = [x_field, y_field]
     if use_color_series:
         tooltip_fields.append(z_field)
@@ -2135,6 +2320,10 @@ class MessageResponse(BaseModel):
     model_id: Optional[str] = None
     is_pending: Optional[bool] = None
     worker_sequence: Optional[List[Dict[str, Any]]] = None
+    nl2sql_artifacts: Optional[Dict[str, Any]] = None
+    message_kind: Optional[str] = None
+    clarification: Optional[Dict[str, Any]] = None
+    clarification_context_used: Optional[List[Dict[str, Any]]] = None
 
     class Config:
         from_attributes = True
@@ -2560,7 +2749,7 @@ async def get_conversation_messages(
     result = await db.execute(
         select(ChatMessage)
         .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at)
+        .order_by(ChatMessage.created_at, ChatMessage.id)
     )
     messages = result.scalars().all()
 
@@ -2595,14 +2784,17 @@ async def get_conversation_messages(
             "conversation_id": msg.conversation_id,
             "attachments": attachments_by_msg.get(msg.id) or [],
         }
-        if msg.execution_metadata and msg.role == "assistant":
+        if msg.execution_metadata:
             try:
                 meta = json.loads(msg.execution_metadata)
                 if isinstance(meta, dict) and meta.get("model_id"):
                     item["model_id"] = meta["model_id"]
                 if isinstance(meta, dict):
+                    _apply_normalized_message_metadata(item, meta)
                     if bool(meta.get("pending")) or bool(meta.get("pending_approval")):
                         item["is_pending"] = True
+                    if isinstance(meta.get("nl2sql_artifacts"), dict):
+                        item["nl2sql_artifacts"] = meta["nl2sql_artifacts"]
                     worker_execs = meta.get("worker_executions")
                     if isinstance(worker_execs, list) and worker_execs:
                         sequence: List[Dict[str, Any]] = []
@@ -2765,6 +2957,7 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                     is_first_message = existing_count == 0
                 
                 # Save the last user message to database
+                user_message_content = ""
                 if messages_data:
                     last_message = messages_data[-1]
                     if last_message.get("role") == "user":
@@ -2851,7 +3044,7 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                 msg_result = await db.execute(
                     select(ChatMessage)
                     .where(ChatMessage.conversation_id == conversation_id)
-                    .order_by(ChatMessage.created_at)
+                    .order_by(ChatMessage.created_at, ChatMessage.id)
                 )
                 db_messages = msg_result.scalars().all()
                 msg_ids = [m.id for m in db_messages]
@@ -2968,57 +3161,9 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                 )
                 persistence_state: Dict[str, Any] = {
                     "full_response": "",
-                    "ended_with_pending_approval": False,
+                    "pending_interrupt": None,
                 }
-
-                async def finalize_stream_result() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str, Optional[str]]:
-                    try:
-                        last_state, capture = await future
-                        final_text = _resolve_assistant_response_text(
-                            str(persistence_state.get("full_response") or ""),
-                            last_state,
-                        )
-                        execution_meta = _build_assistant_execution_metadata(
-                            prompt_messages,
-                            model_id,
-                            last_state,
-                            capture if isinstance(capture, dict) else {},
-                            pending=bool(persistence_state.get("ended_with_pending_approval")),
-                            pending_approval=bool(persistence_state.get("ended_with_pending_approval")),
-                        )
-                        if persistence_state.get("ended_with_pending_approval") and not final_text.strip():
-                            final_text = "Awaiting your approval for the suggested action below."
-                        await _save_or_update_assistant_message(
-                            int(conversation_id),
-                            assistant_message_id=assistant_message_id,
-                            content=final_text,
-                            execution_metadata=execution_meta,
-                        )
-                        return last_state, capture if isinstance(capture, dict) else {}, final_text, None
-                    except Exception as e:
-                        import traceback
-
-                        error_msg = f"Error in chat: {str(e)}\n{traceback.format_exc()}"
-                        fallback_content = str(persistence_state.get("full_response") or "").strip()
-                        if not fallback_content:
-                            fallback_content = (
-                                "The request encountered an error. Please try again.\n\nError: "
-                                + str(e)[:800]
-                            )
-                        await _save_or_update_assistant_message(
-                            int(conversation_id),
-                            assistant_message_id=assistant_message_id,
-                            content=fallback_content[:10000],
-                            execution_metadata={
-                                "error": error_msg[:10000],
-                                "error_type": type(e).__name__,
-                                "model_id": model_id,
-                            },
-                        )
-                        return None, {"error": error_msg}, fallback_content[:10000], error_msg
-
-                persistence_task = asyncio.create_task(finalize_stream_result())
-                ended_with_pending_approval = False
+                ended_with_pending_interrupt = False
                 while True:
                     item = await loop.run_in_executor(None, stream_queue.get)
                     if item is STREAM_GRAPH_DONE:
@@ -3028,24 +3173,101 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         if isinstance(event, dict):
                             yield _encode_stream_event_line(event)
                         continue
-                    if isinstance(item, dict) and item.get("type") == PENDING_APPROVAL:
-                        ended_with_pending_approval = True
-                        persistence_state["ended_with_pending_approval"] = True
-                        pending_line = "\n" + json.dumps({
-                            "type": "pending_approval",
-                            "thread_id": item.get("thread_id", ""),
-                            "conversation_id": conversation_id,
-                            "payload": item.get("payload") or {},
-                        }) + "\n"
+                    if isinstance(item, dict) and item.get("type") == PENDING_INTERRUPT:
+                        ended_with_pending_interrupt = True
+                        pending_payload = item.get("payload") or {}
+                        persistence_state["pending_interrupt"] = pending_payload
+                        pending_line = _build_pending_interrupt_line(
+                            pending_payload if isinstance(pending_payload, dict) else {},
+                            thread_id=str(item.get("thread_id") or ""),
+                            conversation_id=int(conversation_id),
+                        )
                         yield pending_line
                         continue
                     if item is not None and not isinstance(item, dict):
                         full_response += item
                         persistence_state["full_response"] = full_response
                         yield item
-                last_state, capture, persisted_response, persisted_error = await persistence_task
 
-                if ended_with_pending_approval:
+                last_state: Optional[Dict[str, Any]] = None
+                capture: Dict[str, Any] = {}
+                persisted_response = ""
+                persisted_error: Optional[str] = None
+                try:
+                    last_state_raw, capture_raw = await future
+                    last_state = last_state_raw if isinstance(last_state_raw, dict) else {}
+                    capture = capture_raw if isinstance(capture_raw, dict) else {}
+                    pending_interrupt = (
+                        persistence_state.get("pending_interrupt")
+                        if isinstance(persistence_state.get("pending_interrupt"), dict)
+                        else None
+                    )
+                    final_text = _resolve_assistant_response_text(
+                        str(persistence_state.get("full_response") or ""),
+                        last_state,
+                    )
+                    if isinstance(capture.get("nl2sql_artifacts"), dict) and not pending_interrupt:
+                        question_for_suggestions = str(user_message_content or "").strip()
+                        tool_context = _collect_nl2sql_tool_context(last_state, capture)
+                        llm_suggestions = await generate_nl2sql_suggestions(
+                            question_for_suggestions,
+                            final_text,
+                            capture["nl2sql_artifacts"],
+                            tool_context,
+                        )
+                        if llm_suggestions:
+                            capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    if pending_interrupt and _interrupt_type(pending_interrupt) == "clarification":
+                        final_text = str(pending_interrupt.get("question") or "").strip() or final_text
+                        execution_meta = _clarification_request_metadata(
+                            pending_interrupt,
+                            thread_id=thread_id,
+                            model_id=model_id,
+                        )
+                    else:
+                        execution_meta = _build_assistant_execution_metadata(
+                            prompt_messages,
+                            model_id,
+                            last_state,
+                            capture,
+                            pending=bool(pending_interrupt),
+                            pending_approval=bool(pending_interrupt and _interrupt_type(pending_interrupt) == "approval"),
+                            pending_interrupt_type=_interrupt_type(pending_interrupt) if pending_interrupt else None,
+                        )
+                        if pending_interrupt and _interrupt_type(pending_interrupt) == "approval" and not final_text.strip():
+                            final_text = "Awaiting your approval for the suggested action below."
+
+                    await _save_or_update_assistant_message(
+                        int(conversation_id),
+                        assistant_message_id=assistant_message_id,
+                        content=final_text,
+                        execution_metadata=execution_meta,
+                    )
+                    persisted_response = final_text
+                except Exception as e:
+                    import traceback
+
+                    error_msg = f"Error in chat: {str(e)}\n{traceback.format_exc()}"
+                    fallback_content = str(persistence_state.get("full_response") or "").strip()
+                    if not fallback_content:
+                        fallback_content = (
+                            "The request encountered an error. Please try again.\n\nError: "
+                            + str(e)[:800]
+                        )
+                    await _save_or_update_assistant_message(
+                        int(conversation_id),
+                        assistant_message_id=assistant_message_id,
+                        content=fallback_content[:10000],
+                        execution_metadata={
+                            "error": error_msg[:10000],
+                            "error_type": type(e).__name__,
+                            "model_id": model_id,
+                        },
+                    )
+                    persisted_response = fallback_content[:10000]
+                    persisted_error = error_msg
+
+                if ended_with_pending_interrupt:
                     # Do not run normal post-stream finalization; client will call /resume.
                     return
 
@@ -3101,8 +3323,10 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
 @router.post("/chat/resume")
 async def chat_resume_endpoint(request: dict):
     """
-    Resume the graph after a human-in-the-loop approval. Streams the rest of the response.
-    Body: { "conversation_id": int, "thread_id": str, "resume": { "approved": bool }, "model_id"?: str }
+    Resume the graph after an approval or clarification interrupt.
+    Body:
+      { "conversation_id": int, "thread_id": str, "resume": { "approved": bool }, "model_id"?: str }
+      { "conversation_id": int, "thread_id": str, "resume": { "clarification_response": { "value": str, "label"?: str, "free_text"?: str } }, "model_id"?: str }
     """
     conversation_id = request.get("conversation_id")
     thread_id = (request.get("thread_id") or "").strip()
@@ -3114,10 +3338,12 @@ async def chat_resume_endpoint(request: dict):
     if not thread_id.startswith(expected_prefix):
         raise HTTPException(status_code=400, detail="thread_id does not match conversation_id")
     model_id = (request.get("model_id") or "").strip() or "openai.gpt-4o"
+    resume_interrupt_type = "clarification" if isinstance(resume.get("clarification_response"), dict) else "approval"
 
     async def generate_resume_responses():
         full_response = ""
         execution_capture: Dict[str, Any] = {}
+        resume_context_used: Optional[Dict[str, Any]] = None
         from app.database import AsyncSessionLocal
         async with AsyncSessionLocal() as db:
             try:
@@ -3129,6 +3355,83 @@ async def chat_resume_endpoint(request: dict):
                 system_prompt = build_system_prompt(servers, custom_template=_custom_prompt_resume)
             except Exception:
                 system_prompt = ""
+                logger.exception("Failed to build resume system prompt for conversation %s", conversation_id)
+            if resume_interrupt_type == "clarification":
+                try:
+                    clarification_response = resume.get("clarification_response") or {}
+                    msg_result = await db.execute(
+                        select(ChatMessage)
+                        .where(ChatMessage.conversation_id == conversation_id)
+                        .order_by(desc(ChatMessage.created_at), desc(ChatMessage.id))
+                    )
+                    candidate_messages = msg_result.scalars().all()
+                    pending_request: Optional[ChatMessage] = None
+                    pending_meta: Dict[str, Any] = {}
+                    for candidate in candidate_messages:
+                        if candidate.role != "assistant" or not candidate.execution_metadata:
+                            continue
+                        try:
+                            meta_obj = json.loads(candidate.execution_metadata)
+                        except (TypeError, ValueError):
+                            continue
+                        clarification = meta_obj.get("clarification") if isinstance(meta_obj, dict) else None
+                        if not isinstance(clarification, dict):
+                            continue
+                        if (
+                            str(meta_obj.get("message_kind") or "").strip() == "clarification_request"
+                            and str(clarification.get("thread_id") or "").strip() == thread_id
+                            and str(clarification.get("status") or "").strip().lower() == "pending"
+                        ):
+                            pending_request = candidate
+                            pending_meta = meta_obj
+                            break
+
+                    if pending_request is not None:
+                        response_meta = _clarification_response_metadata(
+                            pending_meta.get("clarification") if isinstance(pending_meta.get("clarification"), dict) else {},
+                            clarification_response if isinstance(clarification_response, dict) else {},
+                            thread_id=thread_id,
+                        )
+                        clarification = pending_meta.get("clarification") if isinstance(pending_meta.get("clarification"), dict) else {}
+                        clarification.update(response_meta["clarification"])
+                        clarification["question"] = str(clarification.get("question") or pending_request.content or "").strip()
+                        clarification["options"] = clarification.get("options") if isinstance(clarification.get("options"), list) else []
+                        pending_meta["clarification"] = clarification
+                        pending_meta["pending"] = False
+                        pending_request.execution_metadata = json.dumps(pending_meta, default=_safe_json_default)
+
+                        response_text = _clarification_response_text(
+                            clarification_response if isinstance(clarification_response, dict) else {}
+                        )
+                        user_msg = ChatMessage(
+                            role="user",
+                            content=response_text[:10000],
+                            created_at=datetime.utcnow(),
+                            conversation_id=conversation_id,
+                            execution_metadata=json.dumps(response_meta, default=_safe_json_default),
+                        )
+                        db.add(user_msg)
+                        resume_context_used = response_meta.get("clarification")
+
+                        conv_result = await db.execute(
+                            select(Conversation).where(Conversation.id == conversation_id)
+                        )
+                        conv = conv_result.scalar_one_or_none()
+                        if conv:
+                            conv.updated_at = datetime.utcnow()
+                        await db.commit()
+                    else:
+                        logger.warning(
+                            "No pending clarification request found for conversation=%s thread_id=%s during resume",
+                            conversation_id,
+                            thread_id,
+                        )
+                except Exception:
+                    logger.exception(
+                        "Failed to persist clarification resolution before resume for conversation=%s thread_id=%s",
+                        conversation_id,
+                        thread_id,
+                    )
         stream_queue: Queue = Queue()
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(
@@ -3151,13 +3454,13 @@ async def chat_resume_endpoint(request: dict):
                 if isinstance(event, dict):
                     yield _encode_stream_event_line(event)
                 continue
-            if isinstance(item, dict) and item.get("type") == PENDING_APPROVAL:
-                pending_line = "\n" + json.dumps({
-                    "type": "pending_approval",
-                    "thread_id": item.get("thread_id", ""),
-                    "conversation_id": conversation_id,
-                    "payload": item.get("payload") or {},
-                }) + "\n"
+            if isinstance(item, dict) and item.get("type") == PENDING_INTERRUPT:
+                pending_payload = item.get("payload") or {}
+                pending_line = _build_pending_interrupt_line(
+                    pending_payload if isinstance(pending_payload, dict) else {},
+                    thread_id=str(item.get("thread_id") or ""),
+                    conversation_id=int(conversation_id),
+                )
                 yield pending_line
                 continue
             if item is not None and not isinstance(item, dict):
@@ -3166,34 +3469,48 @@ async def chat_resume_endpoint(request: dict):
         last_state, capture = await future
         if isinstance(capture, dict):
             execution_capture = capture
-        # If we got a final assistant message, save it
-        if full_response.strip() and conversation_id and last_state:
-            msgs = last_state.get("messages") or []
-            if msgs:
-                last = msgs[-1]
-                if isinstance(last, AIMessage):
-                    content = getattr(last, "content", None) or ""
-                    if isinstance(content, str) and content.strip():
-                        full_response = content
-        if full_response.strip() and conversation_id:
+        final_text = _resolve_resumed_assistant_response_text(full_response, last_state if isinstance(last_state, dict) else None)
+        if final_text.strip() and conversation_id:
             async with AsyncSessionLocal() as db:
                 try:
-                    resume_meta_obj: Dict[str, Any] = {
-                        "prompt_messages": [],
-                        "tool_calls": [],
-                        "model_id": model_id,
-                        "resumed": True,
-                    }
-                    if execution_capture.get("mode"):
-                        resume_meta_obj["mode"] = execution_capture["mode"]
-                    if execution_capture.get("supervisor_prompt"):
-                        resume_meta_obj["supervisor_prompt"] = execution_capture["supervisor_prompt"]
-                    if execution_capture.get("worker_executions"):
-                        resume_meta_obj["worker_executions"] = execution_capture["worker_executions"]
+                    primary_user_question = ""
+                    if isinstance(execution_capture.get("nl2sql_artifacts"), dict):
+                        msg_result = await db.execute(
+                            select(ChatMessage)
+                            .where(ChatMessage.conversation_id == conversation_id)
+                            .order_by(ChatMessage.created_at, ChatMessage.id)
+                        )
+                        primary_user_question = _extract_latest_primary_user_question(msg_result.scalars().all())
+                        tool_context = _collect_nl2sql_tool_context(
+                            last_state if isinstance(last_state, dict) else None,
+                            execution_capture,
+                        )
+                        llm_suggestions = await generate_nl2sql_suggestions(
+                            primary_user_question,
+                            final_text,
+                            execution_capture["nl2sql_artifacts"],
+                            tool_context,
+                        )
+                        if llm_suggestions:
+                            execution_capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    resume_meta_obj = _build_assistant_execution_metadata(
+                        [],
+                        model_id,
+                        last_state if isinstance(last_state, dict) else None,
+                        execution_capture,
+                    )
+                    resume_meta_obj["resumed"] = True
+                    if resume_interrupt_type == "clarification":
+                        if resume_context_used:
+                            resume_meta_obj["clarification_context_used"] = [resume_context_used]
+                        if resume_context_used and resume_context_used.get("resolved_subject_area"):
+                            resume_meta_obj["resolved_subject_area"] = resume_context_used["resolved_subject_area"]
+                        if resume_context_used and resume_context_used.get("resolved_timeframe"):
+                            resume_meta_obj["resolved_timeframe"] = resume_context_used["resolved_timeframe"]
                     resume_meta = json.dumps(resume_meta_obj, default=_safe_json_default)
                     assistant_msg = ChatMessage(
                         role="assistant",
-                        content=full_response[:10000],
+                        content=final_text[:10000],
                         created_at=datetime.utcnow(),
                         conversation_id=conversation_id,
                         execution_metadata=resume_meta,
@@ -3207,7 +3524,11 @@ async def chat_resume_endpoint(request: dict):
                         conv.updated_at = datetime.utcnow()
                     await db.commit()
                 except Exception:
-                    pass
+                    logger.exception(
+                        "Failed to persist resumed assistant message for conversation=%s thread_id=%s",
+                        conversation_id,
+                        thread_id,
+                    )
 
     return StreamingResponse(
         generate_resume_responses(),
@@ -3503,7 +3824,7 @@ async def get_messages(
     
     result = await db.execute(
         query
-        .order_by(ChatMessage.created_at)
+        .order_by(ChatMessage.created_at, ChatMessage.id)
         .limit(limit)
         .offset(offset)
     )

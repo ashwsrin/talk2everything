@@ -7,7 +7,11 @@ import ArtifactRenderer from './ArtifactRenderer';
 import VegaLiteEmbed from './VegaLiteEmbed';
 import SqlSandboxPanel from './SqlSandboxPanel';
 import PaginatedTable from './PaginatedTable';
+import CompactNL2SQLPanel from './nl2sql/CompactNL2SQLPanel';
+import SchemaPanel from './nl2sql/SchemaPanel';
 import { useApiConfig } from '../contexts/ApiConfigContext';
+import { createEmptyNL2SQLState, ensureSelectedTableCandidate, mergeNL2SQLSnapshot, mergeWorkingTables, type NL2SQLState, type SchemaOptions, type IntentToken } from '../../lib/agui-state';
+import { parseVegaLiteSpec } from '../../lib/vega-lite';
 
 interface ChatInterfaceProps {
   conversationId: number | null;
@@ -15,8 +19,87 @@ interface ChatInterfaceProps {
   refreshConversations?: () => void;
 }
 
+type ClarificationOption = {
+  value: string;
+  label: string;
+};
+
+type MessageClarification = {
+  thread_id?: string;
+  clarification_id?: string;
+  clarification_type?: string;
+  question?: string;
+  options?: ClarificationOption[];
+  allow_free_text?: boolean;
+  status?: 'pending' | 'resolved' | string;
+  selected_value?: string;
+  selected_label?: string;
+  free_text?: string;
+  resolved_subject_area?: string;
+  resolved_timeframe?: string;
+  metric_label?: string;
+};
+
 const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
 const PENDING_ASSISTANT_PLACEHOLDER = 'Generating response...';
+const DEFAULT_SCHEMA_PANEL_WIDTH = 288;
+const MIN_SCHEMA_PANEL_WIDTH = 240;
+const MAX_SCHEMA_PANEL_WIDTH = 420;
+
+const clampNumber = (value: number, min: number, max: number): number =>
+  Math.min(max, Math.max(min, value));
+
+function buildNL2SQLStateFromArtifacts(
+  artifacts: Record<string, unknown>,
+  originalQuery: string,
+  prevState: NL2SQLState,
+): NL2SQLState {
+  const nextTableName = typeof artifacts.table_name === 'string' && artifacts.table_name
+    ? artifacts.table_name
+    : 'AI_FCCS_RATIOS_V';
+  const nextTableCandidates = Array.isArray(artifacts.table_candidates)
+    ? artifacts.table_candidates as NL2SQLState['tableCandidates']
+    : [];
+
+  return {
+    ...createEmptyNL2SQLState(),
+    isVisible: true,
+    originalQuery: originalQuery || prevState.originalQuery,
+    detectedToolName: typeof artifacts.detected_tool_name === 'string' ? artifacts.detected_tool_name : null,
+    runStatus: artifacts.run_status === 'error' ? 'error' : 'finished',
+    sql: typeof artifacts.sql === 'string' ? artifacts.sql : '',
+    tableName: nextTableName,
+    subjectArea: artifacts.subject_area && typeof artifacts.subject_area === 'object'
+      ? artifacts.subject_area as NL2SQLState['subjectArea']
+      : null,
+    tableCandidates: ensureSelectedTableCandidate(
+      nextTableName,
+      nextTableCandidates,
+    ),
+    workingTables: mergeWorkingTables(
+      [],
+      Array.isArray(artifacts.working_tables)
+        ? artifacts.working_tables as NL2SQLState['workingTables']
+        : [],
+      nextTableCandidates,
+      nextTableName,
+    ),
+    metrics: Array.isArray(artifacts.metrics) ? artifacts.metrics as NL2SQLState['metrics'] : [],
+    chartData: Array.isArray(artifacts.chart_data) ? artifacts.chart_data as NL2SQLState['chartData'] : [],
+    anomalies: Array.isArray(artifacts.anomalies) ? artifacts.anomalies as NL2SQLState['anomalies'] : [],
+    metadataColumns: Array.isArray(artifacts.metadata_columns) ? artifacts.metadata_columns as NL2SQLState['metadataColumns'] : [],
+    sampleColumns: Array.isArray(artifacts.sample_columns) ? artifacts.sample_columns as string[] : [],
+    samplePreviews: Array.isArray(artifacts.sample_previews) ? artifacts.sample_previews as NL2SQLState['samplePreviews'] : [],
+    analysisInsights: artifacts.analysis_insights && typeof artifacts.analysis_insights === 'object'
+      ? artifacts.analysis_insights as NL2SQLState['analysisInsights']
+      : null,
+    suggestions: Array.isArray(artifacts.suggestions) ? artifacts.suggestions as string[] : [],
+    lineage: Array.isArray(artifacts.lineage) ? artifacts.lineage as NL2SQLState['lineage'] : [],
+    activeTab: prevState.activeTab,
+    schemaOptions: prevState.tableName === nextTableName ? prevState.schemaOptions : null,
+    intentTokens: prevState.originalQuery === originalQuery ? prevState.intentTokens : [],
+  };
+}
 
 const normalizeAssistantMarkdown = (raw: unknown): string => {
   const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
@@ -31,6 +114,12 @@ const normalizeAssistantMarkdown = (raw: unknown): string => {
 
 const codeBlockCopyKey = (codeString: string) =>
   `code-${codeString.slice(0, 40)}`;
+
+const hasPendingInterruptFrame = (chunk: string) =>
+  chunk.includes('"type":"pending_approval"') ||
+  chunk.includes('"type": "pending_approval"') ||
+  chunk.includes('"type":"pending_clarification"') ||
+  chunk.includes('"type": "pending_clarification"');
 
 function StreamingStatusCard({
   streamPhase,
@@ -357,6 +446,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const [currentConversationId, setCurrentConversationId] = useState<number | null>(conversationId);
   // Attached files (images + PDFs) for the current message; max 6 total
   type AttachmentItem = { id: string; type: 'image' | 'file'; dataUrl: string; mimeType?: string; fileName?: string };
+  type SubmitChatMessageOptions = {
+    attachmentItems?: AttachmentItem[];
+    clearComposer?: boolean;
+  };
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const MAX_ATTACHMENTS = 6;
@@ -408,6 +501,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   };
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [resumeLoading, setResumeLoading] = useState(false);
+  const [isResuming, setIsResuming] = useState(false);
   // Ref: conversation that has pending approval (so we don't clear it when parent switches to that conv)
   const pendingApprovalConversationIdRef = useRef<number | null>(null);
   const STREAM_EVENT_PREFIX = '__T2E_EVENT__';
@@ -424,12 +518,36 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   };
   const [streamPhase, setStreamPhase] = useState<StreamPhase | null>(null);
   const [streamTools, setStreamTools] = useState<StreamToolRun[]>([]);
+  const [nl2sqlState, setNL2SQLState] = useState<NL2SQLState>(() => createEmptyNL2SQLState());
+  const [selectedNL2SQLMessageId, setSelectedNL2SQLMessageId] = useState<string | null>(null);
+  const [isSchemaPanelOpen, setIsSchemaPanelOpen] = useState(true);
+  const [customClarificationDrafts, setCustomClarificationDrafts] = useState<Record<string, string>>({});
+  const [customClarificationOpen, setCustomClarificationOpen] = useState<Record<string, boolean>>({});
+  const [schemaPanelWidth, setSchemaPanelWidth] = useState<number>(DEFAULT_SCHEMA_PANEL_WIDTH);
+  const [activePanelResize, setActivePanelResize] = useState<null | {
+    startX: number;
+    startWidth: number;
+  }>(null);
   const [isExporting, setIsExporting] = useState(false);
   const messagesRef = useRef<any[]>(messages);
-  const loadMessagesRef = useRef<null | ((convId: number, options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }) => Promise<void>)>(null);
+  const loadMessagesRef = useRef<null | ((convId: number, options?: {
+    keepStreamedAssistantIfMissing?: boolean;
+    signal?: AbortSignal;
+    suppressError?: boolean;
+  }) => Promise<void>)>(null);
+  const lastAutoOpenedNL2SQLMessageIdRef = useRef<string | null>(null);
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    setSelectedNL2SQLMessageId(null);
+  }, [currentConversationId]);
+
+  useEffect(() => {
+    setCustomClarificationDrafts({});
+    setCustomClarificationOpen({});
+  }, [currentConversationId]);
 
   // Friendly title for draft card (business-readable instead of raw tool name)
   const getFriendlyDraftTitle = (toolName: string): string => {
@@ -460,6 +578,92 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     const hasSubjectOrBody = 'subject' in args || 'body' in args;
     return hasTo && hasSubjectOrBody;
   };
+
+  const resetNL2SQLRun = useCallback((query: string) => {
+    setIsSchemaPanelOpen(true);
+    setNL2SQLState({
+      ...createEmptyNL2SQLState(),
+      originalQuery: query,
+      runStatus: 'running',
+    });
+  }, []);
+
+  const clearAGUIState = useCallback(() => {
+    setStreamPhase(null);
+    setStreamTools([]);
+    setNL2SQLState(createEmptyNL2SQLState());
+  }, []);
+
+  const applySuggestedQuery = useCallback((query: string) => {
+    setInputValue(query);
+  }, []);
+
+  useEffect(() => {
+    try {
+      const storedSchemaWidth = Number(localStorage.getItem('aguiSchemaPanelWidth') || '');
+      if (Number.isFinite(storedSchemaWidth) && storedSchemaWidth > 0) {
+        setSchemaPanelWidth(clampNumber(storedSchemaWidth, MIN_SCHEMA_PANEL_WIDTH, MAX_SCHEMA_PANEL_WIDTH));
+      }
+    } catch { }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const storedSchemaOpen = localStorage.getItem('aguiSchemaPanelOpen');
+      if (storedSchemaOpen === 'true') setIsSchemaPanelOpen(true);
+      if (storedSchemaOpen === 'false') setIsSchemaPanelOpen(false);
+    } catch { }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aguiSchemaPanelWidth', String(schemaPanelWidth));
+    } catch { }
+  }, [schemaPanelWidth]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aguiSchemaPanelOpen', String(isSchemaPanelOpen));
+    } catch { }
+  }, [isSchemaPanelOpen]);
+
+  const startPanelResize = useCallback((clientX: number) => {
+    setActivePanelResize({
+      startX: clientX,
+      startWidth: schemaPanelWidth,
+    });
+  }, [schemaPanelWidth]);
+
+  useEffect(() => {
+    if (!activePanelResize) return;
+
+    const handlePointerMove = (event: MouseEvent) => {
+      const nextWidth = activePanelResize.startWidth + (activePanelResize.startX - event.clientX);
+      setSchemaPanelWidth(clampNumber(nextWidth, MIN_SCHEMA_PANEL_WIDTH, MAX_SCHEMA_PANEL_WIDTH));
+    };
+
+    const handlePointerUp = () => {
+      setActivePanelResize(null);
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', handlePointerMove);
+    window.addEventListener('mouseup', handlePointerUp);
+
+    return () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', handlePointerMove);
+      window.removeEventListener('mouseup', handlePointerUp);
+    };
+  }, [activePanelResize]);
+
+  useEffect(() => {
+    if (!isSchemaPanelOpen && activePanelResize) {
+      setActivePanelResize(null);
+    }
+  }, [activePanelResize, isSchemaPanelOpen]);
 
   // Web Search (Beta): manually enabled by user; persisted in localStorage
   // Initialize to false so SSR and first client render match (avoids hydration error)
@@ -530,6 +734,42 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   useEffect(() => {
     if (!webSearchAllowed && webSearchEnabled) setWebSearchEnabled(false);
   }, [webSearchAllowed, webSearchEnabled]);
+
+  useEffect(() => {
+    if (!nl2sqlState.isVisible || !nl2sqlState.originalQuery.trim()) return;
+    const controller = new AbortController();
+    fetch(`${apiBaseUrl}/api/intent/parse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: nl2sqlState.originalQuery,
+        table_name: nl2sqlState.tableName || 'AI_FCCS_RATIOS_V',
+      }),
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { tokens?: IntentToken[] } | null) => {
+        if (!data || !Array.isArray(data.tokens)) return;
+        setNL2SQLState((prev) => ({ ...prev, intentTokens: data.tokens || prev.intentTokens }));
+      })
+      .catch(() => { });
+    return () => controller.abort();
+  }, [apiBaseUrl, nl2sqlState.isVisible, nl2sqlState.originalQuery, nl2sqlState.tableName]);
+
+  useEffect(() => {
+    if (!nl2sqlState.isVisible || !nl2sqlState.tableName) return;
+    const controller = new AbortController();
+    fetch(`${apiBaseUrl}/api/intent/schema-options/${encodeURIComponent(nl2sqlState.tableName)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SchemaOptions | null) => {
+        if (!data) return;
+        setNL2SQLState((prev) => ({ ...prev, schemaOptions: data }));
+      })
+      .catch(() => { });
+    return () => controller.abort();
+  }, [apiBaseUrl, nl2sqlState.isVisible, nl2sqlState.tableName]);
 
   // Defensive: never render image data URLs (base64) inside execution-details prompt view.
   const sanitizeExecutionPromptContent = (raw: unknown): string => {
@@ -603,7 +843,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     });
   }, []);
 
-  const handleStreamEvent = (event: any) => {
+  const getLatestAnalyticalUserQuestion = useCallback((messageList: any[]): string => {
+    for (let i = messageList.length - 1; i >= 0; i -= 1) {
+      const message = messageList[i];
+      if (message?.role !== 'user') continue;
+      if (String(message?.message_kind || '').trim() === 'clarification_response') continue;
+      const content = typeof message?.content === 'string' ? message.content.trim() : '';
+      if (content) return content;
+    }
+    return '';
+  }, []);
+
+  const handleStreamEvent = useCallback((event: any) => {
     if (!event || typeof event !== 'object') return;
 
     if (event.type === 'phase') {
@@ -611,6 +862,28 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       if (p === 'planning' || p === 'delegating' || p === 'running' || p === 'finalizing') {
         setStreamPhase(p as StreamPhase);
       }
+      return;
+    }
+
+    if (event.type === 'nl2sql_detected') {
+      setIsSchemaPanelOpen(true);
+      setNL2SQLState((prev) => ({
+        ...prev,
+        isVisible: true,
+        detectedToolName: event.tool_name ? String(event.tool_name) : prev.detectedToolName,
+        runStatus: 'running',
+        tableName: event.table_name ? String(event.table_name) : prev.tableName || 'AI_FCCS_RATIOS_V',
+      }));
+      return;
+    }
+
+    if (event.type === 'nl2sql_state_snapshot') {
+      setIsSchemaPanelOpen(true);
+      setNL2SQLState((prev) => mergeNL2SQLSnapshot({
+        ...prev,
+        isVisible: true,
+        runStatus: 'running',
+      }, event.snapshot || {}));
       return;
     }
 
@@ -674,7 +947,343 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         ];
       });
     }
-  };
+  }, []);
+
+  const setAssistantMessageContent = useCallback((messageId: string, content: string, extra: Record<string, unknown> = {}) => {
+    setMessages((prev: any[]) => {
+      const assistantIndex = prev.findIndex((msg: any) => msg.id === messageId);
+      if (assistantIndex < 0) return prev;
+      const updated = [...prev];
+      updated[assistantIndex] = {
+        ...updated[assistantIndex],
+        content,
+        ...extra,
+      };
+      return updated;
+    });
+  }, []);
+
+  const applyPendingApprovalFromControl = useCallback((payload: any, threadId: string, conversationIdValue: number) => {
+    pendingApprovalConversationIdRef.current = conversationIdValue;
+    setPendingApproval({
+      threadId,
+      conversationId: conversationIdValue,
+      toolName: payload?.tool_name ?? '',
+      args: payload?.args ?? {},
+      primaryLabel: payload?.primary_action_label ?? 'Approve',
+      secondaryLabel: payload?.secondary_action_label ?? 'Reject',
+    });
+  }, []);
+
+  const applyPendingClarificationToMessage = useCallback((
+    messageId: string,
+    payload: any,
+    threadId: string,
+  ) => {
+    const clarification: MessageClarification = {
+      thread_id: threadId,
+      clarification_id: typeof payload?.clarification_id === 'string' ? payload.clarification_id : undefined,
+      clarification_type: typeof payload?.clarification_type === 'string' ? payload.clarification_type : undefined,
+      question: typeof payload?.question === 'string' ? payload.question : undefined,
+      options: Array.isArray(payload?.options) ? payload.options : [],
+      allow_free_text: payload?.allow_free_text === true,
+      status: 'pending',
+      resolved_subject_area: typeof payload?.resolved_subject_area === 'string' ? payload.resolved_subject_area : undefined,
+      metric_label: typeof payload?.metric_label === 'string' ? payload.metric_label : undefined,
+    };
+    setAssistantMessageContent(
+      messageId,
+      clarification.question || 'I need one quick detail before I can answer that.',
+      {
+        message_kind: 'clarification_request',
+        clarification,
+        is_pending: false,
+      },
+    );
+  }, [setAssistantMessageContent]);
+
+  const handlePendingControlLine = useCallback((
+    line: string,
+    options?: {
+      assistantMessageId?: string;
+      conversationId?: number;
+    },
+  ): boolean => {
+    if (!line.includes('"type":"pending_approval"') &&
+      !line.includes('"type": "pending_approval"') &&
+      !line.includes('"type":"pending_clarification"') &&
+      !line.includes('"type": "pending_clarification"')) {
+      return false;
+    }
+    try {
+      const o = JSON.parse(line) as {
+        type?: string;
+        thread_id?: string;
+        conversation_id?: number;
+        payload?: any;
+      };
+      const pendingConvId = Number(o?.conversation_id ?? options?.conversationId ?? 0);
+      const threadId = String(o?.thread_id ?? '');
+      if (!pendingConvId || !threadId) return false;
+      if (o?.type === 'pending_approval') {
+        applyPendingApprovalFromControl(o.payload ?? {}, threadId, pendingConvId);
+        return true;
+      }
+      if (o?.type === 'pending_clarification' && options?.assistantMessageId) {
+        applyPendingClarificationToMessage(options.assistantMessageId, o.payload ?? {}, threadId);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }, [applyPendingApprovalFromControl, applyPendingClarificationToMessage]);
+
+  const resumeConversation = useCallback(async ({
+    conversationId: resumeConversationId,
+    threadId,
+    resumePayload,
+    optimisticUserMessage,
+  }: {
+    conversationId: number;
+    threadId: string;
+    resumePayload: Record<string, unknown>;
+    optimisticUserMessage?: {
+      id: string;
+      role: 'user';
+      content: string;
+      createdAt: Date;
+      message_kind?: string;
+    };
+  }) => {
+    setResumeLoading(true);
+    setIsResuming(true);
+    setError(null);
+    setStreamPhase('running');
+    setStreamTools([]);
+
+    const hasClarificationResponse = (
+      typeof resumePayload === 'object'
+      && resumePayload !== null
+      && typeof (resumePayload as { clarification_response?: unknown }).clarification_response === 'object'
+      && (resumePayload as { clarification_response?: unknown }).clarification_response !== null
+    );
+    if (hasClarificationResponse || nl2sqlState.isVisible) {
+      const originalQuery = getLatestAnalyticalUserQuestion(messagesRef.current || []);
+      setSelectedNL2SQLMessageId(null);
+      setIsSchemaPanelOpen(true);
+      setNL2SQLState((prev) => ({
+        ...createEmptyNL2SQLState(),
+        isVisible: true,
+        originalQuery: originalQuery || prev.originalQuery,
+        runStatus: 'running',
+        activeTab: prev.activeTab,
+      }));
+    }
+
+    const resumedAssistantMessageId = `assistant-resume-${Date.now()}`;
+    setMessages((prev: any[]) => {
+      const next = [...prev];
+      if (optimisticUserMessage) {
+        next.push(optimisticUserMessage);
+      }
+      next.push({
+        id: resumedAssistantMessageId,
+        role: 'assistant' as const,
+        content: PENDING_ASSISTANT_PLACEHOLDER,
+        createdAt: new Date(),
+        model_id: selectedModelId,
+        is_pending: true,
+      });
+      return next;
+    });
+
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          conversation_id: resumeConversationId,
+          thread_id: threadId,
+          resume: resumePayload,
+          model_id: selectedModelId,
+        }),
+      });
+      if (!res.ok) throw new Error(res.statusText || 'Resume failed');
+
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let assistantMessage = '';
+      let streamBuffer = '';
+      let sawNestedPendingApproval = false;
+
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value);
+        const hasControlFrame =
+          chunk.includes(STREAM_EVENT_PREFIX) ||
+          hasPendingInterruptFrame(chunk) ||
+          streamBuffer.length > 0;
+
+        if (!hasControlFrame) {
+          assistantMessage += chunk;
+          setAssistantMessageContent(resumedAssistantMessageId, assistantMessage, { is_pending: false });
+          continue;
+        }
+
+        streamBuffer += chunk;
+        const lines = streamBuffer.split('\n');
+        streamBuffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) {
+            assistantMessage += '\n';
+            continue;
+          }
+          if (line.startsWith(STREAM_EVENT_PREFIX)) {
+            try {
+              handleStreamEvent(JSON.parse(line.slice(STREAM_EVENT_PREFIX.length)));
+            } catch { }
+            continue;
+          }
+          const handledPending = handlePendingControlLine(line, {
+            assistantMessageId: resumedAssistantMessageId,
+            conversationId: resumeConversationId,
+          });
+          if (handledPending) {
+            if (line.includes('pending_approval')) {
+              sawNestedPendingApproval = true;
+              if (!assistantMessage.trim()) {
+                assistantMessage = 'Awaiting your approval for the suggested action below.';
+              }
+            } else if (line.includes('pending_clarification')) {
+              try {
+                const pendingEvent = JSON.parse(line);
+                const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
+                if (pendingQuestion) assistantMessage = pendingQuestion;
+              } catch { }
+            }
+            continue;
+          }
+          assistantMessage += rawLine + '\n';
+        }
+        setAssistantMessageContent(resumedAssistantMessageId, assistantMessage.trimEnd(), { is_pending: false });
+      }
+
+      if (streamBuffer.trim().startsWith(STREAM_EVENT_PREFIX)) {
+        try {
+          handleStreamEvent(JSON.parse(streamBuffer.trim().slice(STREAM_EVENT_PREFIX.length)));
+        } catch { }
+      } else if (streamBuffer.trim()) {
+        const handledPending = handlePendingControlLine(streamBuffer.trim(), {
+          assistantMessageId: resumedAssistantMessageId,
+          conversationId: resumeConversationId,
+        });
+        if (handledPending && streamBuffer.includes('pending_clarification')) {
+          try {
+            const pendingEvent = JSON.parse(streamBuffer.trim());
+            const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
+            if (pendingQuestion) {
+              assistantMessage = pendingQuestion;
+              setAssistantMessageContent(resumedAssistantMessageId, assistantMessage, { is_pending: false });
+            }
+          } catch { }
+        } else if (!handledPending) {
+          assistantMessage += streamBuffer;
+          setAssistantMessageContent(resumedAssistantMessageId, assistantMessage.trimEnd(), { is_pending: false });
+        }
+      }
+
+      if (!sawNestedPendingApproval) {
+        setPendingApproval(null);
+        pendingApprovalConversationIdRef.current = null;
+      }
+      await loadMessagesRef.current?.(resumeConversationId, { suppressError: true });
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setIsResuming(false);
+      setResumeLoading(false);
+      setStreamPhase(null);
+      setStreamTools([]);
+    }
+  }, [apiBaseUrl, getLatestAnalyticalUserQuestion, handlePendingControlLine, handleStreamEvent, nl2sqlState.isVisible, selectedModelId, setAssistantMessageContent]);
+
+  const handleClarificationSelection = useCallback(async (
+    messageId: string,
+    clarification: MessageClarification,
+    response: { value?: string; label?: string; free_text?: string },
+    optimisticContent: string,
+  ) => {
+    const threadId = String(clarification.thread_id || '').trim();
+    const resolvedLabel = String(response.free_text || response.label || response.value || '').trim();
+    if (!threadId || !currentConversationId || !resolvedLabel) return;
+
+    setCustomClarificationOpen((prev) => ({ ...prev, [messageId]: false }));
+    setCustomClarificationDrafts((prev) => ({ ...prev, [messageId]: '' }));
+    setMessages((prev: any[]) => prev.map((msg: any) => (
+      msg.id === messageId
+        ? {
+          ...msg,
+          clarification: {
+            ...(msg.clarification || {}),
+            status: 'resolved',
+            selected_value: response.value ?? resolvedLabel,
+            selected_label: resolvedLabel,
+            free_text: response.free_text,
+          },
+        }
+        : msg
+    )));
+
+    await resumeConversation({
+      conversationId: currentConversationId,
+      threadId,
+      resumePayload: {
+        clarification_response: {
+          value: response.value ?? resolvedLabel,
+          label: response.label ?? resolvedLabel,
+          ...(response.free_text ? { free_text: response.free_text } : {}),
+        },
+      },
+      optimisticUserMessage: {
+        id: `clarification-user-${Date.now()}`,
+        role: 'user',
+        content: optimisticContent,
+        createdAt: new Date(),
+        message_kind: 'clarification_response',
+      },
+    });
+  }, [currentConversationId, resumeConversation]);
+
+  const handleClarificationOptionSelection = useCallback(async (
+    messageId: string,
+    clarification: MessageClarification,
+    option: ClarificationOption,
+  ) => {
+    await handleClarificationSelection(
+      messageId,
+      clarification,
+      { value: option.value, label: option.label },
+      option.label,
+    );
+  }, [handleClarificationSelection]);
+
+  const handleClarificationFreeTextSubmit = useCallback(async (
+    messageId: string,
+    clarification: MessageClarification,
+  ) => {
+    const draft = String(customClarificationDrafts[messageId] || '').trim();
+    if (!draft) return;
+    await handleClarificationSelection(
+      messageId,
+      clarification,
+      { value: draft, label: draft, free_text: draft },
+      draft,
+    );
+  }, [customClarificationDrafts, handleClarificationSelection]);
 
   type ExportMessage = {
     id: number;
@@ -1031,7 +1640,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     } catch { /* non-fatal: results are already shown */ }
 
     // Step 5: Refresh messages to pick up the persisted DB copy
-    await loadMessagesRef.current?.(currentConversationId, { keepStreamedAssistantIfMissing: true });
+    await loadMessagesRef.current?.(currentConversationId, {
+      keepStreamedAssistantIfMissing: true,
+      suppressError: true,
+    });
   }, [apiBaseUrl, currentConversationId, PDF_MIME]);
 
   // Input change handler
@@ -1122,8 +1734,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setPendingApproval(null);
       pendingApprovalConversationIdRef.current = null;
       setExecutionDetailsMessageId(null);
+      clearAGUIState();
     }
-  }, [conversationId]);
+  }, [clearAGUIState, conversationId]);
 
   // Load messages when conversationId changes (but only if not currently sending a message).
   // Note: We intentionally omit apiBaseUrl from deps and use apiBaseUrlRef instead.
@@ -1149,6 +1762,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setPendingApproval(null);
       pendingApprovalConversationIdRef.current = null;
       setExecutionDetailsMessageId(null); // Close execution details modal
+      clearAGUIState();
       return;
     }
 
@@ -1157,6 +1771,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     // switching TO the conversation that has the pending approval (avoids race with onConversationCreated).
     if (conversationId !== currentConversationId && !isSendingMessage.current) {
       setCurrentConversationId(conversationId);
+      clearAGUIState();
       const switchingToConvWithPending = pendingApprovalConversationIdRef.current != null && pendingApprovalConversationIdRef.current === conversationId;
       if (!switchingToConvWithPending) {
         setPendingApproval(null);
@@ -1170,7 +1785,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
     return () => abortController.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- apiBaseUrl omitted intentionally; loadMessages uses apiBaseUrlRef
-  }, [conversationId]);
+  }, [clearAGUIState, conversationId]);
 
   // Close execution details modal on Escape
   useEffect(() => {
@@ -1284,17 +1899,22 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
   const loadMessages = useCallback(async (
     convId: number | null,
-    options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }
+    options?: {
+      keepStreamedAssistantIfMissing?: boolean;
+      signal?: AbortSignal;
+      suppressError?: boolean;
+    }
   ) => {
     if (!convId) {
       setMessages([]);
-      setError(null);
+      if (!options?.suppressError) {
+        setError(null);
+      }
       return;
     }
 
     setMessagesLoading(true);
     try {
-      setError(null);
       const base = apiBaseUrlRef.current;
       const response = await fetch(`${base}/api/conversations/${convId}/messages`, {
         signal: options?.signal,
@@ -1303,7 +1923,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       if (response.ok) {
         const dbMessages = await response.json();
         if (options?.signal?.aborted) return;
-        const formattedMessages = dbMessages.map((msg: any) => ({
+        setError(null);
+        const sortedDbMessages = [...dbMessages].sort((a: any, b: any) => {
+          const normalizeTimestamp = (value: unknown) => {
+            if (typeof value !== 'string' || !value.trim()) return Number.NaN;
+            const raw = value.includes('Z') ? value : `${value}Z`;
+            return Date.parse(raw);
+          };
+          const createdAtDelta = normalizeTimestamp(a?.created_at) - normalizeTimestamp(b?.created_at);
+          if (Number.isFinite(createdAtDelta) && createdAtDelta !== 0) return createdAtDelta;
+          return Number(a?.id || 0) - Number(b?.id || 0);
+        });
+        const formattedMessages = sortedDbMessages.map((msg: any) => ({
           id: `db-${msg.id}`,
           role: msg.role,
           content: msg.content,
@@ -1312,6 +1943,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           model_id: msg.model_id ?? undefined,
           is_pending: msg.is_pending === true,
           worker_sequence: Array.isArray(msg.worker_sequence) ? msg.worker_sequence : [],
+          nl2sql_artifacts: msg.nl2sql_artifacts ?? null,
+          message_kind: typeof msg.message_kind === 'string' ? msg.message_kind : undefined,
+          clarification: msg.clarification && typeof msg.clarification === 'object' ? msg.clarification : null,
+          clarification_context_used: Array.isArray(msg.clarification_context_used) ? msg.clarification_context_used : [],
         }));
         if (options?.keepStreamedAssistantIfMissing) {
           setMessages((prev) => {
@@ -1331,19 +1966,33 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           setMessages(formattedMessages);
         }
       } else {
-        setError(new Error(`Failed to load messages (${response.status})`));
+        const loadError = new Error(`Failed to load messages (${response.status})`);
+        if (options?.suppressError) {
+          console.warn("Background message reload failed:", loadError);
+        } else {
+          setError(loadError);
+        }
       }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
-      console.error("Error loading messages:", err);
-      setError(err instanceof Error ? err : new Error("Failed to load messages"));
+      const loadError = err instanceof Error ? err : new Error("Failed to load messages");
+      if (options?.suppressError) {
+        console.warn("Background message reload failed:", loadError);
+      } else {
+        console.error("Error loading messages:", err);
+        setError(loadError);
+      }
     } finally {
       setMessagesLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    loadMessagesRef.current = loadMessages as (convId: number, options?: { keepStreamedAssistantIfMissing?: boolean; signal?: AbortSignal }) => Promise<void>;
+    loadMessagesRef.current = loadMessages as (convId: number, options?: {
+      keepStreamedAssistantIfMissing?: boolean;
+      signal?: AbortSignal;
+      suppressError?: boolean;
+    }) => Promise<void>;
   }, [loadMessages]);
 
   const hasPendingAssistantMessage = useMemo(
@@ -1356,33 +2005,35 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       return;
     }
     const intervalId = window.setInterval(() => {
-      void loadMessages(currentConversationId);
+      void loadMessages(currentConversationId, { suppressError: true });
     }, 2000);
     return () => window.clearInterval(intervalId);
   }, [currentConversationId, hasPendingAssistantMessage, loadMessages]);
 
-  // Form submission handler
-  const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const message = inputValue.trim();
-    const hasAttachments = attachments.length > 0;
+  const submitChatMessage = async (messageText: string, options: SubmitChatMessageOptions = {}) => {
+    const message = messageText.trim();
+    const attachmentItems = options.attachmentItems ?? [];
+    const hasAttachments = attachmentItems.length > 0;
 
-    if ((!message && !hasAttachments) || isLoading) {
+    if ((!message && !hasAttachments) || isLoading || isResuming) {
       return;
     }
 
-    console.log("Form submitted with message:", message, "attachments:", attachments.length);
+    console.log("Form submitted with message:", message, "attachments:", attachmentItems.length);
     console.log("Current messages count:", messages.length);
 
-    // Clear local input and attached files immediately
-    setInputValue('');
-    const attachmentsToSend = [...attachments];
-    setAttachments([]);
+    if (options.clearComposer) {
+      setInputValue('');
+      setAttachments([]);
+    }
+    const attachmentsToSend = [...attachmentItems];
 
     // Always use manual API call to ensure it goes to the correct backend
     console.log("Using manual API call to", apiBaseUrl + "/api/chat");
     setIsLoading(true);
     setError(null);
+    setSelectedNL2SQLMessageId(null);
+    resetNL2SQLRun(message);
     isSendingMessage.current = true; // Mark that we're sending a message
 
     let activeConversationId: number | null = currentConversationId;
@@ -1517,7 +2168,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         // Add empty assistant message using functional update to ensure we have the user message
         setMessages((prev) => [...prev, initialAssistantMessage]);
 
-        let didSetPendingApproval = false;
+        let didSetPendingInterrupt = false;
         const applyAssistantText = (text: string) => {
           setMessages((prev: any[]) => {
             const assistantIndex = prev.findIndex((msg: any) => msg.id === assistantMessageId);
@@ -1548,8 +2199,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           const chunk = decoder.decode(value);
           const hasControlFrame =
             chunk.includes(STREAM_EVENT_PREFIX) ||
-            chunk.includes('"type":"pending_approval"') ||
-            chunk.includes('"type": "pending_approval"') ||
+            hasPendingInterruptFrame(chunk) ||
             streamBuffer.length > 0;
 
           if (!hasControlFrame) {
@@ -1581,29 +2231,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               continue;
             }
 
-            if (line.includes('"type":"pending_approval"') || line.includes('"type": "pending_approval"')) {
-              try {
-                const o = JSON.parse(line) as { type?: string; thread_id?: string; conversation_id?: number; payload?: { tool_name?: string; args?: Record<string, unknown>; primary_action_label?: string; secondary_action_label?: string } };
-                if (o?.type === 'pending_approval' && o.thread_id != null && o.conversation_id != null) {
-                  const pendingConvId = Number(o.conversation_id);
-                  pendingApprovalConversationIdRef.current = pendingConvId;
-                  setPendingApproval({
-                    threadId: String(o.thread_id),
-                    conversationId: pendingConvId,
-                    toolName: o.payload?.tool_name ?? '',
-                    args: o.payload?.args ?? {},
-                    primaryLabel: o.payload?.primary_action_label ?? 'Approve',
-                    secondaryLabel: o.payload?.secondary_action_label ?? 'Reject',
-                  });
-                  didSetPendingApproval = true;
-                  if (!assistantMessage.trim()) {
-                    assistantMessage = 'Awaiting your approval for the suggested action below.';
-                  }
-                  continue;
-                }
-              } catch {
-                // Fall through and treat as normal text.
+            if (handlePendingControlLine(line, { assistantMessageId, conversationId: convId })) {
+              didSetPendingInterrupt = true;
+              if (line.includes('pending_approval') && !assistantMessage.trim()) {
+                assistantMessage = 'Awaiting your approval for the suggested action below.';
+              } else if (line.includes('pending_clarification')) {
+                try {
+                  const pendingEvent = JSON.parse(line);
+                  const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
+                  if (pendingQuestion) assistantMessage = pendingQuestion;
+                } catch { }
               }
+              continue;
             }
 
             assistantMessage += rawLine + '\n';
@@ -1619,6 +2258,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             const evt = JSON.parse(eventJson);
             handleStreamEvent(evt);
           } catch { }
+        } else if (handlePendingControlLine(streamBuffer.trim(), { assistantMessageId, conversationId: convId })) {
+          didSetPendingInterrupt = true;
+          if (streamBuffer.includes('pending_clarification')) {
+            try {
+              const pendingEvent = JSON.parse(streamBuffer.trim());
+              const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
+              if (pendingQuestion) {
+                assistantMessage = pendingQuestion;
+                applyAssistantText(assistantMessage);
+              }
+            } catch { }
+          }
         } else if (streamBuffer.trim()) {
           assistantMessage += streamBuffer;
           applyAssistantText(assistantMessage.trimEnd());
@@ -1628,10 +2279,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         isSendingMessage.current = false; // Mark that we're done sending
         setStreamPhase(null);
         setStreamTools([]);
+        setNL2SQLState((prev) => prev.isVisible ? { ...prev, runStatus: didSetPendingInterrupt ? prev.runStatus : 'finished' } : prev);
 
-        if (!didSetPendingApproval) {
+        if (!didSetPendingInterrupt) {
           // Refetch messages so the new assistant message gets its DB id (for execution-details icon)
-          await loadMessages(convId, { keepStreamedAssistantIfMissing: true });
+          await loadMessages(convId, { suppressError: true });
         }
 
         if (shouldRefreshConversationsSoon) {
@@ -1651,6 +2303,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         isSendingMessage.current = false;
         setStreamPhase(null);
         setStreamTools([]);
+        setNL2SQLState((prev) => prev.isVisible ? { ...prev, runStatus: 'error' } : prev);
       }
     } catch (err) {
       console.error("Error with manual API call:", err);
@@ -1658,6 +2311,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       isSendingMessage.current = false;
       setStreamPhase(null);
       setStreamTools([]);
+      setNL2SQLState((prev) => prev.isVisible ? { ...prev, runStatus: 'error' } : prev);
       setError(err instanceof Error ? err : new Error(String(err)));
 
       // Show error in UI
@@ -1669,6 +2323,22 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       };
       setMessages((prev: any[]) => [...prev, errorMessage]);
     }
+  };
+
+  // Form submission handler
+  const onSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    await submitChatMessage(inputValue, {
+      attachmentItems: attachments,
+      clearComposer: true,
+    });
+  };
+
+  const runIntentQuery = (query: string) => {
+    void submitChatMessage(query, {
+      attachmentItems: [],
+      clearComposer: false,
+    });
   };
 
   // Debug: Log messages and loading state
@@ -1744,28 +2414,29 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             );
           }
 
-          const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
-          if (schema.includes('vega-lite')) {
-            const key = codeBlockCopyKey(codeString);
-            return (
-              <div className="relative my-2">
-                <div className="absolute top-2 right-2 z-10">
-                  <button
-                    type="button"
-                    onClick={() => copyCodeBlock(codeString)}
-                    className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
-                    title="Copy to clipboard"
-                    aria-label="Copy code"
-                  >
-                    {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
-                  </button>
-                </div>
-                <VegaLiteEmbed spec={parsed} />
-              </div>
-            );
-          }
         } catch {
           // Not valid JSON or not Vega-Lite; fall through to default code block
+        }
+
+        const parsedVega = parseVegaLiteSpec(codeString);
+        if (parsedVega.spec) {
+          const key = codeBlockCopyKey(codeString);
+          return (
+            <div className="relative my-2">
+              <div className="absolute top-2 right-2 z-10">
+                <button
+                  type="button"
+                  onClick={() => copyCodeBlock(codeString)}
+                  className="p-1.5 rounded bg-gray-600 hover:bg-gray-500 text-gray-200 hover:text-white transition-colors"
+                  title="Copy to clipboard"
+                  aria-label="Copy code"
+                >
+                  {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
+                </button>
+              </div>
+              <VegaLiteEmbed spec={parsedVega.spec} />
+            </div>
+          );
         }
 
       }
@@ -1900,7 +2571,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     const map = new Map<string, string>();
     let lastUserQuestion = '';
     for (const message of messages) {
-      if (message?.role === 'user' && typeof message?.content === 'string' && message.content.trim()) {
+      const isClarificationResponse = String((message as any)?.message_kind || '').trim() === 'clarification_response';
+      if (message?.role === 'user' && !isClarificationResponse && typeof message?.content === 'string' && message.content.trim()) {
         lastUserQuestion = message.content.trim();
       }
       map.set(String(message?.id ?? ''), lastUserQuestion);
@@ -1908,10 +2580,74 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     return map;
   }, [messages]);
 
+  const nl2sqlArtifactMessages = useMemo(() => {
+    let lastUserQuestion = '';
+    const items: Array<{
+      id: string;
+      artifacts: Record<string, unknown>;
+      originalQuery: string;
+    }> = [];
+
+    for (const message of messages) {
+      const isClarificationResponse = String((message as any)?.message_kind || '').trim() === 'clarification_response';
+      if (message?.role === 'user' && !isClarificationResponse && typeof message?.content === 'string' && message.content.trim()) {
+        lastUserQuestion = message.content.trim();
+      }
+      if (
+        message?.role === 'assistant' &&
+        message?.nl2sql_artifacts &&
+        typeof message.nl2sql_artifacts === 'object'
+      ) {
+        items.push({
+          id: String(message?.id ?? ''),
+          artifacts: message.nl2sql_artifacts as Record<string, unknown>,
+          originalQuery: lastUserQuestion,
+        });
+      }
+    }
+
+    return items;
+  }, [messages]);
+
+  useEffect(() => {
+    if (isLoading || isResuming) return;
+    if (nl2sqlArtifactMessages.length === 0) {
+      lastAutoOpenedNL2SQLMessageIdRef.current = null;
+      setSelectedNL2SQLMessageId(null);
+      setNL2SQLState((prev) => (prev.isVisible ? createEmptyNL2SQLState() : prev));
+      return;
+    }
+
+    const selectedEntry = nl2sqlArtifactMessages.find((item) => item.id === selectedNL2SQLMessageId)
+      ?? nl2sqlArtifactMessages[nl2sqlArtifactMessages.length - 1];
+    const nextSelectedMessageId = selectedEntry?.id ?? null;
+
+    if (
+      nextSelectedMessageId
+      && nextSelectedMessageId !== lastAutoOpenedNL2SQLMessageIdRef.current
+    ) {
+      setIsSchemaPanelOpen(true);
+      lastAutoOpenedNL2SQLMessageIdRef.current = nextSelectedMessageId;
+    }
+
+    if (nextSelectedMessageId && nextSelectedMessageId !== selectedNL2SQLMessageId) {
+      setSelectedNL2SQLMessageId(nextSelectedMessageId);
+    }
+
+    if (!selectedEntry) return;
+
+    setNL2SQLState((prev) => buildNL2SQLStateFromArtifacts(
+      selectedEntry.artifacts,
+      selectedEntry.originalQuery,
+      prev,
+    ));
+  }, [isLoading, isResuming, nl2sqlArtifactMessages, selectedNL2SQLMessageId]);
+
   return (
-    <div className="relative h-full w-full flex flex-col bg-app-bg">
-      {/* Messages area */}
-      <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
+    <div className="relative h-full w-full bg-app-bg xl:flex">
+      <div className="flex min-h-0 flex-1 flex-col">
+        {/* Messages area */}
+        <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
         {messages.length === 0 && messagesLoading && (
           <div className="space-y-4 animate-pulse">
             {/* Skeleton: 3 alternating user/assistant message bubbles */}
@@ -1954,6 +2690,25 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           const timestamp = (message as any).createdAt
             ? formatMessageTimestamp((message as any).createdAt)
             : formatMessageTimestamp(new Date());
+          const hasNL2SQLArtifacts = (
+            message.role === 'assistant'
+            && (message as any).nl2sql_artifacts
+            && typeof (message as any).nl2sql_artifacts === 'object'
+          );
+          const messageId = String(message.id ?? `msg-${index}`);
+          const clarification = (
+            (message as any).clarification
+            && typeof (message as any).clarification === 'object'
+          ) ? (message as any).clarification as MessageClarification : null;
+          const isClarificationRequest = message.role === 'assistant' && (message as any).message_kind === 'clarification_request' && clarification != null;
+          const clarificationOptions = Array.isArray(clarification?.options) ? clarification.options : [];
+          const clarificationStatus = String(clarification?.status || '').trim().toLowerCase();
+          const isSelectedNL2SQLMessage = hasNL2SQLArtifacts && selectedNL2SQLMessageId === messageId;
+          const isCustomClarificationOpen = customClarificationOpen[messageId] === true;
+          const customClarificationDraft = customClarificationDrafts[messageId] || '';
+          const customClarificationPlaceholder = clarification?.clarification_type === 'missing_timeframe'
+            ? 'Try: Q3 FY25, year 2025, or Jan 2025'
+            : 'Type your answer';
 
           return (
             <div
@@ -1986,7 +2741,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                     data-message-role={message.role}
                     className={`rounded-lg px-4 py-3 transition-all duration-200 ease-in-out hover:shadow-md hover:-translate-y-[1px] ${message.role === 'user'
                       ? 'bg-app-user-bubble-bg text-app-user-bubble-text shadow-[var(--app-user-message-shadow)] border border-[var(--app-user-message-border)]'
-                      : 'bg-app-message-bg/90 text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)] border-l-4 border-l-app-accent'
+                      : `bg-app-message-bg/90 text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)] border-l-4 border-l-app-accent ${isSelectedNL2SQLMessage ? 'ring-1 ring-app-accent/40 bg-app-selected-bg/35 shadow-[0_14px_34px_-24px_rgba(0,0,0,0.5)]' : ''}`
                       }`}
                   >
                     {message.role === 'user' ? (
@@ -2000,18 +2755,118 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                         <span>Generating response...</span>
                       </div>
                     ) : (
-                      <AssistantMessageContent
-                        apiBaseUrl={apiBaseUrl}
-                        content={message.content || ''}
-                        copiedCodeBlockKey={copiedCodeBlockKey}
-                        currentConversationId={currentConversationId}
-                        dashboardsEnabled={dashboardsEnabled}
-                        messageId={String(message?.id ?? '')}
-                        onCopyCodeBlock={copyCodeBlock}
-                        onSandboxRun={handleSandboxRun}
-                        sqlSandboxEnabled={sqlSandboxEnabled}
-                        userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
-                      />
+                      <>
+                        {isClarificationRequest && (
+                          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-app-border bg-app-selected-bg/35 px-3 py-2.5">
+                            <div>
+                              <div className="text-[11px] font-semibold uppercase tracking-wide text-app-text-muted">
+                                Clarification Needed
+                              </div>
+                              {clarification?.metric_label && (
+                                <div className="mt-1 text-xs text-app-text-muted">
+                                  Metric: {clarification.metric_label}
+                                </div>
+                              )}
+                            </div>
+                            <span className={`rounded-full px-2 py-1 text-[11px] font-medium ${
+                              clarificationStatus === 'resolved'
+                                ? 'bg-green-500/10 text-green-700 dark:text-green-300'
+                                : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                            }`}>
+                              {clarificationStatus === 'resolved' ? 'Resolved' : 'Waiting'}
+                            </span>
+                          </div>
+                        )}
+                        <AssistantMessageContent
+                          apiBaseUrl={apiBaseUrl}
+                          content={message.content || ''}
+                          copiedCodeBlockKey={copiedCodeBlockKey}
+                          currentConversationId={currentConversationId}
+                          dashboardsEnabled={dashboardsEnabled}
+                          messageId={String(message?.id ?? '')}
+                          onCopyCodeBlock={copyCodeBlock}
+                          onSandboxRun={handleSandboxRun}
+                          sqlSandboxEnabled={sqlSandboxEnabled}
+                          userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
+                        />
+                        {isClarificationRequest && clarificationStatus === 'pending' && clarificationOptions.length > 0 && (
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            {clarificationOptions.map((option) => (
+                              <button
+                                key={`${messageId}-${option.value}`}
+                                type="button"
+                                disabled={resumeLoading}
+                                onClick={() => handleClarificationOptionSelection(messageId, clarification, option)}
+                                className="rounded-full border border-app-border bg-app-surface px-3 py-1.5 text-sm font-medium text-app-text transition-colors hover:border-app-accent/30 hover:text-app-accent disabled:opacity-50"
+                              >
+                                {option.label}
+                              </button>
+                            ))}
+                            {clarification?.allow_free_text && (
+                              <button
+                                type="button"
+                                disabled={resumeLoading}
+                                onClick={() => setCustomClarificationOpen((prev) => ({ ...prev, [messageId]: true }))}
+                                className="rounded-full border border-dashed border-app-accent/40 bg-app-accent/5 px-3 py-1.5 text-sm font-medium text-app-accent transition-colors hover:bg-app-accent/10 disabled:opacity-50"
+                              >
+                                Custom
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {isClarificationRequest && clarificationStatus === 'pending' && clarification?.allow_free_text && isCustomClarificationOpen && (
+                          <div className="mt-3 rounded-xl border border-app-border bg-app-surface/70 p-3">
+                            <label className="mb-2 block text-xs font-medium text-app-text-muted">
+                              Enter a specific timeframe
+                            </label>
+                            <div className="flex flex-col gap-2 sm:flex-row">
+                              <input
+                                type="text"
+                                value={customClarificationDraft}
+                                disabled={resumeLoading}
+                                onChange={(event) => {
+                                  const nextValue = event.target.value;
+                                  setCustomClarificationDrafts((prev) => ({ ...prev, [messageId]: nextValue }));
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    void handleClarificationFreeTextSubmit(messageId, clarification);
+                                  }
+                                }}
+                                placeholder={customClarificationPlaceholder}
+                                className="min-w-0 flex-1 rounded-xl border border-app-border bg-app-bg px-3 py-2 text-sm text-app-text placeholder-app-text-muted focus:border-app-accent/40 focus:outline-none focus:ring-1 focus:ring-app-accent/20 disabled:opacity-50"
+                              />
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  disabled={resumeLoading || !customClarificationDraft.trim()}
+                                  onClick={() => void handleClarificationFreeTextSubmit(messageId, clarification)}
+                                  className="rounded-xl bg-app-text px-3 py-2 text-sm font-medium text-app-bg transition-opacity hover:opacity-90 disabled:opacity-40"
+                                >
+                                  Submit
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={resumeLoading}
+                                  onClick={() => {
+                                    setCustomClarificationOpen((prev) => ({ ...prev, [messageId]: false }));
+                                    setCustomClarificationDrafts((prev) => ({ ...prev, [messageId]: '' }));
+                                  }}
+                                  className="rounded-xl border border-app-border bg-app-bg px-3 py-2 text-sm font-medium text-app-text transition-colors hover:border-app-accent/30 hover:text-app-accent disabled:opacity-50"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                        {isClarificationRequest && clarificationStatus === 'resolved' && clarification?.selected_label && (
+                          <div className="mt-3 text-xs text-app-text-muted">
+                            Resolved with: <span className="font-medium text-app-text">{clarification.selected_label}</span>
+                          </div>
+                        )}
+                      </>
                     )}
                     {Array.isArray((message as any).attachments) && (message as any).attachments.length > 0 && (
                       <div className={`mt-3 flex flex-wrap gap-2 ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
@@ -2170,12 +3025,12 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 <div className="flex items-center gap-2 mt-1 px-1">
                   <button
                     type="button"
-                    onClick={() => copyMessageContent(message.content ?? '', String(message.id ?? 'msg-' + index))}
+                    onClick={() => copyMessageContent(message.content ?? '', messageId)}
                     className="p-1.5 rounded text-app-text-muted hover:text-app-text hover:bg-app-surface transition-all duration-200 opacity-0 group-hover:opacity-100"
                     title="Copy to clipboard"
                     aria-label="Copy message"
                   >
-                    {copiedMessageId === String(message.id ?? 'msg-' + index) ? (
+                    {copiedMessageId === messageId ? (
                       <span className="text-xs text-green-600 dark:text-green-400">Copied!</span>
                     ) : (
                       <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -2183,6 +3038,28 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                       </svg>
                     )}
                   </button>
+                  {hasNL2SQLArtifacts && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedNL2SQLMessageId(messageId);
+                        setIsSchemaPanelOpen(true);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all duration-200 ${
+                        isSelectedNL2SQLMessage
+                          ? 'border-app-accent/30 bg-app-accent/10 text-app-accent opacity-100'
+                          : 'border-app-border bg-app-surface/50 text-app-text-muted opacity-100 hover:border-app-accent/20 hover:text-app-text'
+                      }`}
+                      title={isSelectedNL2SQLMessage ? 'Viewing saved analysis for this answer' : 'Show saved analysis for this answer'}
+                      aria-label={isSelectedNL2SQLMessage ? 'Viewing saved analysis for this answer' : 'Show saved analysis for this answer'}
+                      aria-pressed={isSelectedNL2SQLMessage}
+                    >
+                      <svg className="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7M3 5v14" />
+                      </svg>
+                      <span>{isSelectedNL2SQLMessage ? 'Viewing analysis' : 'Show analysis'}</span>
+                    </button>
+                  )}
                   <span className="text-xs text-app-text-muted">
                     {timestamp}
                   </span>
@@ -2275,110 +3152,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   disabled={resumeLoading}
                   onClick={async () => {
                     if (!pendingApproval) return;
-                    setResumeLoading(true);
-                    setError(null);
-                    try {
-                      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          conversation_id: pendingApproval.conversationId,
-                          thread_id: pendingApproval.threadId,
-                          resume: { approved: true },
-                          model_id: selectedModelId,
-                        }),
-                      });
-                      if (!res.ok) throw new Error(res.statusText || 'Resume failed');
-                      const reader = res.body?.getReader();
-                      const decoder = new TextDecoder();
-                      let extra = '';
-                      if (reader) {
-                        while (true) {
-                          const { done, value } = await reader.read();
-                          if (done) break;
-                          const chunk = decoder.decode(value);
-                          const hasControlFrame =
-                            chunk.includes(STREAM_EVENT_PREFIX) ||
-                            chunk.includes('"type":"pending_approval"') ||
-                            chunk.includes('"type": "pending_approval"') ||
-                            extra.length > 0;
-                          if (!hasControlFrame) {
-                            setMessages((prev: any[]) => {
-                              const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-                              if (lastIdx < 0) return prev;
-                              const u = [...prev];
-                              u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + chunk };
-                              return u;
-                            });
-                            continue;
-                          }
-                          extra += chunk;
-                          const lines = extra.split('\n');
-                          extra = lines.pop() ?? '';
-                          for (const rawLine of lines) {
-                            const line = rawLine.trim();
-                            if (!line) {
-                              setMessages((prev: any[]) => {
-                                const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-                                if (lastIdx < 0) return prev;
-                                const u = [...prev];
-                                u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + '\n' };
-                                return u;
-                              });
-                              continue;
-                            }
-                            if (line.startsWith(STREAM_EVENT_PREFIX)) {
-                              try {
-                                const evt = JSON.parse(line.slice(STREAM_EVENT_PREFIX.length));
-                                handleStreamEvent(evt);
-                              } catch { }
-                              continue;
-                            }
-                            if (line.includes('"type":"pending_approval"') || line.includes('"type": "pending_approval"')) {
-                              try {
-                                const o = JSON.parse(line);
-                                if (o?.type === 'pending_approval') {
-                                  setPendingApproval({
-                                    threadId: String(o.thread_id),
-                                    conversationId: Number(o.conversation_id),
-                                    toolName: o.payload?.tool_name ?? '',
-                                    args: o.payload?.args ?? {},
-                                    primaryLabel: o.payload?.primary_action_label ?? 'Approve',
-                                    secondaryLabel: o.payload?.secondary_action_label ?? 'Reject',
-                                  });
-                                  break;
-                                }
-                              } catch { }
-                              continue;
-                            }
-                            setMessages((prev: any[]) => {
-                              const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-                              if (lastIdx < 0) return prev;
-                              const u = [...prev];
-                              u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + rawLine + '\n' };
-                              return u;
-                            });
-                          }
-                        }
-                        if (extra.trim() && !extra.trim().startsWith(STREAM_EVENT_PREFIX) && !extra.includes('"type":"pending_approval"')) {
-                          const tail = extra;
-                          setMessages((prev: any[]) => {
-                            const lastIdx = prev.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0).pop() ?? -1;
-                            if (lastIdx < 0) return prev;
-                            const u = [...prev];
-                            u[lastIdx] = { ...u[lastIdx], content: (u[lastIdx].content || '') + tail };
-                            return u;
-                          });
-                        }
-                      }
-                      setPendingApproval(null);
-                      pendingApprovalConversationIdRef.current = null;
-                      await loadMessages(pendingApproval.conversationId, { keepStreamedAssistantIfMissing: true });
-                    } catch (e) {
-                      setError(e instanceof Error ? e : new Error(String(e)));
-                    } finally {
-                      setResumeLoading(false);
-                    }
+                    await resumeConversation({
+                      conversationId: pendingApproval.conversationId,
+                      threadId: pendingApproval.threadId,
+                      resumePayload: { approved: true },
+                    });
                   }}
                   className="px-3 py-1.5 rounded bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white text-sm font-medium"
                 >
@@ -2389,38 +3167,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   disabled={resumeLoading}
                   onClick={async () => {
                     if (!pendingApproval) return;
-                    setResumeLoading(true);
-                    setError(null);
-                    try {
-                      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          conversation_id: pendingApproval.conversationId,
-                          thread_id: pendingApproval.threadId,
-                          resume: { approved: false },
-                          model_id: selectedModelId,
-                        }),
-                      });
-                      if (!res.ok) throw new Error(res.statusText || 'Resume failed');
-                      const reader = res.body?.getReader();
-                      const decoder = new TextDecoder();
-                      let full = '';
-                      if (reader) {
-                        while (true) {
-                          const { done, value } = await reader.read();
-                          if (done) break;
-                          full += decoder.decode(value);
-                        }
-                      }
-                      setPendingApproval(null);
-                      pendingApprovalConversationIdRef.current = null;
-                      await loadMessages(pendingApproval.conversationId, { keepStreamedAssistantIfMissing: true });
-                    } catch (e) {
-                      setError(e instanceof Error ? e : new Error(String(e)));
-                    } finally {
-                      setResumeLoading(false);
-                    }
+                    await resumeConversation({
+                      conversationId: pendingApproval.conversationId,
+                      threadId: pendingApproval.threadId,
+                      resumePayload: { approved: false },
+                    });
                   }}
                   className="px-3 py-1.5 rounded bg-gray-500 hover:bg-gray-600 disabled:opacity-50 text-white text-sm font-medium"
                 >
@@ -2430,7 +3181,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             </div>
           </div>
         )}
-        {isLoading && (
+        {(isLoading || isResuming) && (
           <StreamingStatusCard
             streamPhase={streamPhase}
             streamTools={streamTools}
@@ -2445,10 +3196,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             </div>
           </div>
         )}
-      </div>
+        </div>
 
-      <div className="bg-transparent px-3 pb-3 pt-2">
-        <div className="max-w-4xl mx-auto">
+        <div className="bg-transparent px-3 pb-3 pt-2">
+          <div className="max-w-4xl mx-auto">
           {attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2 px-1">
               {attachments.map((a) => (
@@ -2485,6 +3236,16 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             </div>
           )}
 
+          {nl2sqlState.isVisible && (
+            <div className="mb-3">
+              <CompactNL2SQLPanel
+                state={nl2sqlState}
+                streamPhase={streamPhase}
+                onUseSuggestion={applySuggestedQuery}
+              />
+            </div>
+          )}
+
           <form
             onSubmit={onSubmit}
             className="group relative rounded-[1.6rem] border border-app-border/80 bg-app-surface/92 shadow-[0_18px_48px_-24px_rgba(0,0,0,0.35)] backdrop-blur-xl transition-all duration-200 focus-within:-translate-y-[1px] focus-within:border-app-accent/50 focus-within:shadow-[0_22px_56px_-22px_rgba(0,0,0,0.42)] focus-within:ring-1 focus-within:ring-app-accent/20"
@@ -2515,7 +3276,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 }}
                 onPaste={handlePaste}
                 placeholder="Type your message..."
-                disabled={isLoading}
+                disabled={isLoading || isResuming}
                 rows={1}
                 className="w-full max-h-[200px] resize-none border-0 bg-transparent p-1 text-app-text placeholder-app-text-muted focus:ring-0 focus:outline-none text-base leading-relaxed"
                 style={{ minHeight: '40px' }}
@@ -2537,7 +3298,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={isLoading || attachments.length >= MAX_ATTACHMENTS || uploadDisabledByPolicy}
+                  disabled={isLoading || isResuming || attachments.length >= MAX_ATTACHMENTS || uploadDisabledByPolicy}
                   className="p-1.5 rounded-full text-app-text-muted hover:text-app-text hover:bg-app-surface transition-colors disabled:opacity-50"
                   title="Upload PDF"
                 >
@@ -2633,16 +3394,39 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   </button>
                 )}
 
+                {nl2sqlState.isVisible && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSchemaPanelOpen((prev) => !prev)}
+                    className={`hidden xl:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                      isSchemaPanelOpen
+                        ? 'text-app-text-muted hover:text-app-text hover:bg-app-surface'
+                        : 'border border-app-accent/20 bg-app-accent/10 text-app-accent hover:bg-app-accent/15'
+                    }`}
+                    aria-label={isSchemaPanelOpen ? 'Hide analysis panel' : 'Show analysis panel'}
+                    title={isSchemaPanelOpen ? 'Hide analysis panel' : 'Show analysis panel'}
+                  >
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      {isSchemaPanelOpen ? (
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7M21 5v14" />
+                      ) : (
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7M3 5v14" />
+                      )}
+                    </svg>
+                    <span>{isSchemaPanelOpen ? 'Hide panel' : 'Show panel'}</span>
+                  </button>
+                )}
+
               </div>
 
               {/* Send Button */}
               <button
                 type="submit"
-                disabled={isLoading || (!inputValue.trim() && attachments.length === 0)}
+                disabled={isLoading || isResuming || (!inputValue.trim() && attachments.length === 0)}
                 className="flex items-center justify-center w-8 h-8 rounded-full bg-app-text text-app-bg hover:opacity-90 disabled:opacity-30 disabled:cursor-not-allowed transition-all shadow-sm"
                 title="Send message"
               >
-                {isLoading ? (
+                {(isLoading || isResuming) ? (
                   <div className="w-4 h-4 border-2 border-app-bg border-t-transparent rounded-full animate-spin" />
                 ) : (
                   <svg className="w-4 h-4 ml-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -2658,8 +3442,70 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               AI can make mistakes. Please check important information.
             </p>
           </div>
+          </div>
         </div>
       </div>
+
+      {nl2sqlState.isVisible && !isSchemaPanelOpen && (
+        <button
+          type="button"
+          onClick={() => setIsSchemaPanelOpen(true)}
+          className="absolute right-0 top-1/2 z-10 hidden -translate-y-1/2 xl:inline-flex items-center gap-2 rounded-l-2xl border border-r-0 border-app-border bg-app-surface/95 px-3 py-3 text-xs font-medium text-app-text shadow-[0_12px_28px_-18px_rgba(0,0,0,0.55)] transition-colors hover:border-app-accent/30 hover:text-app-accent"
+          aria-label="Show analysis panel"
+          title="Show analysis panel"
+        >
+          <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7M3 5v14" />
+          </svg>
+          <span>Analysis</span>
+        </button>
+      )}
+
+      {nl2sqlState.isVisible && isSchemaPanelOpen && (
+        <>
+          <div className="hidden xl:flex xl:shrink-0">
+            <div
+              className={`group flex w-3 shrink-0 cursor-col-resize items-center justify-center bg-transparent transition-colors hover:bg-app-border/30 ${
+                activePanelResize ? 'bg-app-border/40' : ''
+              }`}
+              onMouseDown={(event) => {
+                event.preventDefault();
+                startPanelResize(event.clientX);
+              }}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize analysis panel"
+            >
+              <div className="h-12 w-1 rounded-full bg-app-border/70 transition-colors group-hover:bg-app-accent/60" />
+            </div>
+            <div
+              className="hidden xl:block xl:shrink-0"
+              style={{
+                width: `${schemaPanelWidth}px`,
+                minWidth: `${MIN_SCHEMA_PANEL_WIDTH}px`,
+                maxWidth: `${MAX_SCHEMA_PANEL_WIDTH}px`,
+              }}
+            >
+              <SchemaPanel
+                state={nl2sqlState}
+                isRunningQuery={isLoading || isResuming}
+                streamPhase={streamPhase}
+                streamTools={streamTools}
+                pendingApproval={pendingApproval ? {
+                  toolName: pendingApproval.toolName,
+                  args: pendingApproval.args,
+                  primaryLabel: pendingApproval.primaryLabel,
+                  secondaryLabel: pendingApproval.secondaryLabel,
+                } : null}
+                onTogglePanel={() => setIsSchemaPanelOpen(false)}
+                onSelectTab={(tab) => setNL2SQLState((prev) => ({ ...prev, activeTab: tab }))}
+                onRunIntentQuery={runIntentQuery}
+                onUseSuggestion={applySuggestedQuery}
+              />
+            </div>
+          </div>
+        </>
+      )}
 
       {/* Execution details modal */}
       {executionDetailsEnabled && executionDetailsMessageId != null && (

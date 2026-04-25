@@ -1,0 +1,146 @@
+[
+  {
+    "id": "HR-EASY-01",
+    "subject_area": "Human Resources",
+    "difficulty": "easy",
+    "question": "",
+    "tables": ["NL2_HR_EMPLOYEE", "NL2_HR_DEPARTMENT"],
+    "sql": "SELECT d.department_name,\n       COUNT(*) AS active_headcount\nFROM NL2_HR_EMPLOYEE e\nJOIN NL2_HR_DEPARTMENT d\n  ON d.department_id = e.department_id\nWHERE e.employment_status = 'ACTIVE'\nGROUP BY d.department_name\nORDER BY active_headcount DESC, d.department_name"
+  },
+  {
+    "id": "HR-EASY-02",
+    "subject_area": "Human Resources",
+    "difficulty": "easy",
+    "question": "What was total gross payroll by month in 2025?",
+    "tables": ["NL2_HR_PAYROLL_MONTHLY"],
+    "sql": "SELECT payroll_year,\n       payroll_month,\n       ROUND(SUM(gross_pay_amount), 2) AS total_gross_pay\nFROM NL2_HR_PAYROLL_MONTHLY\nWHERE payroll_year = 2025\nGROUP BY payroll_year, payroll_month\nORDER BY payroll_year, payroll_month"
+  },
+  {
+    "id": "HR-EASY-03",
+    "subject_area": "Human Resources",
+    "difficulty": "easy",
+    "question": "How many open requisitions do we have by location and priority?",
+    "tables": ["NL2_HR_REQUISITION", "NL2_HR_LOCATION"],
+    "sql": "SELECT l.location_name,\n       r.priority_level,\n       COUNT(*) AS open_requisition_count\nFROM NL2_HR_REQUISITION r\nJOIN NL2_HR_LOCATION l\n  ON l.location_id = r.location_id\nWHERE r.requisition_status = 'OPEN'\nGROUP BY l.location_name, r.priority_level\nORDER BY open_requisition_count DESC, l.location_name, r.priority_level"
+  },
+  {
+    "id": "HR-MOD-01",
+    "subject_area": "Human Resources",
+    "difficulty": "moderate",
+    "question": "What was the average time to fill filled requisitions by department in 2025?",
+    "tables": ["NL2_HR_REQUISITION", "NL2_HR_DEPARTMENT"],
+    "sql": "SELECT d.department_name,\n       ROUND(AVG(r.filled_date - r.open_date), 1) AS avg_days_to_fill\nFROM NL2_HR_REQUISITION r\nJOIN NL2_HR_DEPARTMENT d\n  ON d.department_id = r.department_id\nWHERE r.requisition_status = 'FILLED'\n  AND r.filled_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'\nGROUP BY d.department_name\nORDER BY avg_days_to_fill DESC, d.department_name"
+  },
+  {
+    "id": "HR-MOD-02",
+    "subject_area": "Human Resources",
+    "difficulty": "moderate",
+    "question": "What was quarterly attrition rate by business unit in 2025?",
+    "tables": ["NL2_HR_EMPLOYEE", "NL2_HR_DEPARTMENT"],
+    "sql": "WITH quarters AS (\n    SELECT DATE '2025-01-01' AS quarter_start FROM dual\n    UNION ALL SELECT DATE '2025-04-01' FROM dual\n    UNION ALL SELECT DATE '2025-07-01' FROM dual\n    UNION ALL SELECT DATE '2025-10-01' FROM dual\n),\nopening_headcount AS (\n    SELECT d.business_unit,\n           q.quarter_start,\n           COUNT(*) AS opening_headcount\n    FROM quarters q\n    JOIN NL2_HR_EMPLOYEE e\n      ON e.hire_date < q.quarter_start\n     AND (e.termination_date IS NULL OR e.termination_date >= q.quarter_start)\n    JOIN NL2_HR_DEPARTMENT d\n      ON d.department_id = e.department_id\n    GROUP BY d.business_unit, q.quarter_start\n),\nquarter_terminations AS (\n    SELECT d.business_unit,\n           TRUNC(e.termination_date, 'Q') AS quarter_start,\n           COUNT(*) AS termination_count\n    FROM NL2_HR_EMPLOYEE e\n    JOIN NL2_HR_DEPARTMENT d\n      ON d.department_id = e.department_id\n    WHERE e.termination_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'\n    GROUP BY d.business_unit, TRUNC(e.termination_date, 'Q')\n)\nSELECT o.business_unit,\n       TO_CHAR(o.quarter_start, 'YYYY') || '-Q' || TO_CHAR(o.quarter_start, 'Q') AS quarter_label,\n       NVL(t.termination_count, 0) AS termination_count,\n       o.opening_headcount,\n       ROUND(NVL(t.termination_count, 0) / NULLIF(o.opening_headcount, 0) * 100, 2) AS attrition_rate_pct\nFROM opening_headcount o\nLEFT JOIN quarter_terminations t\n  ON t.business_unit = o.business_unit\n AND t.quarter_start = o.quarter_start\nORDER BY o.business_unit, o.quarter_start"
+  },
+  {
+    "id": "HR-MOD-03",
+    "subject_area": "Human Resources",
+    "difficulty": "moderate",
+    "question": "Which employees had more than 15 percent growth in average monthly base pay from 2024 to 2025?",
+    "tables": ["NL2_HR_PAYROLL_MONTHLY", "NL2_HR_EMPLOYEE", "NL2_HR_DEPARTMENT"],
+    "sql": "WITH pay_2024 AS (\n    SELECT employee_id,\n           AVG(base_pay_amount) AS avg_base_2024\n    FROM NL2_HR_PAYROLL_MONTHLY\n    WHERE payroll_year = 2024\n    GROUP BY employee_id\n),\npay_2025 AS (\n    SELECT employee_id,\n           AVG(base_pay_amount) AS avg_base_2025\n    FROM NL2_HR_PAYROLL_MONTHLY\n    WHERE payroll_year = 2025\n    GROUP BY employee_id\n)\nSELECT e.employee_id,\n       e.display_name,\n       d.department_name,\n       ROUND(p24.avg_base_2024, 2) AS avg_base_2024,\n       ROUND(p25.avg_base_2025, 2) AS avg_base_2025,\n       ROUND((p25.avg_base_2025 - p24.avg_base_2024) / NULLIF(p24.avg_base_2024, 0) * 100, 2) AS growth_pct\nFROM pay_2024 p24\nJOIN pay_2025 p25\n  ON p25.employee_id = p24.employee_id\nJOIN NL2_HR_EMPLOYEE e\n  ON e.employee_id = p24.employee_id\nJOIN NL2_HR_DEPARTMENT d\n  ON d.department_id = e.department_id\nWHERE p25.avg_base_2025 > p24.avg_base_2024 * 1.15\nORDER BY growth_pct DESC, e.employee_id"
+  },
+  {
+    "id": "HR-DIFF-01",
+    "subject_area": "Human Resources",
+    "difficulty": "difficult",
+    "question": "Which departments had lower year-end headcount in 2025 than in 2024 but higher total gross payroll in 2025 than in 2024?",
+    "tables": ["NL2_HR_EMPLOYEE", "NL2_HR_DEPARTMENT", "NL2_HR_PAYROLL_MONTHLY"],
+    "sql": "WITH year_end_headcount AS (\n    SELECT d.department_id,\n           d.department_name,\n           2024 AS report_year,\n           COUNT(*) AS year_end_headcount\n    FROM NL2_HR_EMPLOYEE e\n    JOIN NL2_HR_DEPARTMENT d\n      ON d.department_id = e.department_id\n    WHERE e.hire_date <= DATE '2024-12-31'\n      AND (e.termination_date IS NULL OR e.termination_date > DATE '2024-12-31')\n    GROUP BY d.department_id, d.department_name\n    UNION ALL\n    SELECT d.department_id,\n           d.department_name,\n           2025 AS report_year,\n           COUNT(*) AS year_end_headcount\n    FROM NL2_HR_EMPLOYEE e\n    JOIN NL2_HR_DEPARTMENT d\n      ON d.department_id = e.department_id\n    WHERE e.hire_date <= DATE '2025-12-31'\n      AND (e.termination_date IS NULL OR e.termination_date > DATE '2025-12-31')\n    GROUP BY d.department_id, d.department_name\n),\nyear_payroll AS (\n    SELECT e.department_id,\n           p.payroll_year AS report_year,\n           SUM(p.gross_pay_amount) AS total_gross_pay\n    FROM NL2_HR_PAYROLL_MONTHLY p\n    JOIN NL2_HR_EMPLOYEE e\n      ON e.employee_id = p.employee_id\n    WHERE p.payroll_year IN (2024, 2025)\n    GROUP BY e.department_id, p.payroll_year\n)\nSELECT h25.department_name,\n       h24.year_end_headcount AS headcount_2024,\n       h25.year_end_headcount AS headcount_2025,\n       ROUND(y24.total_gross_pay, 2) AS gross_pay_2024,\n       ROUND(y25.total_gross_pay, 2) AS gross_pay_2025\nFROM year_end_headcount h24\nJOIN year_end_headcount h25\n  ON h25.department_id = h24.department_id\n AND h24.report_year = 2024\n AND h25.report_year = 2025\nJOIN year_payroll y24\n  ON y24.department_id = h24.department_id\n AND y24.report_year = 2024\nJOIN year_payroll y25\n  ON y25.department_id = h24.department_id\n AND y25.report_year = 2025\nWHERE h25.year_end_headcount < h24.year_end_headcount\n  AND y25.total_gross_pay > y24.total_gross_pay\nORDER BY (y25.total_gross_pay - y24.total_gross_pay) DESC, h25.department_name"
+  },
+  {
+    "id": "HR-DIFF-02",
+    "subject_area": "Human Resources",
+    "difficulty": "difficult",
+    "question": "Which managers have the most organizational pressure from high attrition-risk direct reports and currently open requisitions?",
+    "tables": ["NL2_HR_EMPLOYEE", "NL2_HR_REQUISITION", "NL2_HR_DEPARTMENT"],
+    "sql": "WITH high_risk_reports AS (\n    SELECT manager_employee_id,\n           COUNT(*) AS high_risk_report_count,\n           ROUND(AVG(performance_rating), 2) AS avg_report_performance\n    FROM NL2_HR_EMPLOYEE\n    WHERE manager_employee_id IS NOT NULL\n      AND employment_status = 'ACTIVE'\n      AND attrition_risk_band = 'HIGH'\n    GROUP BY manager_employee_id\n),\nopen_reqs AS (\n    SELECT hiring_manager_id,\n           COUNT(*) AS open_requisition_count,\n           SUM(openings_count) AS open_position_count\n    FROM NL2_HR_REQUISITION\n    WHERE requisition_status = 'OPEN'\n    GROUP BY hiring_manager_id\n)\nSELECT m.employee_id AS manager_id,\n       m.display_name AS manager_name,\n       d.department_name,\n       hr.high_risk_report_count,\n       hr.avg_report_performance,\n       NVL(orq.open_requisition_count, 0) AS open_requisition_count,\n       NVL(orq.open_position_count, 0) AS open_position_count\nFROM high_risk_reports hr\nJOIN NL2_HR_EMPLOYEE m\n  ON m.employee_id = hr.manager_employee_id\nJOIN NL2_HR_DEPARTMENT d\n  ON d.department_id = m.department_id\nLEFT JOIN open_reqs orq\n  ON orq.hiring_manager_id = m.employee_id\nWHERE hr.high_risk_report_count >= 3\nORDER BY hr.high_risk_report_count DESC,\n         NVL(orq.open_position_count, 0) DESC,\n         manager_name"
+  },
+  {
+    "id": "HR-DIFF-03",
+    "subject_area": "Human Resources",
+    "difficulty": "difficult",
+    "question": "Which locations had above-average leave days in 2025 but below-average employee performance?",
+    "tables": ["NL2_HR_LOCATION", "NL2_HR_EMPLOYEE", "NL2_HR_PAYROLL_MONTHLY"],
+    "sql": "WITH location_metrics AS (\n    SELECT l.location_name,\n           ROUND(AVG(p.leave_days), 2) AS avg_leave_days,\n           ROUND(AVG(e.performance_rating), 2) AS avg_performance_rating\n    FROM NL2_HR_EMPLOYEE e\n    JOIN NL2_HR_LOCATION l\n      ON l.location_id = e.location_id\n    JOIN NL2_HR_PAYROLL_MONTHLY p\n      ON p.employee_id = e.employee_id\n    WHERE p.payroll_year = 2025\n    GROUP BY l.location_name\n),\nbenchmarks AS (\n    SELECT AVG(avg_leave_days) AS company_avg_leave_days,\n           AVG(avg_performance_rating) AS company_avg_performance\n    FROM location_metrics\n)\nSELECT lm.location_name,\n       lm.avg_leave_days,\n       lm.avg_performance_rating\nFROM location_metrics lm\nCROSS JOIN benchmarks b\nWHERE lm.avg_leave_days > b.company_avg_leave_days\n  AND lm.avg_performance_rating < b.company_avg_performance\nORDER BY lm.avg_leave_days DESC, lm.avg_performance_rating"
+  },
+  {
+    "id": "SC-EASY-01",
+    "subject_area": "Supply Chain",
+    "difficulty": "easy",
+    "question": "What is inventory value by warehouse on the latest snapshot date?",
+    "tables": ["NL2_SC_INVENTORY_DAILY", "NL2_SC_WAREHOUSE"],
+    "sql": "WITH latest_snapshot AS (\n    SELECT MAX(snapshot_date) AS snapshot_date\n    FROM NL2_SC_INVENTORY_DAILY\n)\nSELECT w.warehouse_name,\n       ROUND(SUM(i.inventory_value_usd), 2) AS inventory_value_usd\nFROM latest_snapshot ls\nJOIN NL2_SC_INVENTORY_DAILY i\n  ON i.snapshot_date = ls.snapshot_date\nJOIN NL2_SC_WAREHOUSE w\n  ON w.warehouse_id = i.warehouse_id\nGROUP BY w.warehouse_name\nORDER BY inventory_value_usd DESC, w.warehouse_name"
+  },
+  {
+    "id": "SC-EASY-02",
+    "subject_area": "Supply Chain",
+    "difficulty": "easy",
+    "question": "How many late purchase order lines did each supplier have in 2025?",
+    "tables": ["NL2_SC_PURCHASE_ORDER_LINE", "NL2_SC_SUPPLIER"],
+    "sql": "SELECT s.supplier_name,\n       COUNT(*) AS late_po_line_count\nFROM NL2_SC_PURCHASE_ORDER_LINE po\nJOIN NL2_SC_SUPPLIER s\n  ON s.supplier_id = po.supplier_id\nWHERE po.receipt_date IS NOT NULL\n  AND po.receipt_date > po.promised_date\n  AND po.order_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'\nGROUP BY s.supplier_name\nORDER BY late_po_line_count DESC, s.supplier_name"
+  },
+  {
+    "id": "SC-EASY-03",
+    "subject_area": "Supply Chain",
+    "difficulty": "easy",
+    "question": "Which product and warehouse combinations are below their reorder point on the latest snapshot date?",
+    "tables": ["NL2_SC_INVENTORY_DAILY", "NL2_SC_PRODUCT", "NL2_SC_WAREHOUSE"],
+    "sql": "WITH latest_snapshot AS (\n    SELECT MAX(snapshot_date) AS snapshot_date\n    FROM NL2_SC_INVENTORY_DAILY\n)\nSELECT p.sku_code,\n       p.product_name,\n       w.warehouse_name,\n       i.on_hand_qty,\n       p.reorder_point_units\nFROM latest_snapshot ls\nJOIN NL2_SC_INVENTORY_DAILY i\n  ON i.snapshot_date = ls.snapshot_date\nJOIN NL2_SC_PRODUCT p\n  ON p.product_id = i.product_id\nJOIN NL2_SC_WAREHOUSE w\n  ON w.warehouse_id = i.warehouse_id\nWHERE i.on_hand_qty < p.reorder_point_units\nORDER BY (p.reorder_point_units - i.on_hand_qty) DESC,\n         p.sku_code,\n         w.warehouse_name"
+  },
+  {
+    "id": "SC-MOD-01",
+    "subject_area": "Supply Chain",
+    "difficulty": "moderate",
+    "question": "What was on-time delivery rate by supplier and quarter in 2025?",
+    "tables": ["NL2_SC_PURCHASE_ORDER_LINE", "NL2_SC_SUPPLIER"],
+    "sql": "SELECT s.supplier_name,\n       TO_CHAR(TRUNC(po.receipt_date, 'Q'), 'YYYY') || '-Q' || TO_CHAR(TRUNC(po.receipt_date, 'Q'), 'Q') AS quarter_label,\n       COUNT(*) AS received_lines,\n       ROUND(SUM(CASE WHEN po.receipt_date <= po.promised_date THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0) * 100, 2) AS on_time_delivery_pct\nFROM NL2_SC_PURCHASE_ORDER_LINE po\nJOIN NL2_SC_SUPPLIER s\n  ON s.supplier_id = po.supplier_id\nWHERE po.receipt_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'\nGROUP BY s.supplier_name, TRUNC(po.receipt_date, 'Q')\nORDER BY s.supplier_name, quarter_label"
+  },
+  {
+    "id": "SC-MOD-02",
+    "subject_area": "Supply Chain",
+    "difficulty": "moderate",
+    "question": "What is the average actual lead time by product category and supplier?",
+    "tables": ["NL2_SC_PURCHASE_ORDER_LINE", "NL2_SC_PRODUCT", "NL2_SC_SUPPLIER"],
+    "sql": "SELECT p.product_category,\n       s.supplier_name,\n       ROUND(AVG(po.receipt_date - po.order_date), 1) AS avg_actual_lead_time_days\nFROM NL2_SC_PURCHASE_ORDER_LINE po\nJOIN NL2_SC_PRODUCT p\n  ON p.product_id = po.product_id\nJOIN NL2_SC_SUPPLIER s\n  ON s.supplier_id = po.supplier_id\nWHERE po.receipt_date IS NOT NULL\nGROUP BY p.product_category, s.supplier_name\nORDER BY p.product_category, avg_actual_lead_time_days DESC, s.supplier_name"
+  },
+  {
+    "id": "SC-MOD-03",
+    "subject_area": "Supply Chain",
+    "difficulty": "moderate",
+    "question": "How many stockout days did each product and warehouse have in Q1 2026?",
+    "tables": ["NL2_SC_INVENTORY_DAILY", "NL2_SC_PRODUCT", "NL2_SC_WAREHOUSE"],
+    "sql": "SELECT p.sku_code,\n       p.product_name,\n       w.warehouse_name,\n       SUM(CASE WHEN i.stockout_flag = 'Y' THEN 1 ELSE 0 END) AS stockout_days_q1_2026\nFROM NL2_SC_INVENTORY_DAILY i\nJOIN NL2_SC_PRODUCT p\n  ON p.product_id = i.product_id\nJOIN NL2_SC_WAREHOUSE w\n  ON w.warehouse_id = i.warehouse_id\nWHERE i.snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'\nGROUP BY p.sku_code, p.product_name, w.warehouse_name\nHAVING SUM(CASE WHEN i.stockout_flag = 'Y' THEN 1 ELSE 0 END) > 0\nORDER BY stockout_days_q1_2026 DESC, p.sku_code, w.warehouse_name"
+  },
+  {
+    "id": "SC-DIFF-01",
+    "subject_area": "Supply Chain",
+    "difficulty": "difficult",
+    "question": "Which products had stockouts in Q1 2026 and also had late inbound purchase orders from high-risk suppliers?",
+    "tables": ["NL2_SC_INVENTORY_DAILY", "NL2_SC_PURCHASE_ORDER_LINE", "NL2_SC_PRODUCT", "NL2_SC_SUPPLIER", "NL2_SC_WAREHOUSE"],
+    "sql": "WITH stockouts AS (\n    SELECT product_id,\n           warehouse_id,\n           COUNT(*) AS stockout_days\n    FROM NL2_SC_INVENTORY_DAILY\n    WHERE snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'\n      AND stockout_flag = 'Y'\n    GROUP BY product_id, warehouse_id\n),\nlate_inbound AS (\n    SELECT po.product_id,\n           po.warehouse_id,\n           po.supplier_id,\n           COUNT(*) AS late_po_lines,\n           ROUND(AVG(po.receipt_date - po.promised_date), 1) AS avg_late_days\n    FROM NL2_SC_PURCHASE_ORDER_LINE po\n    WHERE po.receipt_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'\n      AND po.receipt_date > po.promised_date\n    GROUP BY po.product_id, po.warehouse_id, po.supplier_id\n)\nSELECT p.sku_code,\n       p.product_name,\n       w.warehouse_name,\n       s.supplier_name,\n       s.risk_level,\n       st.stockout_days,\n       li.late_po_lines,\n       li.avg_late_days\nFROM stockouts st\nJOIN late_inbound li\n  ON li.product_id = st.product_id\n AND li.warehouse_id = st.warehouse_id\nJOIN NL2_SC_PRODUCT p\n  ON p.product_id = st.product_id\nJOIN NL2_SC_WAREHOUSE w\n  ON w.warehouse_id = st.warehouse_id\nJOIN NL2_SC_SUPPLIER s\n  ON s.supplier_id = li.supplier_id\nWHERE s.risk_level = 'HIGH'\nORDER BY st.stockout_days DESC, li.late_po_lines DESC, p.sku_code, w.warehouse_name"
+  },
+  {
+    "id": "SC-DIFF-02",
+    "subject_area": "Supply Chain",
+    "difficulty": "difficult",
+    "question": "Which warehouse and product-category combinations had rising backorders month over month while average inventory value fell in Q1 2026?",
+    "tables": ["NL2_SC_INVENTORY_DAILY", "NL2_SC_PRODUCT", "NL2_SC_WAREHOUSE"],
+    "sql": "WITH monthly_metrics AS (\n    SELECT TRUNC(i.snapshot_date, 'MM') AS month_start,\n           w.warehouse_name,\n           p.product_category,\n           SUM(i.backorder_qty) AS total_backorder_qty,\n           AVG(i.inventory_value_usd) AS avg_inventory_value_usd\n    FROM NL2_SC_INVENTORY_DAILY i\n    JOIN NL2_SC_PRODUCT p\n      ON p.product_id = i.product_id\n    JOIN NL2_SC_WAREHOUSE w\n      ON w.warehouse_id = i.warehouse_id\n    WHERE i.snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'\n    GROUP BY TRUNC(i.snapshot_date, 'MM'), w.warehouse_name, p.product_category\n),\ntrends AS (\n    SELECT m.*,\n           LAG(total_backorder_qty) OVER (PARTITION BY warehouse_name, product_category ORDER BY month_start) AS prev_backorder_qty,\n           LAG(avg_inventory_value_usd) OVER (PARTITION BY warehouse_name, product_category ORDER BY month_start) AS prev_inventory_value_usd\n    FROM monthly_metrics m\n)\nSELECT warehouse_name,\n       product_category,\n       TO_CHAR(month_start, 'YYYY-MM') AS month_label,\n       ROUND(prev_backorder_qty, 2) AS prev_backorder_qty,\n       ROUND(total_backorder_qty, 2) AS current_backorder_qty,\n       ROUND(prev_inventory_value_usd, 2) AS prev_avg_inventory_value_usd,\n       ROUND(avg_inventory_value_usd, 2) AS current_avg_inventory_value_usd\nFROM trends\nWHERE prev_backorder_qty IS NOT NULL\n  AND total_backorder_qty > prev_backorder_qty\n  AND avg_inventory_value_usd < prev_inventory_value_usd\nORDER BY warehouse_name, product_category, month_start"
+  },
+  {
+    "id": "SC-DIFF-03",
+    "subject_area": "Supply Chain",
+    "difficulty": "difficult",
+    "question": "Which suppliers had above-average spend in 2025 but below-average quality and more than five days of average delivery delay?",
+    "tables": ["NL2_SC_SUPPLIER", "NL2_SC_PURCHASE_ORDER_LINE"],
+    "sql": "WITH supplier_metrics AS (\n    SELECT s.supplier_id,\n           s.supplier_name,\n           s.quality_rating,\n           SUM(po.line_amount_usd + po.freight_amount_usd) AS total_spend_usd,\n           AVG(CASE WHEN po.receipt_date IS NOT NULL THEN po.receipt_date - po.promised_date END) AS avg_delivery_delay_days\n    FROM NL2_SC_SUPPLIER s\n    JOIN NL2_SC_PURCHASE_ORDER_LINE po\n      ON po.supplier_id = s.supplier_id\n    WHERE po.order_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'\n    GROUP BY s.supplier_id, s.supplier_name, s.quality_rating\n),\nbenchmarks AS (\n    SELECT AVG(total_spend_usd) AS avg_spend_usd,\n           AVG(quality_rating) AS avg_quality_rating\n    FROM supplier_metrics\n)\nSELECT sm.supplier_name,\n       ROUND(sm.total_spend_usd, 2) AS total_spend_usd,\n       sm.quality_rating,\n       ROUND(sm.avg_delivery_delay_days, 1) AS avg_delivery_delay_days\nFROM supplier_metrics sm\nCROSS JOIN benchmarks b\nWHERE sm.total_spend_usd > b.avg_spend_usd\n  AND sm.quality_rating < b.avg_quality_rating\n  AND sm.avg_delivery_delay_days > 5\nORDER BY sm.total_spend_usd DESC, sm.avg_delivery_delay_days DESC, sm.supplier_name"
+  }
+]

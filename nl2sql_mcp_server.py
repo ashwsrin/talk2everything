@@ -102,36 +102,570 @@ def _get_oracle_pool() -> oracledb.ConnectionPool | None:
 # Note: this FastMCP version does not support a description keyword argument.
 mcp = FastMCP("NL2SQL")
 
+_SUBJECT_AREA_TABLE_MAP = "NL2_SUBJECT_AREA_TABLE_MAP"
+_SUBJECT_AREA_SIGNAL_LIB = "NL2_SUBJECT_AREA_SIGNAL_LIB"
+
 
 # --- Tool 1: list_subject_areas (run first to check if question fits a known domain) ---
+
+def _fetch_subject_areas(conn: oracledb.Connection) -> list[str]:
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT DISTINCT SUBJECT_AREA_NAME
+        FROM {_SUBJECT_AREA_TABLE_MAP}
+        WHERE IS_ACTIVE_FLAG = 'Y'
+        ORDER BY SUBJECT_AREA_NAME
+        """
+    )
+    rows = [str(row[0]) for row in cur.fetchall() if row and row[0]]
+    cur.close()
+    return rows
+
+
+def _fetch_subject_area_mappings(conn: oracledb.Connection) -> dict[str, list[dict[str, str]]]:
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT SUBJECT_AREA_NAME, TABLE_NAME, TABLE_ROLE
+        FROM {_SUBJECT_AREA_TABLE_MAP}
+        WHERE IS_ACTIVE_FLAG = 'Y'
+        ORDER BY SUBJECT_AREA_NAME, DISPLAY_SEQUENCE, TABLE_NAME
+        """
+    )
+    mappings: dict[str, list[dict[str, str]]] = {}
+    for subject_area_name, table_name, table_role in cur.fetchall():
+        subject_area = str(subject_area_name)
+        mappings.setdefault(subject_area, []).append(
+            {
+                "table_name": str(table_name),
+                "table_role": str(table_role or ""),
+            }
+        )
+    cur.close()
+    return mappings
+
+
+def _fetch_subject_area_signals(conn: oracledb.Connection) -> list[dict[str, Any]]:
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT SUBJECT_AREA_NAME, SIGNAL_TYPE, SIGNAL_TEXT, SIGNAL_WEIGHT, SOURCE_TABLE_NAME, DISPLAY_SEQUENCE
+        FROM {_SUBJECT_AREA_SIGNAL_LIB}
+        WHERE IS_ACTIVE_FLAG = 'Y'
+        ORDER BY SUBJECT_AREA_NAME, DISPLAY_SEQUENCE, SIGNAL_TEXT
+        """
+    )
+    rows = [
+        {
+            "subject_area_name": str(subject_area_name),
+            "signal_type": str(signal_type or ""),
+            "signal_text": str(signal_text or ""),
+            "signal_weight": float(signal_weight or 0),
+            "source_table_name": str(source_table_name or ""),
+            "display_sequence": int(display_sequence or 0),
+        }
+        for subject_area_name, signal_type, signal_text, signal_weight, source_table_name, display_sequence in cur.fetchall()
+    ]
+    cur.close()
+    return rows
 
 @mcp.tool()
 def list_subject_areas() -> list[str]:
     """
     Returns the list of known subject areas (domains) in the data model.
     Use this as the first step before table search: check if the user's question
-    fits a known pattern (e.g. Human Resources, Supply Chain, Financials).
+    fits a known pattern (e.g. Human Resources, Supply Chain Management, Finance).
     """
-    # Placeholder: return example domains
-    return ["Human Resources", "Supply Chain", "Financials", "Sales", "Inventory"]
+    pool = _get_oracle_pool()
+    if pool is not None:
+        try:
+            conn = pool.acquire()
+            try:
+                subject_areas = _fetch_subject_areas(conn)
+            finally:
+                conn.close()
+            if subject_areas:
+                return subject_areas
+        except Exception as e:
+            logger.warning("list_subject_areas fallback due to metadata lookup failure: %s", e)
+    return ["Finance", "Human Resources", "Supply Chain Management"]
 
 
 # --- Tool 2: search_schema_objects ---
 
-@mcp.tool()
-def search_schema_objects(query: str) -> list[dict[str, Any]]:
-    """
-    Performs semantic search to find relevant tables based on the user's natural language query.
+_SEARCH_STOP_WORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "is",
+    "of",
+    "on",
+    "or",
+    "show",
+    "the",
+    "to",
+    "with",
+}
 
-    Purpose: Performs semantic search to find relevant tables based on the user's natural language query.
-    Input: query (str) – e.g. "net profit trends", "employee attrition".
-    Output: List of dicts, each with table_name, similarity_score, and reasoning.
+
+def _tokenize_schema_query(text: str) -> list[str]:
+    parts = re.split(r"[^a-z0-9]+", (text or "").lower())
+    return [part for part in parts if len(part) >= 2 and part not in _SEARCH_STOP_WORDS]
+
+
+_FALLBACK_SUBJECT_AREA_TABLE_MAP: dict[str, list[dict[str, str]]] = {
+    "Finance": [
+        {"table_name": "AI_FCCS_RATIOS_V", "table_role": "Financial KPI and ratio view"},
+        {"table_name": "AI_FCCS_ENTITY_VALUES_V", "table_role": "Entity-level financial values view"},
+        {"table_name": "AI_FCCS_BUDGET_ACTUAL_V", "table_role": "Budget versus actual financials view"},
+    ],
+    "Human Resources": [
+        {"table_name": "NL2_HR_LOCATION", "table_role": "HR location dimension"},
+        {"table_name": "NL2_HR_DEPARTMENT", "table_role": "HR department dimension"},
+        {"table_name": "NL2_HR_EMPLOYEE", "table_role": "HR employee dimension"},
+        {"table_name": "NL2_HR_PAYROLL_MONTHLY", "table_role": "HR monthly payroll fact"},
+        {"table_name": "NL2_HR_REQUISITION", "table_role": "HR recruiting requisition fact"},
+    ],
+    "Supply Chain Management": [
+        {"table_name": "NL2_SC_SUPPLIER", "table_role": "Supply chain supplier dimension"},
+        {"table_name": "NL2_SC_WAREHOUSE", "table_role": "Supply chain warehouse dimension"},
+        {"table_name": "NL2_SC_PRODUCT", "table_role": "Supply chain product dimension"},
+        {"table_name": "NL2_SC_PURCHASE_ORDER_LINE", "table_role": "Supply chain purchase order line fact"},
+        {"table_name": "NL2_SC_INVENTORY_DAILY", "table_role": "Supply chain daily inventory fact"},
+    ],
+}
+
+
+_FALLBACK_SUBJECT_AREA_SIGNAL_HINTS: dict[str, list[str]] = {
+    "Finance": [
+        "finance",
+        "financials",
+        "revenue",
+        "profit",
+        "ebitda",
+        "ebit",
+        "budget",
+        "actual",
+        "variance",
+        "cash flow",
+        "debt",
+        "ratio",
+        "working capital",
+        "balance sheet",
+    ],
+    "Human Resources": [
+        "human resources",
+        "hr",
+        "employee",
+        "headcount",
+        "attrition",
+        "turnover",
+        "payroll",
+        "compensation",
+        "salary",
+        "requisition",
+        "hiring",
+        "recruiting",
+        "manager",
+        "overtime",
+    ],
+    "Supply Chain Management": [
+        "supply chain",
+        "supplier",
+        "vendor",
+        "inventory",
+        "warehouse",
+        "purchase order",
+        "stockout",
+        "backorder",
+        "lead time",
+        "sku",
+        "product",
+        "freight",
+        "receipt",
+        "on hand",
+    ],
+}
+
+
+def _score_subject_area_signal(question_lower: str, question_tokens: set[str], signal: dict[str, Any]) -> float:
+    signal_text = str(signal.get("signal_text") or "").strip().lower()
+    if not signal_text:
+        return 0.0
+
+    signal_tokens = set(_tokenize_schema_query(signal_text))
+    overlap = question_tokens & signal_tokens
+    phrase_match = signal_text in question_lower
+    if not phrase_match and not overlap:
+        return 0.0
+
+    weight = float(signal.get("signal_weight") or 1.0)
+    score = 0.0
+    if phrase_match:
+        score += weight * (2.6 if len(signal_tokens) > 1 else 2.0)
+    if overlap:
+        score += weight * (len(overlap) / max(len(signal_tokens), 1))
+    return score
+
+
+def _build_subject_area_candidates(
+    question: str,
+    signals: list[dict[str, Any]],
+    mappings: dict[str, list[dict[str, str]]],
+) -> list[dict[str, Any]]:
+    question_lower = (question or "").strip().lower()
+    question_tokens = set(_tokenize_schema_query(question))
+    scores: dict[str, float] = {}
+    matched_signals: dict[str, list[dict[str, Any]]] = {}
+
+    for signal in signals:
+        subject_area_name = str(signal.get("subject_area_name") or "").strip()
+        if not subject_area_name:
+            continue
+        score = _score_subject_area_signal(question_lower, question_tokens, signal)
+        if score <= 0:
+            continue
+        scores[subject_area_name] = scores.get(subject_area_name, 0.0) + score
+        matched_signals.setdefault(subject_area_name, []).append(
+            {
+                "signal_text": str(signal.get("signal_text") or ""),
+                "signal_type": str(signal.get("signal_type") or ""),
+                "source_table_name": str(signal.get("source_table_name") or "") or None,
+                "signal_weight": float(signal.get("signal_weight") or 0.0),
+                "match_score": round(score, 3),
+            }
+        )
+
+    if not scores:
+        return []
+
+    ranked = sorted(scores.items(), key=lambda item: (item[1], item[0]), reverse=True)
+    total_score = sum(score for _, score in ranked) or ranked[0][1]
+    candidates: list[dict[str, Any]] = []
+
+    for subject_area_name, score in ranked[:3]:
+        area_matches = sorted(
+            matched_signals.get(subject_area_name, []),
+            key=lambda item: (float(item.get("match_score") or 0), float(item.get("signal_weight") or 0), item.get("signal_text") or ""),
+            reverse=True,
+        )
+        top_matches = area_matches[:8]
+        matched_text = ", ".join(str(item.get("signal_text") or "") for item in top_matches[:4])
+        candidates.append(
+            {
+                "subject_area_name": subject_area_name,
+                "score": round(score, 3),
+                "confidence": round(score / total_score, 3),
+                "matched_signals": top_matches,
+                "mapped_tables": mappings.get(subject_area_name, []),
+                "reasoning": f"Matched {len(area_matches)} signals. Top evidence: {matched_text}" if matched_text else "Matched subject-area signals.",
+            }
+        )
+    return candidates
+
+
+def _fallback_determine_subject_area(question: str) -> dict[str, Any]:
+    fallback_signals: list[dict[str, Any]] = []
+    for subject_area_name, hints in _FALLBACK_SUBJECT_AREA_SIGNAL_HINTS.items():
+        for display_sequence, hint in enumerate(hints, start=1):
+            fallback_signals.append(
+                {
+                    "subject_area_name": subject_area_name,
+                    "signal_type": "KEYWORD",
+                    "signal_text": hint,
+                    "signal_weight": 1.0,
+                    "source_table_name": "",
+                    "display_sequence": display_sequence,
+                }
+            )
+    candidates = _build_subject_area_candidates(question, fallback_signals, _FALLBACK_SUBJECT_AREA_TABLE_MAP)
+    return {
+        "question": question,
+        "best_match": candidates[0] if candidates else None,
+        "candidates": candidates,
+        "ambiguous": bool(len(candidates) > 1 and float(candidates[1].get("score") or 0) >= float(candidates[0].get("score") or 0) * 0.75) if candidates else False,
+        "source": "fallback_library",
+    }
+
+
+def _fetch_subject_area_objects(conn: oracledb.Connection, subject_area_name: str) -> list[dict[str, Any]]:
+    cur = conn.cursor()
+    cur.execute(
+        f"""
+        SELECT m.SUBJECT_AREA_NAME,
+               m.TABLE_NAME,
+               m.TABLE_ROLE,
+               m.DISPLAY_SEQUENCE,
+               o.OBJECT_TYPE,
+               NVL(tc.COMMENTS, '')
+        FROM {_SUBJECT_AREA_TABLE_MAP} m
+        LEFT JOIN USER_OBJECTS o
+          ON o.OBJECT_NAME = m.TABLE_NAME
+         AND o.OBJECT_TYPE IN ('TABLE', 'VIEW')
+        LEFT JOIN USER_TAB_COMMENTS tc
+          ON tc.TABLE_NAME = m.TABLE_NAME
+         AND tc.TABLE_TYPE = o.OBJECT_TYPE
+        WHERE m.IS_ACTIVE_FLAG = 'Y'
+          AND UPPER(TRIM(m.SUBJECT_AREA_NAME)) = UPPER(TRIM(:subject_area_name))
+        ORDER BY m.DISPLAY_SEQUENCE, m.TABLE_NAME
+        """,
+        subject_area_name=subject_area_name,
+    )
+    rows = [
+        {
+            "subject_area_name": str(found_subject_area_name or ""),
+            "table_name": str(table_name or ""),
+            "table_role": str(table_role or ""),
+            "display_sequence": int(display_sequence or 0),
+            "object_type": str(object_type or ""),
+            "table_comment": str(table_comment or ""),
+        }
+        for found_subject_area_name, table_name, table_role, display_sequence, object_type, table_comment in cur.fetchall()
+    ]
+    cur.close()
+    return rows
+
+
+@mcp.tool()
+def determine_subject_area(question: str) -> dict[str, Any]:
     """
-    # Placeholder: no logic; return stub so output shape is clear.
+    Determines the most likely subject area for a user's natural-language question.
+    Uses a weighted library of keywords, KPI names, metric synonyms, business terms,
+    and example questions to rank candidate subject areas and return the mapped tables.
+    """
+    normalized_question = (question or "").strip()
+    if not normalized_question:
+        return {
+            "question": normalized_question,
+            "best_match": None,
+            "candidates": [],
+            "ambiguous": False,
+            "source": "input_validation",
+            "error": "Question is empty.",
+        }
+
+    pool = _get_oracle_pool()
+    if pool is None:
+        return _fallback_determine_subject_area(normalized_question)
+
+    try:
+        conn = pool.acquire()
+        try:
+            signals = _fetch_subject_area_signals(conn)
+            mappings = _fetch_subject_area_mappings(conn)
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.warning("determine_subject_area fallback due to metadata lookup failure: %s", e)
+        result = _fallback_determine_subject_area(normalized_question)
+        result["warning"] = f"Fell back to in-code hints because metadata lookup failed: {e}"
+        return result
+
+    candidates = _build_subject_area_candidates(normalized_question, signals, mappings)
+    if not candidates:
+        return {
+            "question": normalized_question,
+            "best_match": None,
+            "candidates": [],
+            "ambiguous": False,
+            "source": "signal_library",
+            "warning": "No strong subject-area signal match found.",
+        }
+
+    return {
+        "question": normalized_question,
+        "best_match": candidates[0],
+        "candidates": candidates,
+        "ambiguous": bool(len(candidates) > 1 and float(candidates[1].get("score") or 0) >= float(candidates[0].get("score") or 0) * 0.75),
+        "source": "signal_library",
+    }
+
+
+def _fetch_schema_catalog(conn: oracledb.Connection) -> list[dict[str, Any]]:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT o.OBJECT_NAME, o.OBJECT_TYPE, NVL(tc.COMMENTS, '')
+        FROM USER_OBJECTS o
+        LEFT JOIN USER_TAB_COMMENTS tc
+          ON tc.TABLE_NAME = o.OBJECT_NAME
+         AND tc.TABLE_TYPE = o.OBJECT_TYPE
+        WHERE o.OBJECT_TYPE IN ('TABLE', 'VIEW')
+        ORDER BY o.OBJECT_NAME
+        """
+    )
+    object_rows = cur.fetchall()
+    cur.close()
+
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT c.TABLE_NAME, c.COLUMN_NAME, NVL(cc.COMMENTS, '')
+        FROM USER_TAB_COLUMNS c
+        LEFT JOIN USER_COL_COMMENTS cc
+          ON cc.TABLE_NAME = c.TABLE_NAME
+         AND cc.COLUMN_NAME = c.COLUMN_NAME
+        ORDER BY c.TABLE_NAME, c.COLUMN_ID
+        """
+    )
+    column_rows = cur.fetchall()
+    cur.close()
+
+    columns_by_table: dict[str, list[dict[str, str]]] = {}
+    for table_name, column_name, comment in column_rows:
+        columns_by_table.setdefault(str(table_name), []).append(
+            {
+                "column_name": str(column_name),
+                "comment": str(comment or ""),
+            }
+        )
+
+    catalog: list[dict[str, Any]] = []
+    for object_name, object_type, comment in object_rows:
+        name = str(object_name)
+        catalog.append(
+            {
+                "table_name": name,
+                "object_type": str(object_type),
+                "table_comment": str(comment or ""),
+                "columns": columns_by_table.get(name, []),
+            }
+        )
+    return catalog
+
+
+def _score_schema_entry(entry: dict[str, Any], query: str, tokens: list[str]) -> tuple[float, str]:
+    table_name = str(entry.get("table_name") or "")
+    table_name_lower = table_name.lower()
+    table_comment = str(entry.get("table_comment") or "")
+    table_comment_lower = table_comment.lower()
+    columns = entry.get("columns") if isinstance(entry.get("columns"), list) else []
+
+    score = 0.0
+    matched_terms: list[str] = []
+    matched_columns: list[str] = []
+
+    normalized_query = " ".join(tokens)
+    if normalized_query and normalized_query in table_name_lower:
+        score += 8.0
+    if normalized_query and normalized_query in table_comment_lower:
+        score += 5.0
+
+    for token in tokens:
+        token_hit = False
+        if token in table_name_lower:
+            score += 5.0
+            token_hit = True
+        if token in table_comment_lower:
+            score += 2.0
+            token_hit = True
+        for col in columns:
+            column_name = str(col.get("column_name") or "")
+            column_name_lower = column_name.lower()
+            column_comment = str(col.get("comment") or "")
+            column_comment_lower = column_comment.lower()
+            if token in column_name_lower:
+                score += 4.0
+                token_hit = True
+                if column_name not in matched_columns:
+                    matched_columns.append(column_name)
+            elif token in column_comment_lower:
+                score += 1.5
+                token_hit = True
+                if column_name not in matched_columns:
+                    matched_columns.append(column_name)
+        if token_hit and token not in matched_terms:
+            matched_terms.append(token)
+
+    if not tokens and query.strip():
+        if query.strip().lower() in table_name_lower:
+            score += 5.0
+
+    if score <= 0:
+        return 0.0, ""
+
+    normalized = min(1.0, score / max(8.0, len(tokens) * 6.0))
+    reasoning_parts: list[str] = []
+    if matched_terms:
+        reasoning_parts.append(f"Matched terms: {', '.join(matched_terms[:4])}")
+    if matched_columns:
+        reasoning_parts.append(f"Relevant columns: {', '.join(matched_columns[:4])}")
+    if table_comment:
+        reasoning_parts.append(f"Comment hint: {table_comment[:80]}")
+    if not reasoning_parts:
+        reasoning_parts.append("Matched object name to the query.")
+    return normalized, ". ".join(reasoning_parts)
+
+@mcp.tool()
+def search_schema_objects(subject_area_name: str) -> list[dict[str, Any]]:
+    """
+    Returns the tables or views mapped to a given subject area.
+
+    Purpose: Resolve a subject area such as Finance, Human Resources, or Supply Chain Management
+    to the schema objects configured for that domain.
+    Input: subject_area_name (str) – e.g. "Finance", "Human Resources".
+    Output: List of dicts with table_name, reasoning, object_type, and display ordering metadata.
+    """
+    normalized_subject_area_name = (subject_area_name or "").strip()
+    if not normalized_subject_area_name:
+        return []
+
+    pool = _get_oracle_pool()
+    if pool is None:
+        fallback_rows = _FALLBACK_SUBJECT_AREA_TABLE_MAP.get(normalized_subject_area_name, [])
+        return [
+            {
+                "subject_area_name": normalized_subject_area_name,
+                "table_name": item["table_name"],
+                "similarity_score": 1.0,
+                "reasoning": f"Mapped from fallback subject-area configuration. {item['table_role']}",
+                "object_type": "VIEW" if item["table_name"].startswith("AI_FCCS_") else "TABLE",
+                "display_sequence": index,
+            }
+            for index, item in enumerate(fallback_rows, start=1)
+        ]
+
+    try:
+        conn = pool.acquire()
+        try:
+            mapped_objects = _fetch_subject_area_objects(conn, normalized_subject_area_name)
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.exception("search_schema_objects failed: %s", e)
+        fallback_rows = _FALLBACK_SUBJECT_AREA_TABLE_MAP.get(normalized_subject_area_name, [])
+        return [
+            {
+                "subject_area_name": normalized_subject_area_name,
+                "table_name": item["table_name"],
+                "similarity_score": 0.5,
+                "reasoning": f"Fallback subject-area mapping after lookup error: {e}. {item['table_role']}",
+                "object_type": "VIEW" if item["table_name"].startswith("AI_FCCS_") else "TABLE",
+                "display_sequence": index,
+            }
+            for index, item in enumerate(fallback_rows, start=1)
+        ]
+
     return [
-        {"table_name": "AI_FCCS_RATIOS_V", "similarity_score": 1.0, "reasoning": "Placeholder; implement semantic search."},
-        {"table_name": "AI_FCCS_ENTITY_VALUES_V", "similarity_score": 1.0, "reasoning": "Placeholder; implement semantic search."},
-        {"table_name": "AI_FCCS_BUDGET_ACTUAL_V", "similarity_score": 1.0, "reasoning": "Placeholder; implement semantic search."}
+        {
+            "subject_area_name": row["subject_area_name"] or normalized_subject_area_name,
+            "table_name": row["table_name"],
+            "similarity_score": 1.0,
+            "reasoning": row["table_role"] or row["table_comment"] or "Mapped from subject-area configuration.",
+            "object_type": row["object_type"] or None,
+            "display_sequence": row["display_sequence"],
+        }
+        for row in mapped_objects
+        if row.get("table_name")
     ]
 
 
@@ -758,6 +1292,7 @@ def analyze_data_insights(data_rows: list[dict[str, Any]] | str, user_question: 
 
 _VEGA_SCHEMA = "https://vega.github.io/schema/vega-lite/v5.json"
 _MAX_VEGA_ROWS = 2000
+_VEGA_CATEGORICAL_SCHEME = "tableau10"
 
 
 def _vega_tooltip_fields(
@@ -777,6 +1312,15 @@ def _vega_tooltip_fields(
     if secondary_y_field:
         tooltip.append({"field": secondary_y_field, "type": "quantitative"})
     return tooltip
+
+
+def _vega_nominal_color_encoding(field_name: str) -> dict[str, Any]:
+    return {
+        "field": field_name,
+        "type": "nominal",
+        "legend": None,
+        "scale": {"scheme": _VEGA_CATEGORICAL_SCHEME},
+    }
 
 
 @mcp.tool()
@@ -830,7 +1374,11 @@ def generate_vega_spec(
         if not secondary_y_field:
             spec["description"] = "Combo chart requires secondary_y_field."
             spec["mark"] = "bar"
-            spec["encoding"] = {"x": {"field": x_field}, "y": {"field": y_field}}
+            spec["encoding"] = {
+                "x": {"field": x_field, "type": "nominal"},
+                "y": {"field": y_field, "type": "quantitative"},
+                "color": _vega_nominal_color_encoding(x_field),
+            }
             return json.dumps(spec)
         spec["layer"] = [
             {
@@ -838,6 +1386,7 @@ def generate_vega_spec(
                 "encoding": {
                     "x": {"field": x_field, "type": "nominal"},
                     "y": {"field": y_field, "type": "quantitative"},
+                    "color": _vega_nominal_color_encoding(x_field),
                     "tooltip": tooltip,
                 },
             },
@@ -867,13 +1416,19 @@ def generate_vega_spec(
         "tooltip": tooltip,
     }
     if category_field:
-        encoding["color"] = {"field": category_field, "type": "nominal"}
+        encoding["color"] = {
+            "field": category_field,
+            "type": "nominal",
+            "scale": {"scheme": _VEGA_CATEGORICAL_SCHEME},
+        }
         if chart_type == "stacked_bar":
             encoding["x"] = {"field": x_field, "type": "nominal"}
             encoding["y"] = {"field": y_field, "type": "quantitative"}
             # Vega-Lite stacks by default when color is set on bar
         elif chart_type == "grouped_bar":
             encoding["xOffset"] = {"field": category_field}
+    elif chart_type == "bar":
+        encoding["color"] = _vega_nominal_color_encoding(x_field)
 
     spec["mark"] = mark
     spec["encoding"] = encoding
