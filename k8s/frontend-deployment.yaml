@@ -17,7 +17,7 @@ spec:
         - name: ocirsecret
       containers:
         - name: frontend
-          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-frontend:0.0.2
+          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-frontend:0.0.1
           imagePullPolicy: Always
           ports:
             - containerPort: 3000
