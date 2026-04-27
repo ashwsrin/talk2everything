@@ -20,6 +20,7 @@ RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi 
 
 # Install dependencies from lockfile (includes devDependencies required for build)
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --fund=false; else echo "Lockfile not found." && exit 1; fi
+RUN chmod -R a+rx /app/node_modules/.bin
 
 COPY web/ .
 COPY .env ./
@@ -32,7 +33,7 @@ ARG API_URL=http://app:8000
 ENV API_URL=$API_URL
 
 # Build the app
-RUN npm run build
+RUN node ./node_modules/next/dist/bin/next build
 
 # Production image, copy all the files and run next
 FROM base AS runner

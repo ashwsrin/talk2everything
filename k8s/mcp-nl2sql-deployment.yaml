@@ -17,7 +17,7 @@ spec:
         - name: ocirsecret
       containers:
         - name: mcp-nl2sql
-          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-nl2sql:0.0.1
+          image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-nl2sql:0.0.2
           imagePullPolicy: Always
           ports:
             - containerPort: 8082
