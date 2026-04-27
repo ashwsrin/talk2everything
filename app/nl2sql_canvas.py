@@ -751,11 +751,6 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
         return {
             "tool_name": name,
             "subject_area": subject_area,
-            "suggestions": [
-                f"Show the top metrics in {subject_area_name}"
-                for _ in [0]
-                if subject_area_name
-            ],
             "lineage_entry": {
                 "kind": "subject_area",
                 "tool_name": name,
@@ -847,13 +842,6 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             chart_data=chart_data,
         )
 
-        suggestions: List[str] = []
-        if entity_field:
-            suggestions.append(f"Show the monthly trend for the top {entity_field.replace('_', ' ')}")
-        if numeric_field:
-            suggestions.append(f"Compare {numeric_field.replace('_', ' ')} across fiscal years")
-        suggestions.append("Show the entities with the lowest values")
-
         payload.update(
             {
                 "metrics": metrics,
@@ -863,7 +851,6 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
                 "entity_field": entity_field,
                 "value_field": numeric_field,
                 "table_name": sql_tables[0] if sql_tables else None,
-                "suggestions": suggestions,
                 "lineage_entry": {
                     "kind": "sql_execution",
                     "tool_name": name,
@@ -920,16 +907,10 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
 
     if name.endswith("search_schema_objects"):
         candidates = _normalize_schema_candidates(parsed)
-        suggestions = []
-        for candidate in candidates[:5]:
-            table_name = str(candidate.get("table_name") or "").strip()
-            if table_name:
-                suggestions.append(f"Inspect metadata for {table_name}")
         return {
             "tool_name": name,
             "table_name": candidates[0].get("table_name") if candidates else None,
             "table_candidates": candidates,
-            "suggestions": suggestions,
             "lineage_entry": {
                 "kind": "schema_search",
                 "tool_name": name,
@@ -940,15 +921,9 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
 
     if name.endswith("analyze_data_insights"):
         insights = _parse_analysis_report(parsed)
-        suggestions: List[str] = []
-        for insight in insights.get("trends", [])[:2]:
-            suggestions.append(f"Explain this trend in more detail: {insight}")
-        for insight in insights.get("correlations", [])[:2]:
-            suggestions.append(f"Validate whether this relationship is actionable: {insight}")
         return {
             "tool_name": name,
             "analysis_insights": insights,
-            "suggestions": suggestions,
             "lineage_entry": {
                 "kind": "insight_analysis",
                 "tool_name": name,

@@ -239,6 +239,10 @@ function dedupeSuggestionItems(items: Array<string | null | undefined>) {
 }
 
 function buildRefinedSuggestionGroups(state: NL2SQLState): SuggestionGroup[] {
+  if (state.runStatus !== 'finished') {
+    return [];
+  }
+
   const followUps = dedupeSuggestionItems(state.suggestions).slice(0, 4);
   if (followUps.length > 0) {
     return [
@@ -249,34 +253,7 @@ function buildRefinedSuggestionGroups(state: NL2SQLState): SuggestionGroup[] {
       },
     ];
   }
-
-  const anomalyDrills = dedupeSuggestionItems(state.anomalies.map((anomaly) => anomaly.drillQuery)).slice(0, 4);
-  const routePrompts = state.subjectArea?.subject_area_name
-    ? dedupeSuggestionItems([
-      `Show the key metrics in ${state.subjectArea.subject_area_name}`,
-      `Compare the top entities in ${state.subjectArea.subject_area_name}`,
-      ...(state.subjectArea.mapped_tables.slice(0, 2).map((table) => `Inspect ${table} for ${state.subjectArea?.subject_area_name}`)),
-    ]).slice(0, 3)
-    : [];
-  const sampleChecks = dedupeSuggestionItems(
-    state.samplePreviews.flatMap((preview) => (
-      preview.fields.slice(0, 2).flatMap((field) => (
-        field.values.slice(0, 2).map((value) => `Filter ${preview.table_name} where ${field.column_name} = '${value}'`)
-      ))
-    )),
-  ).slice(0, 4);
-  const insightPrompts = dedupeSuggestionItems([
-    ...(state.analysisInsights?.trends.slice(0, 2).map((item) => `Explain this trend: ${item}`) || []),
-    ...(state.analysisInsights?.correlations.slice(0, 2).map((item) => `Validate this relationship: ${item}`) || []),
-    ...(state.analysisInsights?.anomalies.slice(0, 2).map((item) => `Investigate this anomaly: ${item}`) || []),
-  ]).slice(0, 4);
-
-  return [
-    { title: 'Next analysis', description: 'Useful follow-up questions from the current result.', items: followUps },
-    { title: 'Investigate findings', description: 'Drill into anomalies and analytical signals.', items: dedupeSuggestionItems([...anomalyDrills, ...insightPrompts]).slice(0, 5) },
-    { title: 'Route-aware prompts', description: 'Prompts anchored to the routed subject area.', items: routePrompts },
-    { title: 'Sample-value checks', description: 'Prompts derived from validated sample values.', items: sampleChecks },
-  ].filter((group) => group.items.length > 0);
+  return [];
 }
 
 function normalizeIntentType(type: string): IntentSectionKey {
@@ -1303,7 +1280,11 @@ export default function SchemaPanel({
         {state.activeTab === 'suggest' && (
           <section className="space-y-2">
             {refinedSuggestionGroups.length === 0 ? (
-              <p className="text-xs text-app-text-muted">Suggested follow-up questions will appear here.</p>
+              <p className="text-xs text-app-text-muted">
+                {state.runStatus === 'finished'
+                  ? 'Suggested follow-up questions will appear here.'
+                  : 'Suggested follow-up questions will appear after the analysis is complete.'}
+              </p>
             ) : (
               refinedSuggestionGroups.map((group) => (
                 <div key={group.title} className="rounded-2xl border border-app-border bg-app-surface px-3 py-3">

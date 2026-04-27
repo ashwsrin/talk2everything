@@ -2644,8 +2644,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   }, [isLoading, isResuming, nl2sqlArtifactMessages, selectedNL2SQLMessageId]);
 
   return (
-    <div className="relative h-full w-full bg-app-bg xl:flex">
-      <div className="flex min-h-0 flex-1 flex-col">
+    <div className="relative h-full w-full min-w-0 bg-app-bg xl:flex">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Messages area */}
         <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
         {messages.length === 0 && messagesLoading && (
