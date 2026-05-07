@@ -18,12 +18,17 @@ RUN pip install --upgrade pip && \
     poetry install --no-root --no-interaction --no-ansi
 
 # Copy application code after dependencies
-COPY app ./app
-COPY .env ./
-COPY secrets ./secrets
+COPY . .
+# COPY app ./app
+# COPY .env ./
+# COPY secrets ./secrets
 
 # Expose port
 EXPOSE 8000
+
+# # Default MCP endpoints inside container network
+# ENV NL2SQL_MCP_URL=http://mcp-nl2sql:8082/sse
+# ENV AGENTIC_MCP_URL=http://mcp-agentic:8081/sse
 
 # Run the application
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

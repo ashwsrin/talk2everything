@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
-    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-backend:0.0.1
+    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-backend:0.0.3
     ports:
       - "8000:8000"
     env_file:
@@ -17,7 +17,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.mcp_nl2sql
-    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-nl2sql:0.0.1
+    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-nl2sql:0.0.3
     ports:
       - "8082:8082"
     env_file:
@@ -29,7 +29,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.mcp_agentic
-    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-agentic-tools:0.0.1
+    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-mcp-agentic-tools:0.0.3
     ports:
       - "8081:8081"
     env_file:
@@ -43,7 +43,7 @@ services:
       dockerfile: Dockerfile.frontend
       args:
         API_URL: http://backend:8000
-    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-frontend:0.0.1
+    image: hyd.ocir.io/ax4qsxvnsmtm/talk2everything-frontend:0.0.3
     ports:
       - "3000:3000"
     environment:
