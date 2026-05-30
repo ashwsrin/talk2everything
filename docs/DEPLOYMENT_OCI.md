@@ -179,11 +179,13 @@ data:
   REGION: us-chicago-1
   BACKEND_URL: https://<api-domain>
   CORS_ORIGINS: https://<web-domain>
-  NL2SQL_MCP_URL: http://mcp-nl2sql:8082/sse
-  AGENTIC_MCP_URL: http://mcp-agentic:8081/sse
   ORACLE_WALLET_PATH: /wallet
   ORACLE_NL2SQL_WALLET_PATH: /wallet
 ```
+
+MCP endpoints are configured in Settings -> MCP Servers after deployment. For
+in-cluster services, use URLs such as `http://mcp-nl2sql:8082/sse` and
+`http://mcp-agentic:8081/sse`.
 
 Apply:
 
@@ -283,7 +285,7 @@ After services are up:
 | `ImagePullBackOff` | Missing/invalid OCIR pull secret | Recreate `ocir-pull-secret`; verify image path/tag |
 | `ConfigFileNotFound: /root/.oci/config` | OCI file not mounted or wrong path | Mount `.oci` correctly or use workload identity |
 | `InvalidKeyFilePath` | `key_file` in config points to host path | Update to container path `/root/.oci/<key>.pem` |
-| Backend starts but no tools | MCP service URL mismatch | Verify `NL2SQL_MCP_URL`, `AGENTIC_MCP_URL`, service ports |
+| Backend starts but no tools | MCP server registry URL/auth mismatch | Verify Settings -> MCP Servers entries, include flags, auth, and service ports |
 | CORS failures | Incorrect `CORS_ORIGINS` | Update config map and restart backend |
 | Web loads but chat fails | API route/proxy mismatch | Verify ingress routing and backend service DNS |
 | DB connection errors | wallet/password/DSN mismatch | Validate wallet mount, DSN, user/password in secrets |
@@ -538,4 +540,3 @@ podman ps -a
 5. Enable centralized logging and metrics.
 6. Define backup/restore for app persistence DB.
 7. Rotate OCI/API/DB credentials regularly.
-

@@ -19,6 +19,11 @@ interface Server {
   exclude_optional_params?: boolean;
   include_in_llm?: boolean;
   system_instruction?: string | null;
+  auth_type?: 'none' | 'bearer' | 'oauth_client_credentials' | 'password_grant' | null;
+  token_url?: string | null;
+  token_username?: string | null;
+  token_grant_type?: string | null;
+  token_request_format?: 'json' | 'form' | null;
   oauth2_access_token_url?: string | null;
   oauth2_client_id?: string | null;
   oauth2_scope?: string | null;
@@ -55,6 +60,13 @@ interface DashboardSqlToolOption {
   description: string;
 }
 
+type FusionAgentPreview = {
+  id: string;
+  name: string;
+  card_url: string;
+  location_type?: string;
+};
+
 type AppSettingsFormState = {
   system_prompt: string;
   execution_details_enabled: boolean;
@@ -68,18 +80,19 @@ type AppSettingsFormState = {
 const DEFAULT_NL2SQL_WORKER_PROMPT = `You are a specialized NL2SQL worker focused on completing analytics requests end-to-end using the NL2SQL tools assigned to you.
 
 Scope
-- Handle schema discovery, metadata inspection, sample validation, read-only SQL generation/execution, optional statistical insight generation, and optional chart generation.
+- Handle schema discovery, metadata inspection, sample validation, and read-only SQL generation/execution.
+- Insight analysis and chart generation are handled by Agentic Tools, not by the NL2SQL MCP server.
 - Complete the task autonomously inside a single worker run. Do not stop at table discovery if the user asked a question that can be answered end-to-end.
 - Use tools and schema details silently unless the user explicitly asks for technical methodology.
 
 Required workflow
-1. Start with \`list_subject_areas\` to identify the best-fit domain.
+1. Start with \`determine_subject_area\` to identify the best-fit domain. Use \`list_subject_areas\` first if you need to understand the available domains.
 2. Call \`search_schema_objects\` with the chosen subject area name to get the mapped tables/views for that domain.
 3. Call \`get_table_metadata\` for the most relevant candidate tables before writing SQL.
 4. Use \`get_sample_data\` on the primary fact table and any important filter/dimension table when you need to validate entity names, status values, date grain, join keys, or business meanings.
 5. Write Oracle-compatible read-only SQL and execute it with \`execute_read_only_sql\`.
-6. If the user asks for trends, anomalies, comparisons, drivers, or a richer interpretation, call \`analyze_data_insights\` on the SQL result rows.
-7. If the user requests a chart, or a chart would materially help explain the answer, call \`generate_vega_spec\` after you have the final result set.
+6. If the user asks for trends, anomalies, comparisons, drivers, or a richer interpretation, use Agentic Tools \`analyze_data_insights\` after SQL rows are returned.
+7. If the user requests a chart, or a chart would materially help explain the answer, use Agentic Tools \`generate_vega_spec\` after the final result set is available.
 
 SQL and tool rules
 - Never invent table names, column names, joins, entity names, or filter values. Confirm them from metadata and sample data first.
@@ -183,6 +196,12 @@ export default function SettingsPage() {
     cwd: '',
     exclude_optional_params: false,
     system_instruction: '',
+    auth_type: 'none' as 'none' | 'bearer' | 'oauth_client_credentials' | 'password_grant',
+    token_url: '',
+    token_username: '',
+    token_password: '',
+    token_grant_type: 'password',
+    token_request_format: 'json' as 'json' | 'form',
     oauth2_access_token_url: '',
     oauth2_client_id: '',
     oauth2_client_secret: '',
@@ -194,7 +213,6 @@ export default function SettingsPage() {
   const [serverTools, setServerTools] = useState<Record<string, Tool[]>>({});
   const [expandedServers, setExpandedServers] = useState<Set<number>>(new Set());
   const [isAddFormExpanded, setIsAddFormExpanded] = useState(false);
-  const [isOAuthExpanded, setIsOAuthExpanded] = useState(false);
   const [expandedToolDetails, setExpandedToolDetails] = useState<Set<string>>(new Set());
 
   // --- MCP Tools (Admin) tab state ---
@@ -243,6 +261,8 @@ export default function SettingsPage() {
     system_prompt: string | null;
     model_id: string | null;
     a2a_discovery_url: string | null;
+    a2a_catalog_url: string | null;
+    a2a_search_query: string | null;
     a2a_auth_type: string | null;
     a2a_auth_token: string | null;
     a2a_token_url: string | null;
@@ -271,6 +291,8 @@ export default function SettingsPage() {
     system_prompt: '',
     model_id: '',
     a2a_discovery_url: '',
+    a2a_catalog_url: '',
+    a2a_search_query: 'Helpdesk',
     a2a_auth_type: 'None',
     a2a_auth_token: '',
     a2a_token_url: '',
@@ -286,6 +308,8 @@ export default function SettingsPage() {
   });
   const [isA2AWorkerForm, setIsA2AWorkerForm] = useState(false);
   const [workerSubmitting, setWorkerSubmitting] = useState(false);
+  const [fusionPreviewAgents, setFusionPreviewAgents] = useState<FusionAgentPreview[]>([]);
+  const [fusionPreviewLoading, setFusionPreviewLoading] = useState(false);
   const [expandedWorkerTools, setExpandedWorkerTools] = useState<Set<number>>(new Set());
   const [isAddWorkerExpanded, setIsAddWorkerExpanded] = useState(false);
 
@@ -360,7 +384,9 @@ export default function SettingsPage() {
         is_active: workerFormData.is_active,
       };
       if (isA2AWorkerForm) {
-        payload.a2a_discovery_url = workerFormData.a2a_discovery_url;
+        payload.a2a_discovery_url = null;
+        payload.a2a_catalog_url = workerFormData.a2a_catalog_url;
+        payload.a2a_search_query = workerFormData.a2a_search_query;
         payload.a2a_auth_type = workerFormData.a2a_auth_type === 'None' ? null : workerFormData.a2a_auth_type;
         payload.a2a_auth_token = workerFormData.a2a_auth_token;
         payload.a2a_token_url = workerFormData.a2a_token_url;
@@ -393,6 +419,8 @@ export default function SettingsPage() {
         system_prompt: '',
         model_id: '',
         a2a_discovery_url: '',
+        a2a_catalog_url: '',
+        a2a_search_query: 'Helpdesk',
         a2a_auth_type: 'None',
         a2a_auth_token: '',
         a2a_token_url: '',
@@ -407,6 +435,7 @@ export default function SettingsPage() {
         is_active: true
       });
       setIsAddWorkerExpanded(false);
+      setFusionPreviewAgents([]);
       await fetchWorkers();
       setWorkersSuccess('Worker created successfully');
       setTimeout(() => setWorkersSuccess(null), 3000);
@@ -428,6 +457,42 @@ export default function SettingsPage() {
       await fetchWorkers();
     } catch (err) {
       setWorkersError(err instanceof Error ? err.message : 'Failed to update worker');
+    }
+  };
+
+  const handlePreviewFusionAgents = async () => {
+    if (!workerFormData.a2a_catalog_url.trim()) {
+      setWorkersError('Fusion discover/search URL is required');
+      return;
+    }
+    setFusionPreviewLoading(true);
+    setWorkersError(null);
+    setFusionPreviewAgents([]);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workers/fusion-agents/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          catalog_url: workerFormData.a2a_catalog_url,
+          query: workerFormData.a2a_search_query,
+          a2a_auth_type: workerFormData.a2a_auth_type === 'None' ? null : workerFormData.a2a_auth_type,
+          a2a_auth_token: workerFormData.a2a_auth_token,
+          a2a_token_url: workerFormData.a2a_token_url,
+          a2a_user: workerFormData.a2a_user,
+          a2a_password: workerFormData.a2a_password,
+          a2a_scope: workerFormData.a2a_scope,
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(extractApiErrorMessage(payload, 'Failed to search Fusion agents'));
+      const agents = Array.isArray(payload?.agents) ? payload.agents : [];
+      setFusionPreviewAgents(agents);
+      setWorkersSuccess(agents.length ? `Found ${agents.length} Fusion agent${agents.length === 1 ? '' : 's'}` : 'No Fusion agents matched that query');
+      setTimeout(() => setWorkersSuccess(null), 3000);
+    } catch (err) {
+      setWorkersError(err instanceof Error ? err.message : 'Failed to search Fusion agents');
+    } finally {
+      setFusionPreviewLoading(false);
     }
   };
 
@@ -1034,9 +1099,6 @@ export default function SettingsPage() {
 
   const handleEdit = (server: Server) => {
     setEditingId(server.id);
-    if (server.oauth2_access_token_url || server.oauth2_client_id) {
-      setIsOAuthExpanded(true);
-    }
     setFormData({
       name: server.name,
       transport_type: server.transport_type || 'sse',
@@ -1048,6 +1110,12 @@ export default function SettingsPage() {
       cwd: server.cwd || '',
       exclude_optional_params: server.exclude_optional_params ?? false,
       system_instruction: server.system_instruction ?? '',
+      auth_type: server.auth_type || (server.oauth2_access_token_url || server.oauth2_client_id ? 'oauth_client_credentials' : server.api_key ? 'bearer' : 'none'),
+      token_url: server.token_url ?? '',
+      token_username: server.token_username ?? '',
+      token_password: '',
+      token_grant_type: server.token_grant_type ?? 'password',
+      token_request_format: server.token_request_format ?? 'json',
       oauth2_access_token_url: server.oauth2_access_token_url ?? '',
       oauth2_client_id: server.oauth2_client_id ?? '',
       oauth2_client_secret: '', // Never returned by API; leave blank to keep current
@@ -1073,6 +1141,12 @@ export default function SettingsPage() {
       cwd: '',
       exclude_optional_params: false,
       system_instruction: '',
+      auth_type: 'none',
+      token_url: '',
+      token_username: '',
+      token_password: '',
+      token_grant_type: 'password',
+      token_request_format: 'json',
       oauth2_access_token_url: '',
       oauth2_client_id: '',
       oauth2_client_secret: '',
@@ -1189,7 +1263,7 @@ export default function SettingsPage() {
         : `${apiBaseUrl}/api/servers`;
 
       // Prepare request body based on transport type
-      const requestBody: any = {
+      const requestBody: Record<string, unknown> = {
         name: formData.name,
         transport_type: formData.transport_type,
         exclude_optional_params: formData.exclude_optional_params,
@@ -1198,11 +1272,21 @@ export default function SettingsPage() {
 
       if (formData.transport_type === 'sse' || formData.transport_type === 'streamable_http') {
         requestBody.url = formData.url;
-        requestBody.api_key = formData.api_key || null;
-        requestBody.oauth2_access_token_url = formData.oauth2_access_token_url?.trim() || null;
-        requestBody.oauth2_client_id = formData.oauth2_client_id?.trim() || null;
-        requestBody.oauth2_client_secret = formData.oauth2_client_secret?.trim() || null;
-        requestBody.oauth2_scope = formData.oauth2_scope?.trim() || null;
+        requestBody.auth_type = formData.auth_type;
+        if (formData.auth_type === 'bearer') {
+          requestBody.api_key = formData.api_key || null;
+        } else if (formData.auth_type === 'oauth_client_credentials') {
+          requestBody.oauth2_access_token_url = formData.oauth2_access_token_url?.trim() || null;
+          requestBody.oauth2_client_id = formData.oauth2_client_id?.trim() || null;
+          requestBody.oauth2_client_secret = formData.oauth2_client_secret?.trim() || null;
+          requestBody.oauth2_scope = formData.oauth2_scope?.trim() || null;
+        } else if (formData.auth_type === 'password_grant') {
+          requestBody.token_url = formData.token_url?.trim() || null;
+          requestBody.token_username = formData.token_username?.trim() || null;
+          requestBody.token_password = formData.token_password?.trim() || null;
+          requestBody.token_grant_type = formData.token_grant_type?.trim() || 'password';
+          requestBody.token_request_format = formData.token_request_format || 'json';
+        }
       } else {
         requestBody.command = formData.command;
         requestBody.args = formData.args.trim() || null;
@@ -1243,6 +1327,12 @@ export default function SettingsPage() {
         cwd: '',
         exclude_optional_params: false,
         system_instruction: '',
+        auth_type: 'none',
+        token_url: '',
+        token_username: '',
+        token_password: '',
+        token_grant_type: 'password',
+        token_request_format: 'json',
         oauth2_access_token_url: '',
         oauth2_client_id: '',
         oauth2_client_secret: '',
@@ -1386,18 +1476,28 @@ export default function SettingsPage() {
 
   const handleExcludeOptionalParamsChange = async (server: Server, checked: boolean) => {
     try {
-      const requestBody: any = {
+      const requestBody: Record<string, unknown> = {
         name: server.name,
         transport_type: server.transport_type,
         exclude_optional_params: checked,
+        include_in_llm: server.include_in_llm ?? true,
+        system_instruction: server.system_instruction ?? null,
       };
       if (server.transport_type === 'sse' || server.transport_type === 'streamable_http') {
         requestBody.url = server.url || null;
-        requestBody.api_key = server.api_key || null;
-        requestBody.oauth2_access_token_url = server.oauth2_access_token_url ?? null;
-        requestBody.oauth2_client_id = server.oauth2_client_id ?? null;
-        requestBody.oauth2_scope = server.oauth2_scope ?? null;
-        // Do not send oauth2_client_secret so backend keeps current
+        requestBody.auth_type = server.auth_type || (server.oauth2_access_token_url || server.oauth2_client_id ? 'oauth_client_credentials' : server.api_key ? 'bearer' : 'none');
+        if (requestBody.auth_type === 'bearer') {
+          requestBody.api_key = server.api_key || null;
+        } else if (requestBody.auth_type === 'oauth_client_credentials') {
+          requestBody.oauth2_access_token_url = server.oauth2_access_token_url ?? null;
+          requestBody.oauth2_client_id = server.oauth2_client_id ?? null;
+          requestBody.oauth2_scope = server.oauth2_scope ?? null;
+        } else if (requestBody.auth_type === 'password_grant') {
+          requestBody.token_url = server.token_url ?? null;
+          requestBody.token_username = server.token_username ?? null;
+          requestBody.token_grant_type = server.token_grant_type ?? 'password';
+          requestBody.token_request_format = server.token_request_format ?? 'json';
+        }
       } else {
         requestBody.command = server.command || null;
         requestBody.args = server.args || null;
@@ -1422,19 +1522,28 @@ export default function SettingsPage() {
 
   const handleIncludeInLlmChange = async (server: Server, checked: boolean) => {
     try {
-      const requestBody: any = {
+      const requestBody: Record<string, unknown> = {
         name: server.name,
         transport_type: server.transport_type,
         exclude_optional_params: server.exclude_optional_params ?? false,
         include_in_llm: checked,
+        system_instruction: server.system_instruction ?? null,
       };
       if (server.transport_type === 'sse' || server.transport_type === 'streamable_http') {
         requestBody.url = server.url || null;
-        requestBody.api_key = server.api_key || null;
-        requestBody.oauth2_access_token_url = server.oauth2_access_token_url ?? null;
-        requestBody.oauth2_client_id = server.oauth2_client_id ?? null;
-        requestBody.oauth2_scope = server.oauth2_scope ?? null;
-        // Do not send oauth2_client_secret so backend keeps current
+        requestBody.auth_type = server.auth_type || (server.oauth2_access_token_url || server.oauth2_client_id ? 'oauth_client_credentials' : server.api_key ? 'bearer' : 'none');
+        if (requestBody.auth_type === 'bearer') {
+          requestBody.api_key = server.api_key || null;
+        } else if (requestBody.auth_type === 'oauth_client_credentials') {
+          requestBody.oauth2_access_token_url = server.oauth2_access_token_url ?? null;
+          requestBody.oauth2_client_id = server.oauth2_client_id ?? null;
+          requestBody.oauth2_scope = server.oauth2_scope ?? null;
+        } else if (requestBody.auth_type === 'password_grant') {
+          requestBody.token_url = server.token_url ?? null;
+          requestBody.token_username = server.token_username ?? null;
+          requestBody.token_grant_type = server.token_grant_type ?? 'password';
+          requestBody.token_request_format = server.token_request_format ?? 'json';
+        }
       } else {
         requestBody.command = server.command || null;
         requestBody.args = server.args || null;
@@ -1746,7 +1855,7 @@ export default function SettingsPage() {
                       System Prompt
                     </h3>
                     <p className="text-sm text-gray-500 dark:text-gray-400 mb-3">
-                      The full system prompt sent to the LLM. Supports placeholders: <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{TODAY_DATE}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{CURRENT_YEAR}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{AGENTIC_TOOLS_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{DEEPWIKI_INSTRUCTIONS}}'}</code>.
+                      The full system prompt sent to the LLM. Supports placeholders: <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{TODAY_DATE}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{CURRENT_YEAR}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{ADB_NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{AGENTIC_TOOLS_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{DEEPWIKI_INSTRUCTIONS}}'}</code>.
                     </p>
                     <textarea
                       id="system_prompt"
@@ -2261,44 +2370,45 @@ export default function SettingsPage() {
                           placeholder="https://example.com/mcp"
                         />
                       </div>
-                      <div>
-                        <label
-                          htmlFor="api_key"
-                          className="block text-sm font-medium text-app-text mb-1"
-                        >
-                          API Key (Optional)
-                        </label>
-                        <input
-                          type="password"
-                          id="api_key"
-                          value={formData.api_key}
-                          onChange={(e) => setFormData({ ...formData, api_key: e.target.value })}
-                          className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text"
-                          placeholder="API key (optional)"
-                        />
-                      </div>
-                      <div className="border-t border-app-border pt-4 mt-2">
-                        <button
-                          type="button"
-                          onClick={() => setIsOAuthExpanded(!isOAuthExpanded)}
-                          className="flex items-center gap-2 w-full text-left text-sm font-medium text-app-text hover:text-app-accent transition-colors"
-                          aria-expanded={isOAuthExpanded}
-                        >
-                          <svg
-                            className={`w-4 h-4 transition-transform ${isOAuthExpanded ? 'rotate-90' : ''}`}
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
+                      <div className="border-t border-app-border pt-4 mt-2 space-y-3">
+                        <div>
+                          <label htmlFor="auth_type" className="block text-sm font-medium text-app-text mb-1">
+                            Authentication
+                          </label>
+                          <select
+                            id="auth_type"
+                            value={formData.auth_type}
+                            onChange={(e) => setFormData({
+                              ...formData,
+                              auth_type: e.target.value as 'none' | 'bearer' | 'oauth_client_credentials' | 'password_grant',
+                            })}
+                            className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text"
                           >
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-                          </svg>
-                          OAuth 2.0 (Client Credentials) — Optional
-                        </button>
-                        {isOAuthExpanded && (
-                          <div className="mt-2 space-y-3">
-                            <p className="text-xs text-app-text-muted">
-                              If OAuth fields are set, they are used instead of API Key for Bearer token (e.g. Oracle Integration Cloud).
-                            </p>
+                            <option value="none">None</option>
+                            <option value="bearer">Bearer token / API key</option>
+                            <option value="oauth_client_credentials">OAuth 2.0 client credentials</option>
+                            <option value="password_grant">Token URL with username/password</option>
+                          </select>
+                        </div>
+
+                        {formData.auth_type === 'bearer' && (
+                          <div>
+                            <label htmlFor="api_key" className="block text-xs font-medium text-app-text-muted mb-1">
+                              Bearer Token / API Key
+                            </label>
+                            <input
+                              type="password"
+                              id="api_key"
+                              value={formData.api_key}
+                              onChange={(e) => setFormData({ ...formData, api_key: e.target.value })}
+                              className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                              placeholder={editingId ? 'Leave blank to clear' : 'Bearer token or API key'}
+                            />
+                          </div>
+                        )}
+
+                        {formData.auth_type === 'oauth_client_credentials' && (
+                          <div className="space-y-3">
                             <div>
                               <label htmlFor="oauth2_access_token_url" className="block text-xs font-medium text-app-text-muted mb-1">
                                 Access Token URL
@@ -2350,6 +2460,81 @@ export default function SettingsPage() {
                                 className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
                                 placeholder="Optional scope"
                               />
+                            </div>
+                          </div>
+                        )}
+
+                        {formData.auth_type === 'password_grant' && (
+                          <div className="space-y-3">
+                            <div>
+                              <label htmlFor="token_url" className="block text-xs font-medium text-app-text-muted mb-1">
+                                Token URL
+                              </label>
+                              <input
+                                type="url"
+                                id="token_url"
+                                value={formData.token_url}
+                                onChange={(e) => setFormData({ ...formData, token_url: e.target.value })}
+                                className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                                placeholder="https://example.com/token"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <div>
+                                <label htmlFor="token_username" className="block text-xs font-medium text-app-text-muted mb-1">
+                                  Username
+                                </label>
+                                <input
+                                  type="text"
+                                  id="token_username"
+                                  value={formData.token_username}
+                                  onChange={(e) => setFormData({ ...formData, token_username: e.target.value })}
+                                  className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                                  placeholder="Username"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="token_password" className="block text-xs font-medium text-app-text-muted mb-1">
+                                  Password
+                                </label>
+                                <input
+                                  type="password"
+                                  id="token_password"
+                                  value={formData.token_password}
+                                  onChange={(e) => setFormData({ ...formData, token_password: e.target.value })}
+                                  className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                                  placeholder={editingId ? 'Leave blank to keep current' : 'Password'}
+                                />
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <div>
+                                <label htmlFor="token_grant_type" className="block text-xs font-medium text-app-text-muted mb-1">
+                                  Grant Type
+                                </label>
+                                <input
+                                  type="text"
+                                  id="token_grant_type"
+                                  value={formData.token_grant_type}
+                                  onChange={(e) => setFormData({ ...formData, token_grant_type: e.target.value })}
+                                  className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                                  placeholder="password"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="token_request_format" className="block text-xs font-medium text-app-text-muted mb-1">
+                                  Request Format
+                                </label>
+                                <select
+                                  id="token_request_format"
+                                  value={formData.token_request_format}
+                                  onChange={(e) => setFormData({ ...formData, token_request_format: e.target.value as 'json' | 'form' })}
+                                  className="w-full px-3 py-2 border border-app-border rounded-lg focus:outline-none focus:ring-2 focus:ring-app-accent bg-app-bg text-app-text text-sm"
+                                >
+                                  <option value="json">JSON body</option>
+                                  <option value="form">Form encoded</option>
+                                </select>
+                              </div>
                             </div>
                           </div>
                         )}
@@ -3045,16 +3230,55 @@ export default function SettingsPage() {
                     ) : (
                       <>
                         <div>
-                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">A2A Discovery URL *</label>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Fusion Discover/Search URL *</label>
                           <input
                             type="url"
-                            value={workerFormData.a2a_discovery_url}
-                            onChange={(e) => setWorkerFormData({ ...workerFormData, a2a_discovery_url: e.target.value })}
+                            value={workerFormData.a2a_catalog_url}
+                            onChange={(e) => setWorkerFormData({ ...workerFormData, a2a_catalog_url: e.target.value })}
                             className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
-                            placeholder="https://.../.well-known/agent.json"
+                            placeholder="https://.../api/fusion-ai/orchestrator/a2a/v1/agents/search"
                             required={isA2AWorkerForm}
                           />
                         </div>
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Default Search Query *</label>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              value={workerFormData.a2a_search_query}
+                              onChange={(e) => setWorkerFormData({ ...workerFormData, a2a_search_query: e.target.value })}
+                              className="min-w-0 flex-1 p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                              placeholder="Helpdesk"
+                              required={isA2AWorkerForm}
+                            />
+                            <button
+                              type="button"
+                              onClick={handlePreviewFusionAgents}
+                              disabled={fusionPreviewLoading || !workerFormData.a2a_catalog_url.trim()}
+                              className="px-3 py-2 rounded bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-sm text-gray-800 dark:text-gray-100 border border-gray-300 dark:border-gray-600 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {fusionPreviewLoading ? 'Searching...' : 'Preview'}
+                            </button>
+                          </div>
+                          <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            This query is sent to the Fusion agent catalog before each delegation.
+                          </p>
+                        </div>
+                        {fusionPreviewAgents.length > 0 && (
+                          <div className="rounded border border-gray-200 dark:border-gray-700 divide-y divide-gray-200 dark:divide-gray-700 overflow-hidden">
+                            {fusionPreviewAgents.map((agent) => (
+                              <div key={`${agent.id}-${agent.card_url}`} className="p-2 bg-gray-50 dark:bg-gray-800">
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{agent.name}</span>
+                                  <span className="text-xs text-gray-500 dark:text-gray-400 shrink-0">{agent.id}</span>
+                                </div>
+                                <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 truncate" title={agent.card_url}>
+                                  {agent.card_url}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         <div>
                           <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Authentication Type</label>
                           <select
@@ -3187,6 +3411,7 @@ export default function SettingsPage() {
                     workers.filter(w => w.id !== worker.id).flatMap(w => w.tools)
                   );
                   const isToolsExpanded = expandedWorkerTools.has(worker.id);
+                  const isExternalA2AWorker = Boolean(worker.a2a_catalog_url || worker.a2a_discovery_url);
 
                   return (
                     <div key={worker.id} className={`bg-white dark:bg-gray-800 rounded-lg shadow transition-opacity ${!worker.is_active ? 'opacity-60' : ''}`}>
@@ -3237,13 +3462,20 @@ export default function SettingsPage() {
                                     <option value="supervisor_task">Delegation: Supervisor-crafted task</option>
                                     <option value="latest_user_message">Delegation: Latest user message</option>
                                   </select>
-                                  {worker.a2a_discovery_url ? (
+                                  {isExternalA2AWorker ? (
                                     <>
                                       <input
                                         type="url"
-                                        defaultValue={worker.a2a_discovery_url || ''}
-                                        placeholder="A2A Discovery URL"
-                                        onBlur={(e) => handleUpdateWorker(worker.id, { a2a_discovery_url: e.target.value.trim() || null } as any)}
+                                        defaultValue={worker.a2a_catalog_url || ''}
+                                        placeholder="Fusion discover/search URL"
+                                        onBlur={(e) => handleUpdateWorker(worker.id, { a2a_catalog_url: e.target.value.trim() || null, a2a_discovery_url: null } as any)}
+                                        className="w-full p-1 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
+                                      />
+                                      <input
+                                        type="text"
+                                        defaultValue={worker.a2a_search_query || ''}
+                                        placeholder="Default search query, e.g. Helpdesk"
+                                        onBlur={(e) => handleUpdateWorker(worker.id, { a2a_search_query: e.target.value.trim() || null } as any)}
                                         className="w-full p-1 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
                                       />
                                       <select
@@ -3356,10 +3588,11 @@ export default function SettingsPage() {
                                   <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{worker.name}</h3>
                                   {worker.description && <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">{worker.description}</p>}
                                   <div className="flex flex-wrap items-center gap-3 mt-1 text-xs text-gray-400 dark:text-gray-500">
-                                    {worker.a2a_discovery_url ? (
+                                    {isExternalA2AWorker ? (
                                       <>
                                         <span className="text-indigo-600 dark:text-indigo-400 font-semibold border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-900/30 px-1.5 py-0.5 rounded">A2A Agent</span>
-                                        <span className="truncate max-w-[250px]" title={worker.a2a_discovery_url}>{worker.a2a_discovery_url}</span>
+                                        <span className="truncate max-w-[250px]" title={worker.a2a_catalog_url || worker.a2a_discovery_url || ''}>{worker.a2a_catalog_url || 'Legacy agent card URL hidden'}</span>
+                                        {worker.a2a_search_query && <span>Query: {worker.a2a_search_query}</span>}
                                         {worker.a2a_auth_type && <span>Auth: {worker.a2a_auth_type}</span>}
                                         <span>Continuation: {worker.a2a_continuation_enabled ? 'On' : 'Off'}</span>
                                         <span>Input: {worker.delegation_input_mode === 'latest_user_message' ? 'Latest User' : 'Supervisor Task'}</span>
@@ -3386,7 +3619,7 @@ export default function SettingsPage() {
                         </div>
 
                         {/* Tool assignment toggle */}
-                        {!worker.a2a_discovery_url && (
+                        {!isExternalA2AWorker && (
                           <>
                             <button
                               type="button"

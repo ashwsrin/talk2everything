@@ -136,15 +136,18 @@ Core variables:
 
 ### 4.2 Compose Overrides
 
-`docker-compose.yml` currently injects important runtime overrides:
+`docker-compose.yml` currently injects important runtime configuration:
 
 - `app`:
-  - `NL2SQL_MCP_URL=http://mcp-nl2sql:8082/sse`
-  - `AGENTIC_MCP_URL=http://mcp-agentic:8081/sse`
   - `ORACLE_WALLET_PATH=/wallet`
   - `ORACLE_NL2SQL_WALLET_PATH=/wallet`
 - `web`:
   - `API_URL=http://app:8000` (internal backend URL)
+
+MCP service endpoints are configured in Settings -> MCP Servers. For Docker
+Compose, the legacy self-hosted services are usually reachable as
+`http://mcp-nl2sql:8082/sse` and `http://mcp-agentic:8081/sse` from the backend
+container.
 
 ### 4.3 Database Mode
 
@@ -331,10 +334,13 @@ This section maps local compose services to typical OKE Kubernetes objects.
 
 Recommended backend env values in OKE:
 
-1. `NL2SQL_MCP_URL=http://mcp-nl2sql:8082/sse`
-2. `AGENTIC_MCP_URL=http://mcp-agentic:8081/sse`
-3. `ORACLE_WALLET_PATH=/wallet`
-4. `ORACLE_NL2SQL_WALLET_PATH=/wallet`
+1. `ORACLE_WALLET_PATH=/wallet`
+2. `ORACLE_NL2SQL_WALLET_PATH=/wallet`
+
+Register MCP services in Settings -> MCP Servers with in-cluster URLs such as
+`http://mcp-nl2sql:8082/sse` and `http://mcp-agentic:8081/sse`. For ADB-hosted
+NL2SQL MCP, register a separate `streamable_http` server with token URL
+username/password auth.
 
 ### 9.2 Config and Secrets Ownership
 

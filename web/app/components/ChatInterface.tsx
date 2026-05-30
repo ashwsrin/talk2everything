@@ -119,7 +119,9 @@ const hasPendingInterruptFrame = (chunk: string) =>
   chunk.includes('"type":"pending_approval"') ||
   chunk.includes('"type": "pending_approval"') ||
   chunk.includes('"type":"pending_clarification"') ||
-  chunk.includes('"type": "pending_clarification"');
+  chunk.includes('"type": "pending_clarification"') ||
+  chunk.includes('"type":"pending_agent_selection"') ||
+  chunk.includes('"type": "pending_agent_selection"');
 
 function StreamingStatusCard({
   streamPhase,
@@ -500,10 +502,24 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     secondaryLabel: string;
   };
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  type PendingAgentSelection = {
+    threadId: string;
+    conversationId: number;
+    workerName: string;
+    query: string;
+    agents: Array<{
+      id: string;
+      name: string;
+      card_url: string;
+      location_type?: string;
+    }>;
+  };
+  const [pendingAgentSelection, setPendingAgentSelection] = useState<PendingAgentSelection | null>(null);
   const [resumeLoading, setResumeLoading] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
   // Ref: conversation that has pending approval (so we don't clear it when parent switches to that conv)
   const pendingApprovalConversationIdRef = useRef<number | null>(null);
+  const pendingAgentSelectionConversationIdRef = useRef<number | null>(null);
   const STREAM_EVENT_PREFIX = '__T2E_EVENT__';
 
   type StreamPhase = 'planning' | 'delegating' | 'running' | 'finalizing';
@@ -848,6 +864,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       const message = messageList[i];
       if (message?.role !== 'user') continue;
       if (String(message?.message_kind || '').trim() === 'clarification_response') continue;
+      if (String(message?.message_kind || '').trim() === 'agent_selection_response') continue;
       const content = typeof message?.content === 'string' ? message.content.trim() : '';
       if (content) return content;
     }
@@ -975,6 +992,27 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     });
   }, []);
 
+  const applyPendingAgentSelectionFromControl = useCallback((payload: any, threadId: string, conversationIdValue: number) => {
+    const agents = Array.isArray(payload?.agents)
+      ? payload.agents
+        .map((agent: any) => ({
+          id: String(agent?.id || '').trim(),
+          name: String(agent?.name || agent?.id || 'Fusion Agent').trim(),
+          card_url: String(agent?.card_url || '').trim(),
+          location_type: typeof agent?.location_type === 'string' ? agent.location_type : undefined,
+        }))
+        .filter((agent: any) => agent.card_url)
+      : [];
+    pendingAgentSelectionConversationIdRef.current = conversationIdValue;
+    setPendingAgentSelection({
+      threadId,
+      conversationId: conversationIdValue,
+      workerName: String(payload?.worker_name || 'Fusion Agents'),
+      query: String(payload?.query || '').trim(),
+      agents,
+    });
+  }, []);
+
   const applyPendingClarificationToMessage = useCallback((
     messageId: string,
     payload: any,
@@ -1012,7 +1050,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     if (!line.includes('"type":"pending_approval"') &&
       !line.includes('"type": "pending_approval"') &&
       !line.includes('"type":"pending_clarification"') &&
-      !line.includes('"type": "pending_clarification"')) {
+      !line.includes('"type": "pending_clarification"') &&
+      !line.includes('"type":"pending_agent_selection"') &&
+      !line.includes('"type": "pending_agent_selection"')) {
       return false;
     }
     try {
@@ -1029,6 +1069,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         applyPendingApprovalFromControl(o.payload ?? {}, threadId, pendingConvId);
         return true;
       }
+      if (o?.type === 'pending_agent_selection') {
+        applyPendingAgentSelectionFromControl(o.payload ?? {}, threadId, pendingConvId);
+        return true;
+      }
       if (o?.type === 'pending_clarification' && options?.assistantMessageId) {
         applyPendingClarificationToMessage(options.assistantMessageId, o.payload ?? {}, threadId);
         return true;
@@ -1037,7 +1081,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       return false;
     }
     return false;
-  }, [applyPendingApprovalFromControl, applyPendingClarificationToMessage]);
+  }, [applyPendingAgentSelectionFromControl, applyPendingApprovalFromControl, applyPendingClarificationToMessage]);
 
   const resumeConversation = useCallback(async ({
     conversationId: resumeConversationId,
@@ -1116,6 +1160,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       let assistantMessage = '';
       let streamBuffer = '';
       let sawNestedPendingApproval = false;
+      let sawNestedPendingAgentSelection = false;
 
       while (reader) {
         const { done, value } = await reader.read();
@@ -1152,13 +1197,16 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             assistantMessageId: resumedAssistantMessageId,
             conversationId: resumeConversationId,
           });
-          if (handledPending) {
-            if (line.includes('pending_approval')) {
-              sawNestedPendingApproval = true;
-              if (!assistantMessage.trim()) {
-                assistantMessage = 'Awaiting your approval for the suggested action below.';
-              }
-            } else if (line.includes('pending_clarification')) {
+            if (handledPending) {
+              if (line.includes('pending_approval')) {
+                sawNestedPendingApproval = true;
+                if (!assistantMessage.trim()) {
+                  assistantMessage = 'Awaiting your approval for the suggested action below.';
+                }
+              } else if (line.includes('pending_agent_selection')) {
+                sawNestedPendingAgentSelection = true;
+                assistantMessage = 'I found more than one Fusion agent that can handle this. Choose one to continue.';
+              } else if (line.includes('pending_clarification')) {
               try {
                 const pendingEvent = JSON.parse(line);
                 const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
@@ -1181,7 +1229,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           assistantMessageId: resumedAssistantMessageId,
           conversationId: resumeConversationId,
         });
-        if (handledPending && streamBuffer.includes('pending_clarification')) {
+        if (handledPending && streamBuffer.includes('pending_agent_selection')) {
+          sawNestedPendingAgentSelection = true;
+          assistantMessage = 'I found more than one Fusion agent that can handle this. Choose one to continue.';
+          setAssistantMessageContent(resumedAssistantMessageId, assistantMessage, { is_pending: false });
+        } else if (handledPending && streamBuffer.includes('pending_clarification')) {
           try {
             const pendingEvent = JSON.parse(streamBuffer.trim());
             const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
@@ -1199,6 +1251,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       if (!sawNestedPendingApproval) {
         setPendingApproval(null);
         pendingApprovalConversationIdRef.current = null;
+      }
+      if (!sawNestedPendingAgentSelection) {
+        setPendingAgentSelection(null);
+        pendingAgentSelectionConversationIdRef.current = null;
       }
       await loadMessagesRef.current?.(resumeConversationId, { suppressError: true });
     } catch (e) {
@@ -1733,6 +1789,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setAttachments([]);
       setPendingApproval(null);
       pendingApprovalConversationIdRef.current = null;
+      setPendingAgentSelection(null);
+      pendingAgentSelectionConversationIdRef.current = null;
       setExecutionDetailsMessageId(null);
       clearAGUIState();
     }
@@ -1761,6 +1819,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setAttachments([]);
       setPendingApproval(null);
       pendingApprovalConversationIdRef.current = null;
+      setPendingAgentSelection(null);
+      pendingAgentSelectionConversationIdRef.current = null;
       setExecutionDetailsMessageId(null); // Close execution details modal
       clearAGUIState();
       return;
@@ -1773,9 +1833,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setCurrentConversationId(conversationId);
       clearAGUIState();
       const switchingToConvWithPending = pendingApprovalConversationIdRef.current != null && pendingApprovalConversationIdRef.current === conversationId;
+      const switchingToConvWithPendingAgentSelection = pendingAgentSelectionConversationIdRef.current != null && pendingAgentSelectionConversationIdRef.current === conversationId;
       if (!switchingToConvWithPending) {
         setPendingApproval(null);
         pendingApprovalConversationIdRef.current = null;
+      }
+      if (!switchingToConvWithPendingAgentSelection) {
+        setPendingAgentSelection(null);
+        pendingAgentSelectionConversationIdRef.current = null;
       }
       loadMessages(conversationId, { signal });
     } else if (conversationId === currentConversationId && conversationId !== null && messages.length === 0 && !isSendingMessage.current) {
@@ -2235,6 +2300,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               didSetPendingInterrupt = true;
               if (line.includes('pending_approval') && !assistantMessage.trim()) {
                 assistantMessage = 'Awaiting your approval for the suggested action below.';
+              } else if (line.includes('pending_agent_selection')) {
+                assistantMessage = 'I found more than one Fusion agent that can handle this. Choose one to continue.';
               } else if (line.includes('pending_clarification')) {
                 try {
                   const pendingEvent = JSON.parse(line);
@@ -2260,7 +2327,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           } catch { }
         } else if (handlePendingControlLine(streamBuffer.trim(), { assistantMessageId, conversationId: convId })) {
           didSetPendingInterrupt = true;
-          if (streamBuffer.includes('pending_clarification')) {
+          if (streamBuffer.includes('pending_agent_selection')) {
+            assistantMessage = 'I found more than one Fusion agent that can handle this. Choose one to continue.';
+            applyAssistantText(assistantMessage);
+          } else if (streamBuffer.includes('pending_clarification')) {
             try {
               const pendingEvent = JSON.parse(streamBuffer.trim());
               const pendingQuestion = String(pendingEvent?.payload?.question || '').trim();
@@ -2572,7 +2642,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     let lastUserQuestion = '';
     for (const message of messages) {
       const isClarificationResponse = String((message as any)?.message_kind || '').trim() === 'clarification_response';
-      if (message?.role === 'user' && !isClarificationResponse && typeof message?.content === 'string' && message.content.trim()) {
+      const isAgentSelectionResponse = String((message as any)?.message_kind || '').trim() === 'agent_selection_response';
+      if (message?.role === 'user' && !isClarificationResponse && !isAgentSelectionResponse && typeof message?.content === 'string' && message.content.trim()) {
         lastUserQuestion = message.content.trim();
       }
       map.set(String(message?.id ?? ''), lastUserQuestion);
@@ -2590,7 +2661,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
     for (const message of messages) {
       const isClarificationResponse = String((message as any)?.message_kind || '').trim() === 'clarification_response';
-      if (message?.role === 'user' && !isClarificationResponse && typeof message?.content === 'string' && message.content.trim()) {
+      const isAgentSelectionResponse = String((message as any)?.message_kind || '').trim() === 'agent_selection_response';
+      if (message?.role === 'user' && !isClarificationResponse && !isAgentSelectionResponse && typeof message?.content === 'string' && message.content.trim()) {
         lastUserQuestion = message.content.trim();
       }
       if (
@@ -3177,6 +3249,65 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 >
                   {resumeLoading ? '…' : pendingApproval.secondaryLabel}
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {pendingAgentSelection && (pendingAgentSelection.conversationId === currentConversationId || pendingAgentSelection.conversationId === conversationId) && (
+          <div className="flex justify-start mt-2">
+            <div className="rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-gray-900 shadow-sm px-4 py-4 max-w-[85%] w-full">
+              <div className="flex items-start justify-between gap-3 mb-3">
+                <div>
+                  <p className="text-sm font-semibold text-gray-900 dark:text-gray-100">Choose Fusion agent</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                    {pendingAgentSelection.query ? `Search: ${pendingAgentSelection.query}` : pendingAgentSelection.workerName}
+                  </p>
+                </div>
+                <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-200 border border-indigo-100 dark:border-indigo-800">
+                  {pendingAgentSelection.agents.length} matches
+                </span>
+              </div>
+              <div className="space-y-2">
+                {pendingAgentSelection.agents.map((agent) => (
+                  <button
+                    key={`${agent.id}-${agent.card_url}`}
+                    type="button"
+                    disabled={resumeLoading}
+                    onClick={async () => {
+                      if (!pendingAgentSelection) return;
+                      const optimisticLabel = agent.name || agent.id || 'Fusion Agent';
+                      setPendingAgentSelection(null);
+                      pendingAgentSelectionConversationIdRef.current = null;
+                      await resumeConversation({
+                        conversationId: pendingAgentSelection.conversationId,
+                        threadId: pendingAgentSelection.threadId,
+                        resumePayload: {
+                          agent_selection: {
+                            id: agent.id,
+                            name: agent.name,
+                            card_url: agent.card_url,
+                          },
+                        },
+                        optimisticUserMessage: {
+                          id: `agent-selection-${Date.now()}`,
+                          role: 'user',
+                          content: `Selected Fusion agent: ${optimisticLabel}`,
+                          createdAt: new Date(),
+                          message_kind: 'agent_selection_response',
+                        },
+                      });
+                    }}
+                    className="w-full text-left rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 hover:bg-indigo-50 dark:bg-gray-800 dark:hover:bg-indigo-950/40 px-3 py-2 disabled:opacity-50 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-sm font-medium text-gray-900 dark:text-gray-100 truncate">{agent.name}</span>
+                      <span className="text-xs text-gray-500 dark:text-gray-400 shrink-0">{agent.id}</span>
+                    </div>
+                    <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 truncate" title={agent.card_url}>
+                      {agent.card_url}
+                    </div>
+                  </button>
+                ))}
               </div>
             </div>
           </div>

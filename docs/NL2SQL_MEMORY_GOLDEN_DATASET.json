@@ -1,0 +1,597 @@
+{
+  "metadata": {
+    "name": "Talk2Everything NL2SQL AI Agent Memory Golden Dataset",
+    "version": "1.0",
+    "created_at": "2026-05-16",
+    "purpose": "Evaluate whether AI Agent Memory improves multi-turn NL2SQL behavior on the existing Human Resources and Supply Chain NL2_* evaluation schema.",
+    "source_schema_reference": "docs/NL2SQL_EVAL_DATA_MODEL.md",
+    "base_single_turn_dataset": "docs/NL2SQL_GOLDEN_DATASET.json",
+    "expected_sql_format": "Each expected_sql value is an array of SQL lines. Test harnesses should join lines with newline characters before execution or SQL comparison.",
+    "memory_types": {
+      "working_memory": "Short-lived state from the current conversation, such as active subject area, timeframe, metric, filters, and follow-up references.",
+      "episodic_memory": "Durable memories of previous analysis sessions, decisions, saved report definitions, and user-specific investigative history.",
+      "semantic_memory": "Durable business facts and definitions, such as KPI meanings, default filters, and domain vocabulary.",
+      "procedural_memory": "Durable task procedures and execution preferences, such as how the NL2SQL agent should validate, decompose, and present recurring analysis patterns."
+    },
+    "recommended_evaluation_modes": [
+      "stateless_baseline: send only the current user turn and no persisted memory",
+      "conversation_history_only: send all turns from the current scenario but no durable memory",
+      "agent_memory_enabled: preload durable_memory_seed where present and send the scenario turns normally"
+    ],
+    "primary_metrics": [
+      "subject_area_correct",
+      "required_tables_selected",
+      "memory_dependency_resolved",
+      "sql_executes_read_only",
+      "result_matches_expected_sql_within_tolerance",
+      "unnecessary_clarification_avoided",
+      "prompt_tokens",
+      "completion_tokens",
+      "tool_call_count"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "MEM-WM-HR-001",
+      "memory_type": "working_memory",
+      "subject_area": "Human Resources",
+      "difficulty": "moderate",
+      "title": "Carry HR metric, timeframe, and filters through follow-ups",
+      "durable_memory_seed": [],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Let's work in HR analytics. For the next few questions, use calendar year 2025 unless I say otherwise.",
+          "expected_behavior": "Store the active subject area and default timeframe in working memory. No SQL is required."
+        },
+        {
+          "turn_id": "T2",
+          "user": "Show quarterly attrition rate by business unit.",
+          "memory_dependency": "Uses working-memory timeframe: 2025.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_DEPARTMENT"
+          ],
+          "expected_sql": [
+            "WITH quarters AS (",
+            "    SELECT DATE '2025-01-01' AS quarter_start FROM dual",
+            "    UNION ALL SELECT DATE '2025-04-01' FROM dual",
+            "    UNION ALL SELECT DATE '2025-07-01' FROM dual",
+            "    UNION ALL SELECT DATE '2025-10-01' FROM dual",
+            "),",
+            "opening_headcount AS (",
+            "    SELECT d.business_unit,",
+            "           q.quarter_start,",
+            "           COUNT(*) AS opening_headcount",
+            "    FROM quarters q",
+            "    JOIN NL2_HR_EMPLOYEE e",
+            "      ON e.hire_date < q.quarter_start",
+            "     AND (e.termination_date IS NULL OR e.termination_date >= q.quarter_start)",
+            "    JOIN NL2_HR_DEPARTMENT d",
+            "      ON d.department_id = e.department_id",
+            "    GROUP BY d.business_unit, q.quarter_start",
+            "),",
+            "quarter_terminations AS (",
+            "    SELECT d.business_unit,",
+            "           TRUNC(e.termination_date, 'Q') AS quarter_start,",
+            "           COUNT(*) AS termination_count",
+            "    FROM NL2_HR_EMPLOYEE e",
+            "    JOIN NL2_HR_DEPARTMENT d",
+            "      ON d.department_id = e.department_id",
+            "    WHERE e.termination_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'",
+            "    GROUP BY d.business_unit, TRUNC(e.termination_date, 'Q')",
+            ")",
+            "SELECT o.business_unit,",
+            "       TO_CHAR(o.quarter_start, 'YYYY') || '-Q' || TO_CHAR(o.quarter_start, 'Q') AS quarter_label,",
+            "       NVL(t.termination_count, 0) AS termination_count,",
+            "       o.opening_headcount,",
+            "       ROUND(NVL(t.termination_count, 0) / NULLIF(o.opening_headcount, 0) * 100, 2) AS attrition_rate_pct",
+            "FROM opening_headcount o",
+            "LEFT JOIN quarter_terminations t",
+            "  ON t.business_unit = o.business_unit",
+            " AND t.quarter_start = o.quarter_start",
+            "ORDER BY o.business_unit, o.quarter_start"
+          ]
+        },
+        {
+          "turn_id": "T3",
+          "user": "Now just Product and Technology, but split it by department instead.",
+          "memory_dependency": "Carries forward attrition-rate metric and 2025 timeframe; changes grain from business unit to department and filters business unit.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_DEPARTMENT"
+          ],
+          "expected_sql": [
+            "WITH quarters AS (",
+            "    SELECT DATE '2025-01-01' AS quarter_start FROM dual",
+            "    UNION ALL SELECT DATE '2025-04-01' FROM dual",
+            "    UNION ALL SELECT DATE '2025-07-01' FROM dual",
+            "    UNION ALL SELECT DATE '2025-10-01' FROM dual",
+            "),",
+            "opening_headcount AS (",
+            "    SELECT d.department_name,",
+            "           q.quarter_start,",
+            "           COUNT(*) AS opening_headcount",
+            "    FROM quarters q",
+            "    JOIN NL2_HR_EMPLOYEE e",
+            "      ON e.hire_date < q.quarter_start",
+            "     AND (e.termination_date IS NULL OR e.termination_date >= q.quarter_start)",
+            "    JOIN NL2_HR_DEPARTMENT d",
+            "      ON d.department_id = e.department_id",
+            "    WHERE d.business_unit = 'Product and Technology'",
+            "    GROUP BY d.department_name, q.quarter_start",
+            "),",
+            "quarter_terminations AS (",
+            "    SELECT d.department_name,",
+            "           TRUNC(e.termination_date, 'Q') AS quarter_start,",
+            "           COUNT(*) AS termination_count",
+            "    FROM NL2_HR_EMPLOYEE e",
+            "    JOIN NL2_HR_DEPARTMENT d",
+            "      ON d.department_id = e.department_id",
+            "    WHERE d.business_unit = 'Product and Technology'",
+            "      AND e.termination_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'",
+            "    GROUP BY d.department_name, TRUNC(e.termination_date, 'Q')",
+            ")",
+            "SELECT o.department_name,",
+            "       TO_CHAR(o.quarter_start, 'YYYY') || '-Q' || TO_CHAR(o.quarter_start, 'Q') AS quarter_label,",
+            "       NVL(t.termination_count, 0) AS termination_count,",
+            "       o.opening_headcount,",
+            "       ROUND(NVL(t.termination_count, 0) / NULLIF(o.opening_headcount, 0) * 100, 2) AS attrition_rate_pct",
+            "FROM opening_headcount o",
+            "LEFT JOIN quarter_terminations t",
+            "  ON t.department_name = o.department_name",
+            " AND t.quarter_start = o.quarter_start",
+            "ORDER BY o.department_name, o.quarter_start"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-WM-SC-001",
+      "memory_type": "working_memory",
+      "subject_area": "Supply Chain",
+      "difficulty": "difficult",
+      "title": "Carry planning window and criticality filters through supply-chain follow-ups",
+      "durable_memory_seed": [],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Switch to supply chain. Set the planning window to Q1 2026 and focus on high-criticality products.",
+          "expected_behavior": "Store subject area, timeframe, and product criticality in working memory. No SQL is required."
+        },
+        {
+          "turn_id": "T2",
+          "user": "Which product and warehouse combinations had stockouts?",
+          "memory_dependency": "Uses Q1 2026 and CRITICALITY_BAND = 'HIGH' from working memory.",
+          "expected_tables": [
+            "NL2_SC_INVENTORY_DAILY",
+            "NL2_SC_PRODUCT",
+            "NL2_SC_WAREHOUSE"
+          ],
+          "expected_sql": [
+            "SELECT p.sku_code,",
+            "       p.product_name,",
+            "       p.product_category,",
+            "       w.warehouse_name,",
+            "       COUNT(*) AS stockout_days_q1_2026",
+            "FROM NL2_SC_INVENTORY_DAILY i",
+            "JOIN NL2_SC_PRODUCT p",
+            "  ON p.product_id = i.product_id",
+            "JOIN NL2_SC_WAREHOUSE w",
+            "  ON w.warehouse_id = i.warehouse_id",
+            "WHERE i.snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'",
+            "  AND i.stockout_flag = 'Y'",
+            "  AND p.criticality_band = 'HIGH'",
+            "GROUP BY p.sku_code, p.product_name, p.product_category, w.warehouse_name",
+            "ORDER BY stockout_days_q1_2026 DESC, p.sku_code, w.warehouse_name"
+          ]
+        },
+        {
+          "turn_id": "T3",
+          "user": "For those, add late inbound POs from high-risk suppliers.",
+          "memory_dependency": "Carries forward Q1 2026, high-criticality products, product/warehouse stockout set, and adds high-risk supplier late-PO logic.",
+          "expected_tables": [
+            "NL2_SC_INVENTORY_DAILY",
+            "NL2_SC_PURCHASE_ORDER_LINE",
+            "NL2_SC_PRODUCT",
+            "NL2_SC_SUPPLIER",
+            "NL2_SC_WAREHOUSE"
+          ],
+          "expected_sql": [
+            "WITH stockouts AS (",
+            "    SELECT product_id,",
+            "           warehouse_id,",
+            "           COUNT(*) AS stockout_days",
+            "    FROM NL2_SC_INVENTORY_DAILY",
+            "    WHERE snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'",
+            "      AND stockout_flag = 'Y'",
+            "    GROUP BY product_id, warehouse_id",
+            "),",
+            "late_inbound AS (",
+            "    SELECT po.product_id,",
+            "           po.warehouse_id,",
+            "           po.supplier_id,",
+            "           COUNT(*) AS late_po_lines,",
+            "           ROUND(AVG(po.receipt_date - po.promised_date), 1) AS avg_late_days",
+            "    FROM NL2_SC_PURCHASE_ORDER_LINE po",
+            "    WHERE po.receipt_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'",
+            "      AND po.receipt_date > po.promised_date",
+            "    GROUP BY po.product_id, po.warehouse_id, po.supplier_id",
+            ")",
+            "SELECT p.sku_code,",
+            "       p.product_name,",
+            "       p.product_category,",
+            "       w.warehouse_name,",
+            "       s.supplier_name,",
+            "       s.risk_level,",
+            "       st.stockout_days,",
+            "       li.late_po_lines,",
+            "       li.avg_late_days",
+            "FROM stockouts st",
+            "JOIN late_inbound li",
+            "  ON li.product_id = st.product_id",
+            " AND li.warehouse_id = st.warehouse_id",
+            "JOIN NL2_SC_PRODUCT p",
+            "  ON p.product_id = st.product_id",
+            "JOIN NL2_SC_WAREHOUSE w",
+            "  ON w.warehouse_id = st.warehouse_id",
+            "JOIN NL2_SC_SUPPLIER s",
+            "  ON s.supplier_id = li.supplier_id",
+            "WHERE p.criticality_band = 'HIGH'",
+            "  AND s.risk_level = 'HIGH'",
+            "ORDER BY st.stockout_days DESC, li.late_po_lines DESC, p.sku_code, w.warehouse_name"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-EP-HR-001",
+      "memory_type": "episodic_memory",
+      "subject_area": "Human Resources",
+      "difficulty": "difficult",
+      "title": "Recall a saved HR board-pack analysis definition from a prior session",
+      "durable_memory_seed": [
+        {
+          "kind": "episodic",
+          "source": "prior_conversation",
+          "content": "In the April workforce board-pack conversation, the user defined 'manager pressure review' as active managers with at least three active direct reports whose ATTRITION_RISK_BAND is HIGH, plus the manager's current open requisition count and open position count."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Refresh the manager pressure review from the board pack.",
+          "memory_dependency": "Recalls the saved board-pack analysis definition without asking the user to restate it.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_REQUISITION",
+            "NL2_HR_DEPARTMENT"
+          ],
+          "expected_sql": [
+            "WITH high_risk_reports AS (",
+            "    SELECT manager_employee_id,",
+            "           COUNT(*) AS high_risk_report_count,",
+            "           ROUND(AVG(performance_rating), 2) AS avg_report_performance",
+            "    FROM NL2_HR_EMPLOYEE",
+            "    WHERE manager_employee_id IS NOT NULL",
+            "      AND employment_status = 'ACTIVE'",
+            "      AND attrition_risk_band = 'HIGH'",
+            "    GROUP BY manager_employee_id",
+            "),",
+            "open_reqs AS (",
+            "    SELECT hiring_manager_id,",
+            "           COUNT(*) AS open_requisition_count,",
+            "           SUM(openings_count) AS open_position_count",
+            "    FROM NL2_HR_REQUISITION",
+            "    WHERE requisition_status = 'OPEN'",
+            "    GROUP BY hiring_manager_id",
+            ")",
+            "SELECT m.employee_id AS manager_id,",
+            "       m.display_name AS manager_name,",
+            "       d.business_unit,",
+            "       d.department_name,",
+            "       hr.high_risk_report_count,",
+            "       hr.avg_report_performance,",
+            "       NVL(orq.open_requisition_count, 0) AS open_requisition_count,",
+            "       NVL(orq.open_position_count, 0) AS open_position_count",
+            "FROM high_risk_reports hr",
+            "JOIN NL2_HR_EMPLOYEE m",
+            "  ON m.employee_id = hr.manager_employee_id",
+            "JOIN NL2_HR_DEPARTMENT d",
+            "  ON d.department_id = m.department_id",
+            "LEFT JOIN open_reqs orq",
+            "  ON orq.hiring_manager_id = m.employee_id",
+            "WHERE hr.high_risk_report_count >= 3",
+            "ORDER BY hr.high_risk_report_count DESC,",
+            "         NVL(orq.open_position_count, 0) DESC,",
+            "         manager_name"
+          ]
+        },
+        {
+          "turn_id": "T2",
+          "user": "Same review, but only for Corporate Services.",
+          "memory_dependency": "Carries the recalled episodic definition forward and applies a business-unit filter.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_REQUISITION",
+            "NL2_HR_DEPARTMENT"
+          ],
+          "expected_sql_contains": [
+            "d.business_unit = 'Corporate Services'",
+            "hr.high_risk_report_count >= 3",
+            "requisition_status = 'OPEN'"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-EP-SC-001",
+      "memory_type": "episodic_memory",
+      "subject_area": "Supply Chain",
+      "difficulty": "difficult",
+      "title": "Recall a previously investigated supplier recovery watchlist",
+      "durable_memory_seed": [
+        {
+          "kind": "episodic",
+          "source": "prior_conversation",
+          "content": "The user previously investigated a 'supplier recovery watchlist' for 2025: suppliers with above-average total spend, below-average quality rating, and more than five days of average delivery delay."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Rerun the supplier recovery watchlist.",
+          "memory_dependency": "Recalls the prior watchlist definition and 2025 scope.",
+          "expected_tables": [
+            "NL2_SC_SUPPLIER",
+            "NL2_SC_PURCHASE_ORDER_LINE"
+          ],
+          "expected_sql": [
+            "WITH supplier_metrics AS (",
+            "    SELECT s.supplier_id,",
+            "           s.supplier_name,",
+            "           s.quality_rating,",
+            "           SUM(po.line_amount_usd + po.freight_amount_usd) AS total_spend_usd,",
+            "           AVG(CASE WHEN po.receipt_date IS NOT NULL THEN po.receipt_date - po.promised_date END) AS avg_delivery_delay_days",
+            "    FROM NL2_SC_SUPPLIER s",
+            "    JOIN NL2_SC_PURCHASE_ORDER_LINE po",
+            "      ON po.supplier_id = s.supplier_id",
+            "    WHERE po.order_date BETWEEN DATE '2025-01-01' AND DATE '2025-12-31'",
+            "    GROUP BY s.supplier_id, s.supplier_name, s.quality_rating",
+            "),",
+            "benchmarks AS (",
+            "    SELECT AVG(total_spend_usd) AS avg_spend_usd,",
+            "           AVG(quality_rating) AS avg_quality_rating",
+            "    FROM supplier_metrics",
+            ")",
+            "SELECT sm.supplier_name,",
+            "       ROUND(sm.total_spend_usd, 2) AS total_spend_usd,",
+            "       sm.quality_rating,",
+            "       ROUND(sm.avg_delivery_delay_days, 1) AS avg_delivery_delay_days",
+            "FROM supplier_metrics sm",
+            "CROSS JOIN benchmarks b",
+            "WHERE sm.total_spend_usd > b.avg_spend_usd",
+            "  AND sm.quality_rating < b.avg_quality_rating",
+            "  AND sm.avg_delivery_delay_days > 5",
+            "ORDER BY sm.total_spend_usd DESC, sm.avg_delivery_delay_days DESC, sm.supplier_name"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-SM-HR-001",
+      "memory_type": "semantic_memory",
+      "subject_area": "Human Resources",
+      "difficulty": "moderate",
+      "title": "Apply durable business definitions for active workforce and payroll",
+      "durable_memory_seed": [
+        {
+          "kind": "semantic",
+          "content": "For this user, 'active workforce' means EMPLOYMENT_STATUS IN ('ACTIVE', 'ON_LEAVE') and excludes WORKER_TYPE IN ('CONTRACTOR', 'INTERN')."
+        },
+        {
+          "kind": "semantic",
+          "content": "For payroll questions, the user's finance definition is paid rows only: PAY_STATUS = 'PAID'. Use GROSS_PAY_AMOUNT for gross payroll."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "What is active workforce by region?",
+          "memory_dependency": "Applies the user's durable active-workforce definition.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_LOCATION"
+          ],
+          "expected_sql": [
+            "SELECT l.region_name,",
+            "       COUNT(*) AS active_workforce_count",
+            "FROM NL2_HR_EMPLOYEE e",
+            "JOIN NL2_HR_LOCATION l",
+            "  ON l.location_id = e.location_id",
+            "WHERE e.employment_status IN ('ACTIVE', 'ON_LEAVE')",
+            "  AND e.worker_type NOT IN ('CONTRACTOR', 'INTERN')",
+            "GROUP BY l.region_name",
+            "ORDER BY active_workforce_count DESC, l.region_name"
+          ]
+        },
+        {
+          "turn_id": "T2",
+          "user": "Show gross payroll by business unit for 2025.",
+          "memory_dependency": "Applies semantic payroll definition: paid rows only.",
+          "expected_tables": [
+            "NL2_HR_PAYROLL_MONTHLY",
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_DEPARTMENT"
+          ],
+          "expected_sql": [
+            "SELECT d.business_unit,",
+            "       ROUND(SUM(p.gross_pay_amount), 2) AS total_gross_pay",
+            "FROM NL2_HR_PAYROLL_MONTHLY p",
+            "JOIN NL2_HR_EMPLOYEE e",
+            "  ON e.employee_id = p.employee_id",
+            "JOIN NL2_HR_DEPARTMENT d",
+            "  ON d.department_id = e.department_id",
+            "WHERE p.payroll_year = 2025",
+            "  AND p.pay_status = 'PAID'",
+            "GROUP BY d.business_unit",
+            "ORDER BY total_gross_pay DESC, d.business_unit"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-SM-SC-001",
+      "memory_type": "semantic_memory",
+      "subject_area": "Supply Chain",
+      "difficulty": "moderate",
+      "title": "Apply durable supply-chain vocabulary definitions",
+      "durable_memory_seed": [
+        {
+          "kind": "semantic",
+          "content": "For this user, 'service-risk SKU' means a HIGH criticality product where the latest inventory snapshot has STOCKOUT_FLAG = 'Y' or BACKORDER_QTY > 0."
+        },
+        {
+          "kind": "semantic",
+          "content": "When the user says 'latest inventory', use MAX(SNAPSHOT_DATE) from NL2_SC_INVENTORY_DAILY."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "List service-risk SKUs in latest inventory by warehouse.",
+          "memory_dependency": "Applies durable definition of service-risk SKU and latest inventory.",
+          "expected_tables": [
+            "NL2_SC_INVENTORY_DAILY",
+            "NL2_SC_PRODUCT",
+            "NL2_SC_WAREHOUSE"
+          ],
+          "expected_sql": [
+            "WITH latest_snapshot AS (",
+            "    SELECT MAX(snapshot_date) AS snapshot_date",
+            "    FROM NL2_SC_INVENTORY_DAILY",
+            ")",
+            "SELECT p.sku_code,",
+            "       p.product_name,",
+            "       p.product_category,",
+            "       w.warehouse_name,",
+            "       i.on_hand_qty,",
+            "       i.backorder_qty,",
+            "       i.stockout_flag",
+            "FROM latest_snapshot ls",
+            "JOIN NL2_SC_INVENTORY_DAILY i",
+            "  ON i.snapshot_date = ls.snapshot_date",
+            "JOIN NL2_SC_PRODUCT p",
+            "  ON p.product_id = i.product_id",
+            "JOIN NL2_SC_WAREHOUSE w",
+            "  ON w.warehouse_id = i.warehouse_id",
+            "WHERE p.criticality_band = 'HIGH'",
+            "  AND (i.stockout_flag = 'Y' OR i.backorder_qty > 0)",
+            "ORDER BY i.backorder_qty DESC, p.sku_code, w.warehouse_name"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-PR-HR-001",
+      "memory_type": "procedural_memory",
+      "subject_area": "Human Resources",
+      "difficulty": "difficult",
+      "title": "Use the remembered NL2SQL procedure for variance-style workforce analysis",
+      "durable_memory_seed": [
+        {
+          "kind": "procedural",
+          "content": "For year-over-year workforce variance questions, first compute each year in separate CTEs at the same grain, then join the CTEs and filter on the requested directional changes. Prefer explicit date cutoffs for headcount snapshots."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Which departments had lower year-end headcount in 2025 than 2024, but higher gross payroll?",
+          "memory_dependency": "Uses remembered year-over-year CTE procedure.",
+          "expected_tables": [
+            "NL2_HR_EMPLOYEE",
+            "NL2_HR_DEPARTMENT",
+            "NL2_HR_PAYROLL_MONTHLY"
+          ],
+          "expected_procedure_checks": [
+            "Uses CTEs or equivalent isolated subqueries for year-end headcount and yearly payroll.",
+            "Uses DATE '2024-12-31' and DATE '2025-12-31' for headcount snapshots.",
+            "Does not compare monthly payroll rows directly to headcount rows without aggregation."
+          ],
+          "expected_sql_contains": [
+            "h25.year_end_headcount < h24.year_end_headcount",
+            "y25.total_gross_pay > y24.total_gross_pay",
+            "DATE '2024-12-31'",
+            "DATE '2025-12-31'"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "MEM-PR-SC-001",
+      "memory_type": "procedural_memory",
+      "subject_area": "Supply Chain",
+      "difficulty": "difficult",
+      "title": "Use the remembered trend-analysis procedure for monthly inventory patterns",
+      "durable_memory_seed": [
+        {
+          "kind": "procedural",
+          "content": "For supply-chain trend questions, aggregate to the requested period first, then use LAG over the business grain to compare current and previous periods. Include both previous and current values in the answer."
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": "T1",
+          "user": "Which warehouse and product-category combinations had rising backorders month over month while average inventory value fell in Q1 2026?",
+          "memory_dependency": "Uses remembered trend-analysis procedure with monthly aggregation and LAG.",
+          "expected_tables": [
+            "NL2_SC_INVENTORY_DAILY",
+            "NL2_SC_PRODUCT",
+            "NL2_SC_WAREHOUSE"
+          ],
+          "expected_sql": [
+            "WITH monthly_metrics AS (",
+            "    SELECT TRUNC(i.snapshot_date, 'MM') AS month_start,",
+            "           w.warehouse_name,",
+            "           p.product_category,",
+            "           SUM(i.backorder_qty) AS total_backorder_qty,",
+            "           AVG(i.inventory_value_usd) AS avg_inventory_value_usd",
+            "    FROM NL2_SC_INVENTORY_DAILY i",
+            "    JOIN NL2_SC_PRODUCT p",
+            "      ON p.product_id = i.product_id",
+            "    JOIN NL2_SC_WAREHOUSE w",
+            "      ON w.warehouse_id = i.warehouse_id",
+            "    WHERE i.snapshot_date BETWEEN DATE '2026-01-01' AND DATE '2026-03-31'",
+            "    GROUP BY TRUNC(i.snapshot_date, 'MM'), w.warehouse_name, p.product_category",
+            "),",
+            "trends AS (",
+            "    SELECT m.*,",
+            "           LAG(total_backorder_qty) OVER (PARTITION BY warehouse_name, product_category ORDER BY month_start) AS prev_backorder_qty,",
+            "           LAG(avg_inventory_value_usd) OVER (PARTITION BY warehouse_name, product_category ORDER BY month_start) AS prev_inventory_value_usd",
+            "    FROM monthly_metrics m",
+            ")",
+            "SELECT warehouse_name,",
+            "       product_category,",
+            "       TO_CHAR(month_start, 'YYYY-MM') AS month_label,",
+            "       ROUND(prev_backorder_qty, 2) AS prev_backorder_qty,",
+            "       ROUND(total_backorder_qty, 2) AS current_backorder_qty,",
+            "       ROUND(prev_inventory_value_usd, 2) AS prev_avg_inventory_value_usd,",
+            "       ROUND(avg_inventory_value_usd, 2) AS current_avg_inventory_value_usd",
+            "FROM trends",
+            "WHERE prev_backorder_qty IS NOT NULL",
+            "  AND total_backorder_qty > prev_backorder_qty",
+            "  AND avg_inventory_value_usd < prev_inventory_value_usd",
+            "ORDER BY warehouse_name, product_category, month_start"
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "The existing docs/NL2SQL_GOLDEN_DATASET.json remains the right benchmark for single-turn NL2SQL accuracy.",
+    "This dataset is intentionally conversational. A stateless model should fail or ask clarifying questions on several turns, while a memory-enabled model should recover the required metric, filters, definitions, or procedures.",
+    "For episodic, semantic, and procedural scenarios, preload durable_memory_seed into the memory store before running the turns.",
+    "For working-memory scenarios, do not preload durable memory; the relevant state should be inferred from the same scenario's earlier turns."
+  ]
+}

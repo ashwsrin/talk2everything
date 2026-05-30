@@ -144,8 +144,137 @@ _OAUTH2_CACHE_LOCK: asyncio.Lock = asyncio.Lock()
 _OAUTH2_DEFAULT_EXPIRY_SECONDS = 300
 
 
+def _server_auth_type(server: MCPServer) -> str:
+    auth_type = (getattr(server, "auth_type", None) or "").strip()
+    if auth_type:
+        return auth_type
+    if (getattr(server, "oauth2_access_token_url", None) or "").strip() and (getattr(server, "oauth2_client_id", None) or "").strip():
+        return "oauth_client_credentials"
+    if (getattr(server, "api_key", None) or "").strip():
+        return "bearer"
+    return "none"
+
+
+def _is_password_grant_configured(server: MCPServer) -> bool:
+    return _server_auth_type(server) == "password_grant" and bool(
+        (getattr(server, "token_url", None) or "").strip()
+        and (getattr(server, "token_username", None) or "").strip()
+        and (getattr(server, "token_password", None) or "").strip()
+    )
+
+
+def _password_grant_cache_key(server: MCPServer) -> str:
+    token_url = (getattr(server, "token_url", None) or "").strip()
+    username = (getattr(server, "token_username", None) or "").strip()
+    return f"{server.name}:password_grant:{token_url}:{username}"
+
+
+async def _server_auth_token_needs_refresh(server: MCPServer, buffer_seconds: int = 60) -> bool:
+    """Return True when an existing authenticated MCP session should reconnect for a fresh token."""
+    if _is_password_grant_configured(server):
+        cache_key = _password_grant_cache_key(server)
+    elif _is_oauth2_configured(server):
+        cache_key = server.name
+    else:
+        return False
+
+    async with _OAUTH2_CACHE_LOCK:
+        cached = _OAUTH2_TOKEN_CACHE.get(cache_key)
+        if not cached:
+            return True
+        _, expires_at = cached
+        return time.time() >= expires_at - buffer_seconds
+
+
+def _server_connection_fingerprint(server: MCPServer) -> Tuple[Any, ...]:
+    """Values that require a fresh MCP transport/session when changed."""
+    return (
+        (getattr(server, "transport_type", None) or "sse").strip(),
+        (getattr(server, "url", None) or "").strip(),
+        (getattr(server, "command", None) or "").strip(),
+        (getattr(server, "args", None) or "").strip(),
+        (getattr(server, "env", None) or "").strip(),
+        (getattr(server, "cwd", None) or "").strip(),
+        _server_auth_type(server),
+        (getattr(server, "api_key", None) or "").strip(),
+        (getattr(server, "token_url", None) or "").strip(),
+        (getattr(server, "token_username", None) or "").strip(),
+        (getattr(server, "token_password", None) or "").strip(),
+        (getattr(server, "token_grant_type", None) or "").strip(),
+        (getattr(server, "token_request_format", None) or "").strip(),
+        (getattr(server, "oauth2_access_token_url", None) or "").strip(),
+        (getattr(server, "oauth2_client_id", None) or "").strip(),
+        (getattr(server, "oauth2_client_secret", None) or "").strip(),
+        (getattr(server, "oauth2_scope", None) or "").strip(),
+    )
+
+
+async def _get_password_grant_bearer_token(server: MCPServer) -> str:
+    """
+    Obtain a Bearer token from a token endpoint using username/password style auth.
+    Supports JSON or form-encoded token requests so DB-hosted MCP endpoints can be configured in the UI.
+    """
+    server_name = server.name
+    token_url = (getattr(server, "token_url", None) or "").strip()
+    username = (getattr(server, "token_username", None) or "").strip()
+    password = (getattr(server, "token_password", None) or "").strip()
+    grant_type = (getattr(server, "token_grant_type", None) or "password").strip()
+    request_format = (getattr(server, "token_request_format", None) or "json").strip().lower()
+
+    if not token_url or not username or not password:
+        raise ValueError("Username/password token auth requires token_url, token_username, and token_password")
+
+    cache_key = _password_grant_cache_key(server)
+    async with _OAUTH2_CACHE_LOCK:
+        now = time.time()
+        cached = _OAUTH2_TOKEN_CACHE.get(cache_key)
+        if cached:
+            token, expires_at = cached
+            if now < expires_at - 60:
+                return token
+            _OAUTH2_TOKEN_CACHE.pop(cache_key, None)
+
+    body = {
+        "grant_type": grant_type,
+        "username": username,
+        "password": password,
+    }
+    async with httpx.AsyncClient() as client:
+        if request_format == "form":
+            response = await client.post(
+                token_url,
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+                timeout=30.0,
+            )
+        else:
+            response = await client.post(
+                token_url,
+                json=body,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=30.0,
+            )
+    response.raise_for_status()
+    data = response.json()
+    access_token = data.get("access_token") or data.get("token")
+    if not access_token:
+        raise ValueError("Token response missing access_token")
+    expires_in = data.get("expires_in")
+    if isinstance(expires_in, (int, float)) and expires_in > 0:
+        expires_at = time.time() + float(expires_in)
+    else:
+        expires_at = time.time() + _OAUTH2_DEFAULT_EXPIRY_SECONDS
+
+    async with _OAUTH2_CACHE_LOCK:
+        _OAUTH2_TOKEN_CACHE[cache_key] = (access_token, expires_at)
+
+    return access_token
+
+
 def _is_oauth2_configured(server: MCPServer) -> bool:
     """Return True if server has OAuth 2.0 Client Credentials configured (all three required fields set)."""
+    if _server_auth_type(server) != "oauth_client_credentials":
+        return False
     url = (getattr(server, "oauth2_access_token_url", None) or "").strip()
     client_id = (getattr(server, "oauth2_client_id", None) or "").strip()
     client_secret = (getattr(server, "oauth2_client_secret", None) or "").strip()
@@ -253,23 +382,10 @@ class MCPClientManager:
         if not active_servers:
             logger.info("No active MCP servers found in database")
             return
-        
+
         # Connect to each server and fetch tools
         tasks = []
         for server in active_servers:
-            # Check for Docker/Env var overrides for specific servers
-            normalized_name = (server.name or "").upper().replace(" ", "").replace("_", "")
-            if normalized_name == "NL2SQL" and os.environ.get("NL2SQL_MCP_URL"):
-                override_url = os.environ["NL2SQL_MCP_URL"]
-                logger.info(f"Using env override for {server.name} URL: {override_url}")
-                server.url = override_url
-                server.transport_type = "sse"
-            elif normalized_name in ("AGENTICTOOLS", "AGENTIC") and os.environ.get("AGENTIC_MCP_URL"):
-                override_url = os.environ["AGENTIC_MCP_URL"]
-                logger.info(f"Using env override for {server.name} URL: {override_url}")
-                server.url = override_url
-                server.transport_type = "sse"
-
             tasks.append(self._fetch_tools_from_server(server))
         
         # Wait for all connections to complete
@@ -389,14 +505,29 @@ class MCPClientManager:
                 del self._sessions[server_name]
         # Clear OAuth token cache so next connect gets a fresh token
         async with _OAUTH2_CACHE_LOCK:
-            _OAUTH2_TOKEN_CACHE.pop(server_name, None)
+            for key in list(_OAUTH2_TOKEN_CACHE.keys()):
+                if key == server_name or key.startswith(f"{server_name}:"):
+                    _OAUTH2_TOKEN_CACHE.pop(key, None)
         self._connection_states[server_name] = 'disconnected'
     
     async def _fetch_tools_from_server(self, server: MCPServer) -> None:
         """Connect to a single MCP server and fetch its tools."""
         try:
             transport_type = getattr(server, 'transport_type', 'sse') or 'sse'
-            
+
+            existing_server = self._server_info.get(server.name)
+            if (
+                existing_server is not None
+                and server.name in self._sessions
+                and _server_connection_fingerprint(existing_server) != _server_connection_fingerprint(server)
+            ):
+                logger.info("MCP server config changed for %s; reconnecting before listing tools", server.name)
+                await self._clear_server_connection(server.name)
+
+            if server.name in self._sessions and await _server_auth_token_needs_refresh(server):
+                logger.info("MCP auth token for %s is expired or near expiry; reconnecting with a fresh token", server.name)
+                await self._clear_server_connection(server.name)
+
             # Skip reconnect if we already have a healthy connection (preserves stdio subprocess state,
             # e.g. Oracle DB connection in SQLcl). Just re-fetch tools from the existing session.
             if server.name in self._sessions and await self._is_connection_healthy(server.name):
@@ -468,10 +599,13 @@ class MCPClientManager:
                 
                 # Prepare headers: OAuth 2.0 (when configured) or API key
                 headers = {}
-                if _is_oauth2_configured(server):
+                if _is_password_grant_configured(server):
+                    token = await _get_password_grant_bearer_token(server)
+                    headers["Authorization"] = f"Bearer {token}"
+                elif _is_oauth2_configured(server):
                     token = await _get_oauth2_bearer_token(server)
                     headers["Authorization"] = f"Bearer {token}"
-                elif server.api_key:
+                elif _server_auth_type(server) == "bearer" and server.api_key:
                     headers["Authorization"] = f"Bearer {server.api_key}"
                 
                 # Connect using SSE client (with 30s timeout to avoid indefinite hang)
@@ -495,7 +629,16 @@ class MCPClientManager:
                 if not server.url:
                     raise ValueError(f"Streamable HTTP server {server.name} requires a URL")
                 headers = {}
-                if _is_oauth2_configured(server):
+                if _is_password_grant_configured(server):
+                    logger.info(f"[{server.name}] Username/password token auth configured — fetching bearer token …")
+                    try:
+                        token = await _get_password_grant_bearer_token(server)
+                        headers["Authorization"] = f"Bearer {token}"
+                        logger.info(f"[{server.name}] Token obtained (len={len(token)})")
+                    except Exception as tok_err:
+                        logger.error(f"[{server.name}] Token fetch failed: {tok_err}", exc_info=True)
+                        raise
+                elif _is_oauth2_configured(server):
                     logger.info(f"[{server.name}] OAuth2 configured — fetching bearer token …")
                     try:
                         token = await _get_oauth2_bearer_token(server)
@@ -504,7 +647,7 @@ class MCPClientManager:
                     except Exception as tok_err:
                         logger.error(f"[{server.name}] OAuth2 token fetch failed: {tok_err}", exc_info=True)
                         raise
-                elif server.api_key:
+                elif _server_auth_type(server) == "bearer" and server.api_key:
                     headers["Authorization"] = f"Bearer {server.api_key}"
 
                 # Create httpx client with generous timeout for cloud-hosted MCP servers

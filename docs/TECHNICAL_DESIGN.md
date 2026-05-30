@@ -51,7 +51,7 @@ This document intentionally excludes OCI OKE/VM deployment procedures. It focuse
 | Agentic URL fetch tool | Returned content cap | `8000` chars |
 | NL2SQL sample rows | `get_sample_data` cap | `1..100` rows |
 | NL2SQL SQL execution result | `execute_read_only_sql` fetch cap | `100` rows |
-| NL2SQL Vega rows | max rows in generated spec | `2000` rows |
+| Agentic Vega rows | max rows in generated spec | `2000` rows |
 | OAuth token acquisition | HTTP timeout | `30s` |
 | Agentic fetch URL timeout | HTTP timeout | `15s` |
 
@@ -194,13 +194,13 @@ This section defines **what to configure** in OKE, not how to deploy.
 ### 6.1 Configuration Domains
 
 1. **Environment Config** (ConfigMap or equivalent):
-   - `CORS_ORIGINS`, `BACKEND_URL`, `NL2SQL_MCP_URL`, `AGENTIC_MCP_URL`, non-secret toggles.
+   - `CORS_ORIGINS`, `BACKEND_URL`, non-secret toggles.
 2. **Secrets**:
-   - OCI credentials/profile material (or workload identity strategy), DB credentials, wallet passwords, OAuth client secrets for MCP servers.
+   - OCI credentials/profile material (or workload identity strategy), DB credentials, wallet passwords, OAuth/client/token secrets for MCP server entries.
 3. **Volume Mounts**:
    - OCI config path (if file-based auth), Oracle wallet path.
 4. **Service Endpoints**:
-   - Internal DNS names for backend and MCP services.
+   - Internal DNS names for backend and MCP services, stored in Settings -> MCP Servers.
 
 ### 6.2 Runtime Expectations
 
@@ -212,8 +212,9 @@ This section defines **what to configure** in OKE, not how to deploy.
 ### 6.3 Recommended Environment Inventory
 
 - **Backend required:** `OCI_CONFIG_FILE`, `OCI_PROFILE`, `COMPARTMENT_ID`.
-- **Backend optional:** `REGION`, `DATABASE_URL`, `ORACLE_DB_*`, `ORACLE_WALLET_*`, `CORS_ORIGINS`, `BACKEND_URL`, `NL2SQL_MCP_URL`, `AGENTIC_MCP_URL`.
+- **Backend optional:** `REGION`, `DATABASE_URL`, `ORACLE_DB_*`, `ORACLE_WALLET_*`, `CORS_ORIGINS`, `BACKEND_URL`.
 - **NL2SQL service:** `ORACLE_NL2SQL_*`.
+- **MCP server registry:** MCP URLs, include flags, system instructions, and MCP auth settings are stored as application configuration in the MCP Servers page.
 - **Frontend:** `API_URL` (internal in Dockerized topology) or public API URL pattern for browser pathing.
 
 ---
@@ -259,12 +260,15 @@ This section defines **what to configure** in OKE, not how to deploy.
 Current tool set:
 
 1. `list_subject_areas`
-2. `search_schema_objects`
-3. `get_table_metadata`
-4. `get_sample_data` (limit clamped to 1..100)
-5. `execute_read_only_sql` (SELECT/WITH only, forbidden keyword checks, 100-row fetch cap)
-6. `analyze_data_insights`
-7. `generate_vega_spec` (common chart types, max 2000 values)
+2. `determine_subject_area`
+3. `search_schema_objects`
+4. `get_table_metadata`
+5. `get_sample_data` (limit clamped to 1..100)
+6. `execute_read_only_sql` (SELECT/WITH only, forbidden keyword checks, 100-row fetch cap)
+
+ADB migration note: the DB-facing NL2SQL tools above can also be hosted directly by
+Autonomous Database MCP using `DBMS_CLOUD_AI_AGENT.CREATE_TOOL`; deployment assets live in
+`scripts/adb_nl2sql_mcp_tools.sql` and `scripts/deploy_adb_nl2sql_mcp_tools.py`.
 
 Safety controls:
 
@@ -279,6 +283,8 @@ Current active tool set:
 1. `get_current_time(timezone='UTC')`
 2. `calculate_math_expression(expression)` with restricted token safety checks.
 3. `fetch_url_content(url)` with HTTP validation, timeout, HTML cleanup, 8000-char truncation.
+4. `analyze_data_insights(data_rows, user_question)` for NL2SQL result interpretation.
+5. `generate_vega_spec(data, chart_type, x_field, y_field, ...)` for Vega-Lite chart specs.
 
 ### 8.3 MCP Manager Behavior
 

@@ -7,9 +7,11 @@ This server runs as an MCP endpoint (SSE) and exposes tools for:
 1. schema discovery,
 2. metadata inspection,
 3. sample-data retrieval,
-4. read-only SQL execution,
-5. statistical insight generation,
-6. Vega-Lite spec generation.
+4. read-only SQL execution.
+
+Statistical insight generation and Vega-Lite spec generation now live in the Agentic Tools MCP
+so the NL2SQL surface can be replaced by the ADB-hosted MCP server without losing app-side
+post-processing helpers.
 
 ## Current Tool Catalog
 
@@ -20,21 +22,18 @@ This server runs as an MCP endpoint (SSE) and exposes tools for:
 | `get_table_metadata` | Rich table metadata (columns, comments, PK/FK, annotations when available) | `table_names: str` (comma-separated table names) | markdown text |
 | `get_sample_data` | Sample rows for value validation and SQL drafting | `table_name: str`, `limit: int = 3` | `dict` with `data`, `guidance`, optional `error` |
 | `execute_read_only_sql` | Execute safe read-only SQL | `sql_query: str` | `dict` (`status`, `columns`, `data`) or structured error |
-| `analyze_data_insights` | Statistical summary, anomalies, trend, correlations | `data_rows: list[dict] or str`, `user_question: str` | markdown report string |
-| `generate_vega_spec` | Build Vega-Lite v5 spec for common chart patterns | `data`, `chart_type`, `x_field`, `y_field`, optional `title`, `category_field`, `secondary_y_field` | Vega-Lite JSON string |
 
 ## Important Runtime Limits and Guardrails
 
 1. **Sample data row limit:** clamped to `1..100`.
 2. **SQL result row cap:** `execute_read_only_sql` returns up to `100` rows.
-3. **Chart data cap:** `generate_vega_spec` includes up to `2000` rows and marks truncation in `meta`.
-4. **Read-only SQL checks:**
+3. **Read-only SQL checks:**
    - must start with `SELECT` or `WITH`,
    - semicolons are blocked,
    - mutation/DDL keywords are blocked (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `GRANT`, `REVOKE`, `EXECUTE`).
-5. **Sample-data safety:** table names are restricted to `[A-Za-z0-9_]` and LOB columns are excluded.
-6. `list_subject_areas` and `search_schema_objects` currently return placeholder/stub outputs and are intended to be replaced with domain-aware implementations.
-7. `get_table_metadata` is defined as comma-separated string input, and also tolerates list-like input defensively.
+4. **Sample-data safety:** table names are restricted to `[A-Za-z0-9_]` and LOB columns are excluded.
+5. `list_subject_areas` and `search_schema_objects` currently return placeholder/stub outputs and are intended to be replaced with domain-aware implementations.
+6. `get_table_metadata` is defined as comma-separated string input, and also tolerates list-like input defensively.
 
 ## Environment Configuration
 
@@ -88,17 +87,35 @@ In Settings -> MCP Servers:
 5. Enable server and refresh tools
 6. Optionally set server `system_instruction` and per-tool visibility/approval rules
 
+For the ADB-hosted MCP endpoint, add a separate MCP server entry rather than
+overriding the `NL2SQL` entry in `.env`:
+
+1. Name: for example `ADB_NL2SQL`
+2. Transport: `streamable_http`
+3. URL: ADB MCP database endpoint
+4. Authentication: `Token URL with username/password`
+5. Token URL: ADB MCP `/token` endpoint
+6. Username: `NL2SQL`
+7. Password: NL2SQL database password
+8. Grant Type: `password`
+9. Request Format: `JSON body`
+
+The Settings -> MCP Servers table is the source of truth for MCP URLs and auth.
+The legacy self-hosted NL2SQL SSE server and the ADB-hosted MCP server can coexist
+as separate entries; include whichever one should be visible to the LLM.
+
 ## Expected NL2SQL Workflow
 
 Recommended agent flow:
 
 1. `list_subject_areas`
-2. `search_schema_objects`
-3. `get_table_metadata`
-4. `get_sample_data`
-5. `execute_read_only_sql`
-6. `analyze_data_insights`
-7. `generate_vega_spec` (if chart requested)
+2. `determine_subject_area`
+3. `search_schema_objects`
+4. `get_table_metadata`
+5. `get_sample_data`
+6. `execute_read_only_sql`
+7. `analyze_data_insights` from Agentic Tools MCP, when interpretation is needed
+8. `generate_vega_spec` from Agentic Tools MCP, when a chart is requested
 
 ## Troubleshooting
 

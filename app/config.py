@@ -19,9 +19,6 @@ class Settings(BaseSettings):
     oracle_wallet_path: str = ""
     oracle_wallet_password: str | None = None
 
-    # NL2SQL MCP Server Settings
-    oracle_nl2sql_password: str = ""  # Oracle Autonomous DB password for NL2SQL (env: ORACLE_NL2SQL_PASSWORD); never returned by API
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

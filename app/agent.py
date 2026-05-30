@@ -14,6 +14,7 @@ from langchain_oci import ChatOCIGenAI
 from oci_openai import OciOpenAI, OciUserPrincipalAuth
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
+from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt, Command
 try:
     from langgraph.checkpoint.memory import MemorySaver
@@ -34,6 +35,13 @@ from app.tool_visibility import is_tool_enabled
 from app.tool_approval import tool_requires_approval, get_tool_approval_config
 from app.nl2sql_canvas import build_nl2sql_state_snapshot, is_nl2sql_tool, merge_nl2sql_artifacts
 from app.services.clarification import evaluate_clarification_need, clarification_messages_for_resume
+from app.a2a_fusion import (
+    build_a2a_headers,
+    clean_optional_url,
+    resolve_a2a_auth_token,
+    resolve_agent_endpoint,
+    search_fusion_agents,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +102,7 @@ MAX_SUPERVISOR_DELEGATIONS = 3
 # Placeholder keys for ACTIVE SERVER INSTRUCTIONS (server name hint = key with _INSTRUCTIONS removed)
 _SYSTEM_PROMPT_PLACEHOLDER_KEYS = (
     "NL2SQL_INSTRUCTIONS",
+    "ADB_NL2SQL_INSTRUCTIONS",
     "AGENTIC_TOOLS_INSTRUCTIONS",
     "DEEPWIKI_INSTRUCTIONS",
 )
@@ -304,6 +313,8 @@ When presenting query results or data tables to the user:
 Below are specific operating instructions for the currently active MCP tools. You must adhere to these strictly when using the corresponding tools.
 
 {{NL2SQL_INSTRUCTIONS}}
+
+{{ADB_NL2SQL_INSTRUCTIONS}}
 
 {{AGENTIC_TOOLS_INSTRUCTIONS}}
 
@@ -1713,7 +1724,7 @@ async def _load_active_workers() -> list[dict]:
         workers = result.scalars().all()
         worker_list = []
         for w in workers:
-            is_a2a = bool(w.a2a_discovery_url)
+            is_a2a = bool(w.a2a_discovery_url or getattr(w, "a2a_catalog_url", None))
             # Only include workers with at least 1 tool, UNLESS they are an A2A agent (who bring their own tools remotely)
             if not w.tool_mappings and not is_a2a:
                 continue
@@ -1725,6 +1736,8 @@ async def _load_active_workers() -> list[dict]:
                 "system_prompt": w.system_prompt,
                 "model_id": w.model_id,
                 "a2a_discovery_url": w.a2a_discovery_url,
+                "a2a_catalog_url": getattr(w, "a2a_catalog_url", None),
+                "a2a_search_query": getattr(w, "a2a_search_query", None),
                 "a2a_auth_type": w.a2a_auth_type,
                 "a2a_auth_token": w.a2a_auth_token,
                 "a2a_token_url": w.a2a_token_url,
@@ -1991,6 +2004,8 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
     import httpx
     worker_name = worker_info.get("name", "A2A Agent")
     discovery_url = worker_info.get("a2a_discovery_url")
+    catalog_url = worker_info.get("a2a_catalog_url")
+    configured_search_query = (worker_info.get("a2a_search_query") or "").strip()
     auth_type = worker_info.get("a2a_auth_type")
     auth_token = worker_info.get("a2a_auth_token")
 
@@ -2019,117 +2034,137 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
             return asyncio.run_coroutine_threadsafe(coro, main_loop).result(timeout=15)
         return asyncio.run(coro)
 
-    # Retrieve prior continuation token (conversation-scoped for continuity across turns)
     existing_context_id = None
     mapping_key = _extract_conversation_key(thread_id)
-    if thread_id and continuation_enabled:
-        from app.database import A2AThreadMapping, AsyncSessionLocal
-        from sqlalchemy import select
-        async def _get_ctx():
-            async with AsyncSessionLocal() as session:
-                candidates = []
-                if mapping_key:
-                    candidates.append(
-                        select(A2AThreadMapping).where(
-                            A2AThreadMapping.thread_id == mapping_key,
-                            A2AThreadMapping.worker_name == worker_name
-                        )
-                    )
-                candidates.append(
-                    select(A2AThreadMapping).where(
-                        A2AThreadMapping.thread_id == thread_id,
-                        A2AThreadMapping.worker_name == worker_name
-                    )
-                )
-                res = await session.execute(
-                    select(A2AThreadMapping).where(
-                        A2AThreadMapping.thread_id.like(f"chat_{mapping_key.split('_', 1)[1]}_%"),
-                        A2AThreadMapping.worker_name == worker_name
-                    )
-                ) if mapping_key and mapping_key.startswith("chat_") else None
-                rows = []
-                for q in candidates:
-                    qres = await session.execute(q)
-                    row = qres.scalar_one_or_none()
-                    if row and row.a2a_context_id:
-                        return row.a2a_context_id
-                if res is not None:
-                    rows = list(res.scalars().all())
-                rows = [r for r in rows if getattr(r, "a2a_context_id", None)]
-                if rows:
-                    rows.sort(key=lambda r: r.created_at or datetime.min, reverse=True)
-                    return rows[0].a2a_context_id
-                return None
-        try:
-            existing_context_id = _run_db_coro(_get_ctx())
-        except Exception as e:
-            print(f"[A2A DB] Error fetching existing context: {e}")
+    context_worker_name = worker_name
+    selected_agent: dict | None = None
+    endpoint_url = discovery_url or catalog_url or ""
 
     try:
-        # 1. Discovery (simplistic, assumes the URL is already the endpoint for testing, 
-        # or we fetch the agent.json to find the real endpoint)
-        agent_json = {}
-        endpoint_url = discovery_url
-        
-        with httpx.Client(timeout=10.0) as client:
-            try:
-                # Try fetching discovery document
-                resp = client.get(discovery_url)
-                resp.raise_for_status()
-                agent_json = resp.json()
-                # A2A agent.json typically has a "url" or "endpoint" field
-                if isinstance(agent_json, dict) and "url" in agent_json:
-                    endpoint_url = agent_json["url"]
-                elif discovery_url.endswith("/.well-known/agent.json"):
-                    endpoint_url = discovery_url[:-len("/.well-known/agent.json")]
-            except Exception as e:
-                # If discovery fails, log and fallback
-                print(f"[A2A] Discovery failed for {worker_name} at {discovery_url}: {e}")
-                if discovery_url.endswith("/.well-known/agent.json"):
-                    endpoint_url = discovery_url[:-len("/.well-known/agent.json")]
-
-            # 2. Build Request
-            headers = {"Content-Type": "application/json"}
-            
-            # Phase 2: Dynamic Bearer Fetching
+        with httpx.Client(timeout=15.0) as client:
+            # 1. Build auth headers early so catalog, card, and invoke calls share the same auth.
             token_url = worker_info.get("a2a_token_url")
             user = worker_info.get("a2a_user")
             password = worker_info.get("a2a_password")
             scope = worker_info.get("a2a_scope")
-            
             if auth_type and auth_type.lower() == "bearer":
-                if token_url and user and password:
-                    try:
-                        # Oracle Fusion ADF action endpoints for process access tokens expect an empty 
-                        # payload and return the token in the "result" field.
-                        body = {}
-                        req_headers = {"Content-Type": "application/vnd.oracle.adf.action+json"}
-                        if scope:
-                            req_headers["Override-Scope"] = scope
-                        print(f"[A2A Bearer] Fetching token. Method: POST, URL: {token_url}")
-                        print(f"[A2A Bearer] Headers: {req_headers}")
-                        print(f"[A2A Bearer] Payload: {json.dumps(body)}")
-                        auth_resp = client.post(
-                            token_url,
-                            content=json.dumps(body).encode('utf-8'),
-                            auth=(user, password),
-                            headers=req_headers
-                        )
-                        auth_resp.raise_for_status()
-                        resp_json = auth_resp.json()
-                        fetched_token = resp_json.get("access_token") or resp_json.get("result")
-                        if fetched_token:
-                            auth_token = fetched_token
-                    except Exception as e:
-                        print(f"[A2A] Failed to fetch dynamic Bearer token: {e}")
-                else:
-                    print(f"[A2A Bearer] Missing fields. Token URL: {bool(token_url)}, User: {bool(user)}, Password: {bool(password)}. Skipping dynamic fetch.")
+                try:
+                    auth_token = resolve_a2a_auth_token(
+                        client,
+                        auth_type=auth_type,
+                        auth_token=auth_token,
+                        token_url=token_url,
+                        user=user,
+                        password=password,
+                        scope=scope,
+                    )
+                except Exception as e:
+                    print(f"[A2A] Failed to fetch dynamic Bearer token; using stored token if available: {e}")
+            headers = build_a2a_headers(auth_type, auth_token)
 
-            if auth_type:
-                if auth_type.lower() == "bearer" and auth_token:
-                    headers["Authorization"] = f"Bearer {auth_token}"
-                elif auth_type.lower() == "api-key" and auth_token:
-                    headers["x-api-key"] = auth_token
+            # 2. Resolve the agent card. New Fusion configs use a catalog search URL;
+            # legacy configs can still provide the card URL directly.
+            agent_json = {}
+            if catalog_url:
+                query = configured_search_query or task_description
+                agents = search_fusion_agents(
+                    client,
+                    catalog_url=str(catalog_url).strip(),
+                    query=query,
+                    headers=headers,
+                )
+                if not agents:
+                    return f"No Fusion A2A agents matched the query: {query}"
+                if len(agents) == 1:
+                    selected_agent = agents[0]
+                else:
+                    resume_value = interrupt({
+                        "interrupt_type": "agent_selection",
+                        "worker_name": worker_name,
+                        "query": query,
+                        "agents": agents,
+                    })
+                    selection = resume_value.get("agent_selection") if isinstance(resume_value, dict) else None
+                    if not isinstance(selection, dict):
+                        return "No Fusion A2A agent was selected."
+                    selected_id = str(selection.get("id") or "").strip()
+                    selected_card_url = clean_optional_url(selection.get("card_url"))
+                    selected_agent = next(
+                        (
+                            a for a in agents
+                            if (selected_id and a.get("id") == selected_id)
+                            or (selected_card_url and a.get("card_url") == selected_card_url)
+                        ),
+                        None,
+                    ) or {
+                        "id": selected_id,
+                        "name": str(selection.get("name") or "Fusion Agent"),
+                        "card_url": selected_card_url,
+                    }
+                discovery_url = clean_optional_url(selected_agent.get("card_url"))
+                selected_key = selected_agent.get("id") or selected_agent.get("name") or discovery_url
+                context_worker_name = f"{worker_name}:{selected_key}"
+
+            if not discovery_url:
+                return f"A2A worker '{worker_name}' is missing a Fusion catalog URL or agent card URL."
+
+            discovery_url = clean_optional_url(discovery_url)
+            endpoint_url = discovery_url
+            try:
+                resp = client.get(discovery_url, headers=headers)
+                resp.raise_for_status()
+                agent_json = resp.json()
+                if isinstance(agent_json, dict):
+                    endpoint_url = resolve_agent_endpoint(agent_json, discovery_url)
+            except Exception as e:
+                print(f"[A2A] Agent card fetch failed for {worker_name} at {discovery_url}: {e}")
+                if discovery_url.endswith("/.well-known/agent.json"):
+                    endpoint_url = discovery_url[:-len("/.well-known/agent.json")]
+
+            # Retrieve prior continuation token after selection so each Fusion agent
+            # keeps its own external context.
+            if thread_id and continuation_enabled:
+                from app.database import A2AThreadMapping, AsyncSessionLocal
+                from sqlalchemy import select
+                async def _get_ctx():
+                    async with AsyncSessionLocal() as session:
+                        candidates = []
+                        if mapping_key:
+                            candidates.append(
+                                select(A2AThreadMapping).where(
+                                    A2AThreadMapping.thread_id == mapping_key,
+                                    A2AThreadMapping.worker_name == context_worker_name
+                                )
+                            )
+                        candidates.append(
+                            select(A2AThreadMapping).where(
+                                A2AThreadMapping.thread_id == thread_id,
+                                A2AThreadMapping.worker_name == context_worker_name
+                            )
+                        )
+                        res = await session.execute(
+                            select(A2AThreadMapping).where(
+                                A2AThreadMapping.thread_id.like(f"chat_{mapping_key.split('_', 1)[1]}_%"),
+                                A2AThreadMapping.worker_name == context_worker_name
+                            )
+                        ) if mapping_key and mapping_key.startswith("chat_") else None
+                        rows = []
+                        for q in candidates:
+                            qres = await session.execute(q)
+                            row = qres.scalar_one_or_none()
+                            if row and row.a2a_context_id:
+                                return row.a2a_context_id
+                        if res is not None:
+                            rows = list(res.scalars().all())
+                        rows = [r for r in rows if getattr(r, "a2a_context_id", None)]
+                        if rows:
+                            rows.sort(key=lambda r: r.created_at or datetime.min, reverse=True)
+                            return rows[0].a2a_context_id
+                        return None
+                try:
+                    existing_context_id = _run_db_coro(_get_ctx())
+                except Exception as e:
+                    print(f"[A2A DB] Error fetching existing context: {e}")
                     
             rpc_params = {
                 "message": {
@@ -2156,8 +2191,12 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
             )
 
             # 3. Send Request
+            redacted_headers = {
+                k: ("***" if k.lower() in {"authorization", "x-api-key"} else v)
+                for k, v in headers.items()
+            }
             print(f"[A2A Debug] Sending POST to: {endpoint_url}")
-            print(f"[A2A Debug] Headers: {headers}")
+            print(f"[A2A Debug] Headers: {redacted_headers}")
             print(f"[A2A Debug] Payload: {json.dumps(payload, indent=2)}")
             post_resp = client.post(endpoint_url, content=json.dumps(payload).encode('utf-8'), headers=headers)
             print(f"[A2A Debug] Response status: {post_resp.status_code}")
@@ -2243,7 +2282,7 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
                             res = await session.execute(
                                 select(A2AThreadMapping).where(
                                     A2AThreadMapping.thread_id == lookup_key,
-                                    A2AThreadMapping.worker_name == worker_name
+                                    A2AThreadMapping.worker_name == context_worker_name
                                 )
                             )
                             row = res.scalar_one_or_none()
@@ -2252,7 +2291,7 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
                             else:
                                 session.add(A2AThreadMapping(
                                     thread_id=lookup_key,
-                                    worker_name=worker_name,
+                                    worker_name=context_worker_name,
                                     a2a_context_id=new_context_id
                                 ))
                             await session.commit()
@@ -2265,6 +2304,8 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
                     f"changed={bool(new_context_id and new_context_id != existing_context_id)}"
                 )
 
+    except GraphInterrupt:
+        raise
     except Exception as e:
         final_text = f"Failed to communicate with A2A Worker '{worker_name}': {e}"
         print(f"[A2A] {final_text}")
@@ -2283,6 +2324,9 @@ def _run_a2a_worker(worker_info: dict, task_description: str, thread_id: str | N
                 "name": "A2A Protocol RPC",
                 "args": {
                     "url": discovery_url,
+                    "catalog_url": catalog_url,
+                    "search_query": configured_search_query,
+                    "selected_agent": selected_agent,
                     "task": task_description,
                     "continuation_enabled": continuation_enabled,
                     "continuation_inject_path": inject_path,
@@ -2481,12 +2525,12 @@ def _create_supervisor_graph(workers: list[dict]):
                     thread_id = (config.get("configurable") or {}).get("thread_id")
                 if not thread_id:
                     thread_id = _thread_id_var.get()
-                if wi.get("a2a_discovery_url"):
+                if wi.get("a2a_discovery_url") or wi.get("a2a_catalog_url"):
                     return _run_a2a_worker(wi, task, thread_id)
                 return _run_worker_subgraph(wi, task)
             delegate_fn.__name__ = f"delegate_to_{wi['name'].replace(' ', '_')}"
             
-            if wi.get("a2a_discovery_url"):
+            if wi.get("a2a_discovery_url") or wi.get("a2a_catalog_url"):
                 tools_desc = "A2A External Agent"
             else:
                 tools_desc = f"tools: {', '.join(wi['tools'][:10])}"
@@ -2518,7 +2562,7 @@ def _create_supervisor_graph(workers: list[dict]):
         temporal = get_temporal_context()
         worker_descriptions_list = []
         for w in workers:
-            if w.get("a2a_discovery_url"):
+            if w.get("a2a_discovery_url") or w.get("a2a_catalog_url"):
                 desc = f"- **{w['name']}**: {w['description']} (A2A External Agent)"
             else:
                 desc = f"- **{w['name']}**: {w['description']} (tools: {', '.join(w['tools'][:5])})"

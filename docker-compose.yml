@@ -22,10 +22,6 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # Connection strings for MCP servers (service names in docker network)
-      # These env vars need to be read by mcp_manager.py
-      NL2SQL_MCP_URL: http://mcp-nl2sql:8082/sse
-      AGENTIC_MCP_URL: http://mcp-agentic:8081/sse
       # Pass through other env vars from .env
       ORACLE_NL2SQL_DSN: ${ORACLE_NL2SQL_DSN}
       ORACLE_NL2SQL_USER: ${ORACLE_NL2SQL_USER}

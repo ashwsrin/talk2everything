@@ -106,8 +106,9 @@ def _cache_is_fresh(ts: float) -> bool:
 
 
 async def _resolve_nl2sql_tool(tool_suffix: str):
+    normalized_suffix = tool_suffix.lower()
     for tool in ACTIVE_TOOLS:
-        if tool.name.endswith(tool_suffix):
+        if tool.name.lower().endswith(normalized_suffix):
             return tool
     return None
 

@@ -41,6 +41,11 @@ from app.services.title_generator import generate_and_save_conversation_title, g
 from app.services.dashboard_explainer import generate_visualization_explanation
 from app.services.nl2sql_suggestions import generate_nl2sql_suggestions
 from app.app_settings import get_app_settings, set_app_settings
+from app.a2a_fusion import (
+    build_a2a_headers,
+    resolve_a2a_auth_token,
+    search_fusion_agents,
+)
 from datetime import datetime, timedelta
 
 
@@ -79,7 +84,12 @@ def _interrupt_type(payload: Any) -> str:
 
 
 def _pending_interrupt_event_type(payload: Any) -> str:
-    return "pending_clarification" if _interrupt_type(payload) == "clarification" else "pending_approval"
+    interrupt_type = _interrupt_type(payload)
+    if interrupt_type == "clarification":
+        return "pending_clarification"
+    if interrupt_type == "agent_selection":
+        return "pending_agent_selection"
+    return "pending_approval"
 
 
 def _build_pending_interrupt_line(payload: Dict[str, Any], *, thread_id: str, conversation_id: int) -> str:
@@ -89,6 +99,15 @@ def _build_pending_interrupt_line(payload: Dict[str, Any], *, thread_id: str, co
         "conversation_id": conversation_id,
         "payload": payload,
     }, default=_safe_json_default) + "\n"
+
+
+def _agent_selection_request_text(payload: Dict[str, Any]) -> str:
+    agents = payload.get("agents") if isinstance(payload.get("agents"), list) else []
+    count = len(agents)
+    worker_name = str(payload.get("worker_name") or "Fusion").strip()
+    if count > 1:
+        return f"I found {count} {worker_name} agents that can handle this. Choose one to continue."
+    return f"I found a {worker_name} agent that can handle this. Choose it to continue."
 
 
 def _clarification_request_metadata(payload: Dict[str, Any], *, thread_id: str, model_id: str) -> Dict[str, Any]:
@@ -298,6 +317,8 @@ def _extract_latest_primary_user_question(db_messages: List[Any]) -> str:
             except Exception:
                 meta = {}
         if isinstance(meta, dict) and str(meta.get("message_kind") or "").strip() == "clarification_response":
+            continue
+        if isinstance(meta, dict) and str(meta.get("message_kind") or "").strip() == "agent_selection_response":
             continue
         content = str(getattr(msg, "content", "") or "").strip()
         if content:
@@ -567,6 +588,8 @@ class WorkerAgentCreate(BaseModel):
     system_prompt: str | None = None
     model_id: str | None = None
     a2a_discovery_url: str | None = None
+    a2a_catalog_url: str | None = None
+    a2a_search_query: str | None = None
     a2a_auth_type: str | None = None
     a2a_auth_token: str | None = None
     a2a_token_url: str | None = None
@@ -587,6 +610,8 @@ class WorkerAgentUpdate(BaseModel):
     system_prompt: str | None = None
     model_id: str | None = None
     a2a_discovery_url: str | None = None
+    a2a_catalog_url: str | None = None
+    a2a_search_query: str | None = None
     a2a_auth_type: str | None = None
     a2a_auth_token: str | None = None
     a2a_token_url: str | None = None
@@ -608,6 +633,8 @@ class WorkerAgentResponse(BaseModel):
     system_prompt: str | None
     model_id: str | None
     a2a_discovery_url: str | None
+    a2a_catalog_url: str | None
+    a2a_search_query: str | None
     a2a_auth_type: str | None
     a2a_auth_token: str | None
     a2a_token_url: str | None
@@ -625,6 +652,17 @@ class WorkerAgentResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class FusionAgentSearchRequest(BaseModel):
+    catalog_url: str
+    query: str = ""
+    a2a_auth_type: str | None = None
+    a2a_auth_token: str | None = None
+    a2a_token_url: str | None = None
+    a2a_user: str | None = None
+    a2a_password: str | None = None
+    a2a_scope: str | None = None
 
 
 class DashboardCreate(BaseModel):
@@ -742,6 +780,8 @@ def _worker_to_response(worker: WorkerAgent) -> dict:
         "system_prompt": worker.system_prompt,
         "model_id": worker.model_id,
         "a2a_discovery_url": worker.a2a_discovery_url,
+        "a2a_catalog_url": getattr(worker, "a2a_catalog_url", None),
+        "a2a_search_query": getattr(worker, "a2a_search_query", None),
         "a2a_auth_type": worker.a2a_auth_type,
         "a2a_auth_token": worker.a2a_auth_token,
         "a2a_token_url": worker.a2a_token_url,
@@ -1132,7 +1172,7 @@ async def _resolve_dashboard_sql_tool():
                 break
     if tool is None:
         for t in ACTIVE_TOOLS:
-            if t.name.endswith("execute_read_only_sql"):
+            if t.name.lower().endswith("execute_read_only_sql"):
                 tool = t
                 break
     return tool
@@ -1170,6 +1210,46 @@ async def get_workers(db: AsyncSession = Depends(get_db)):
     return [_worker_to_response(w) for w in workers]
 
 
+@router.post("/workers/fusion-agents/search")
+async def preview_fusion_agents(body: FusionAgentSearchRequest):
+    """Preview Fusion A2A catalog matches for settings/test configuration."""
+    import httpx
+
+    catalog_url = (body.catalog_url or "").strip()
+    if not catalog_url:
+        raise HTTPException(status_code=400, detail="Fusion discover/search URL is required")
+
+    def _search() -> list[dict]:
+        auth_type = (body.a2a_auth_type or "").strip() or None
+        auth_token = (body.a2a_auth_token or "").strip() or None
+        with httpx.Client(timeout=15.0) as client:
+            if auth_type and auth_type.lower() == "bearer":
+                auth_token = resolve_a2a_auth_token(
+                    client,
+                    auth_type=auth_type,
+                    auth_token=auth_token,
+                    token_url=(body.a2a_token_url or "").strip() or None,
+                    user=(body.a2a_user or "").strip() or None,
+                    password=(body.a2a_password or "").strip() or None,
+                    scope=(body.a2a_scope or "").strip() or None,
+                )
+            headers = build_a2a_headers(auth_type, auth_token)
+            return search_fusion_agents(
+                client,
+                catalog_url=catalog_url,
+                query=(body.query or "").strip(),
+                headers=headers,
+            )
+
+    try:
+        return {"agents": await asyncio.to_thread(_search)}
+    except httpx.HTTPStatusError as exc:
+        detail = f"Fusion catalog returned HTTP {exc.response.status_code}"
+        raise HTTPException(status_code=502, detail=detail) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to search Fusion agent catalog: {exc}") from exc
+
+
 @router.post("/workers")
 async def create_worker(body: WorkerAgentCreate, db: AsyncSession = Depends(get_db)):
     """Create a new worker agent."""
@@ -1186,6 +1266,8 @@ async def create_worker(body: WorkerAgentCreate, db: AsyncSession = Depends(get_
         system_prompt=(body.system_prompt or "").strip() or None,
         model_id=(body.model_id or "").strip() or None,
         a2a_discovery_url=(body.a2a_discovery_url or "").strip() or None,
+        a2a_catalog_url=(body.a2a_catalog_url or "").strip() or None,
+        a2a_search_query=(body.a2a_search_query or "").strip() or None,
         a2a_auth_type=(body.a2a_auth_type or "").strip() or None,
         a2a_auth_token=(body.a2a_auth_token or "").strip() or None,
         a2a_token_url=(body.a2a_token_url or "").strip() or None,
@@ -1219,6 +1301,7 @@ async def create_worker(body: WorkerAgentCreate, db: AsyncSession = Depends(get_
 @router.put("/workers/{worker_id}")
 async def update_worker(worker_id: int, body: WorkerAgentUpdate, db: AsyncSession = Depends(get_db)):
     """Update a worker agent."""
+    fields_set = body.model_fields_set
     result = await db.execute(select(WorkerAgent).where(WorkerAgent.id == worker_id))
     worker = result.scalar_one_or_none()
     if not worker:
@@ -1238,8 +1321,12 @@ async def update_worker(worker_id: int, body: WorkerAgentUpdate, db: AsyncSessio
         worker.system_prompt = body.system_prompt.strip() or None
     if body.model_id is not None:
         worker.model_id = body.model_id.strip() or None
-    if body.a2a_discovery_url is not None:
-        worker.a2a_discovery_url = body.a2a_discovery_url.strip() or None
+    if "a2a_discovery_url" in fields_set:
+        worker.a2a_discovery_url = (body.a2a_discovery_url or "").strip() or None
+    if "a2a_catalog_url" in fields_set:
+        worker.a2a_catalog_url = (body.a2a_catalog_url or "").strip() or None
+    if "a2a_search_query" in fields_set:
+        worker.a2a_search_query = (body.a2a_search_query or "").strip() or None
     if body.a2a_auth_type is not None:
         worker.a2a_auth_type = body.a2a_auth_type.strip() or None
     if body.a2a_auth_token is not None:
@@ -1417,7 +1504,7 @@ async def get_dashboard_sql_tools():
     tools = [
         {"name": t.name, "description": str(getattr(t, "description", "") or "")[:200]}
         for t in ACTIVE_TOOLS
-        if "sql" in t.name.lower() or t.name.endswith("execute_read_only_sql")
+        if "sql" in t.name.lower() or t.name.lower().endswith("execute_read_only_sql")
     ]
     current = await _get_dashboard_sql_tool_name()
     return {"tools": tools, "selected": current}
@@ -2212,6 +2299,12 @@ class ServerCreate(BaseModel):
     exclude_optional_params: bool = False
     include_in_llm: bool = True
     system_instruction: str | None = None
+    auth_type: str | None = None  # none, bearer, oauth_client_credentials, password_grant
+    token_url: str | None = None
+    token_username: str | None = None
+    token_password: str | None = None
+    token_grant_type: str | None = None
+    token_request_format: str | None = None  # json or form
     oauth2_access_token_url: str | None = None
     oauth2_client_id: str | None = None
     oauth2_client_secret: str | None = None
@@ -2249,8 +2342,30 @@ class ServerCreate(BaseModel):
                 raise ValueError("command is required for Stdio transport")
         return self
 
+    @field_validator('auth_type')
+    @classmethod
+    def validate_auth_type(cls, v):
+        if v is None or v == '':
+            return None
+        v = v.strip().lower()
+        if v not in ['none', 'bearer', 'oauth_client_credentials', 'password_grant']:
+            raise ValueError("auth_type must be 'none', 'bearer', 'oauth_client_credentials', or 'password_grant'")
+        return v
+
+    @field_validator('token_request_format')
+    @classmethod
+    def validate_token_request_format(cls, v):
+        if v is None or v == '':
+            return None
+        v = v.strip().lower()
+        if v not in ['json', 'form']:
+            raise ValueError("token_request_format must be 'json' or 'form'")
+        return v
+
     @model_validator(mode='after')
     def validate_oauth_fields(self):
+        if self.auth_type in (None, 'none', 'bearer', 'password_grant'):
+            return self
         oauth_fields = [
             self.oauth2_access_token_url,
             self.oauth2_client_id,
@@ -2281,10 +2396,15 @@ class ServerResponse(BaseModel):
     exclude_optional_params: bool = False
     include_in_llm: bool = True
     system_instruction: str | None = None
+    auth_type: str | None = None
+    token_url: str | None = None
+    token_username: str | None = None
+    token_grant_type: str | None = None
+    token_request_format: str | None = None
     oauth2_access_token_url: str | None = None
     oauth2_client_id: str | None = None
     oauth2_scope: str | None = None
-    # oauth2_client_secret is intentionally omitted from response
+    # token_password and oauth2_client_secret are intentionally omitted from response
 
     class Config:
         from_attributes = True
@@ -2293,6 +2413,39 @@ class ServerResponse(BaseModel):
 class ConversationCreate(BaseModel):
     title: str = "New Conversation"
     user_name: str = "User"
+
+
+def _normalize_mcp_auth_type(server: ServerCreate, existing: MCPServer | None = None) -> str:
+    requested = (server.auth_type or "").strip()
+    if requested:
+        return requested
+    if existing is not None and getattr(existing, "auth_type", None):
+        return str(existing.auth_type)
+    if (server.oauth2_access_token_url or "").strip() or (server.oauth2_client_id or "").strip():
+        return "oauth_client_credentials"
+    if (server.api_key or "").strip():
+        return "bearer"
+    return "none"
+
+
+def _validate_mcp_auth_request(server: ServerCreate, auth_type: str, existing: MCPServer | None = None) -> None:
+    if auth_type == "oauth_client_credentials":
+        if not (server.oauth2_access_token_url or getattr(existing, "oauth2_access_token_url", None) or "").strip():
+            raise HTTPException(status_code=400, detail="Access token URL is required for OAuth client credentials")
+        if not (server.oauth2_client_id or getattr(existing, "oauth2_client_id", None) or "").strip():
+            raise HTTPException(status_code=400, detail="Client ID is required for OAuth client credentials")
+        if existing is None and not (server.oauth2_client_secret or "").strip():
+            raise HTTPException(status_code=400, detail="Client secret is required for OAuth client credentials")
+    elif auth_type == "password_grant":
+        if not (server.token_url or getattr(existing, "token_url", None) or "").strip():
+            raise HTTPException(status_code=400, detail="Token URL is required for username/password token auth")
+        if not (server.token_username or getattr(existing, "token_username", None) or "").strip():
+            raise HTTPException(status_code=400, detail="Username is required for username/password token auth")
+        if existing is None and not (server.token_password or "").strip():
+            raise HTTPException(status_code=400, detail="Password is required for username/password token auth")
+    elif auth_type == "bearer":
+        if existing is None and not (server.api_key or "").strip():
+            raise HTTPException(status_code=400, detail="Bearer token/API key is required for bearer auth")
 
 
 class ConversationResponse(BaseModel):
@@ -2473,10 +2626,30 @@ async def create_server(server: ServerCreate, db: AsyncSession = Depends(get_db)
         
         # Normalize system_instruction: empty string becomes None
         system_instruction = (server.system_instruction or "").strip() or None
+        auth_type = _normalize_mcp_auth_type(server)
+        _validate_mcp_auth_request(server, auth_type)
+        token_url = (server.token_url or "").strip() or None
+        token_username = (server.token_username or "").strip() or None
+        token_password = (server.token_password or "").strip() or None
+        token_grant_type = (server.token_grant_type or "").strip() or ("password" if auth_type == "password_grant" else None)
+        token_request_format = (server.token_request_format or "").strip() or ("json" if auth_type == "password_grant" else None)
         oauth2_access_token_url = (server.oauth2_access_token_url or "").strip() or None
         oauth2_client_id = (server.oauth2_client_id or "").strip() or None
         oauth2_client_secret = (server.oauth2_client_secret or "").strip() or None
         oauth2_scope = (server.oauth2_scope or "").strip() or None
+        if auth_type != "bearer":
+            api_key = None
+        if auth_type != "oauth_client_credentials":
+            oauth2_access_token_url = None
+            oauth2_client_id = None
+            oauth2_client_secret = None
+            oauth2_scope = None
+        if auth_type != "password_grant":
+            token_url = None
+            token_username = None
+            token_password = None
+            token_grant_type = None
+            token_request_format = None
 
         # Create new server
         db_server = MCPServer(
@@ -2492,6 +2665,12 @@ async def create_server(server: ServerCreate, db: AsyncSession = Depends(get_db)
             exclude_optional_params=getattr(server, "exclude_optional_params", False),
             include_in_llm=getattr(server, "include_in_llm", True),
             system_instruction=system_instruction,
+            auth_type=auth_type,
+            token_url=token_url,
+            token_username=token_username,
+            token_password=token_password,
+            token_grant_type=token_grant_type,
+            token_request_format=token_request_format,
             oauth2_access_token_url=oauth2_access_token_url,
             oauth2_client_id=oauth2_client_id,
             oauth2_client_secret=oauth2_client_secret,
@@ -2536,20 +2715,61 @@ async def update_server(server_id: int, server: ServerCreate, db: AsyncSession =
     args = server.args if server.args and server.args.strip() else None
     env = server.env if server.env and server.env.strip() else None
 
-    # OAuth fields: update only when provided; leave client_secret unchanged when blank (keep current)
-    db_server.oauth2_access_token_url = (server.oauth2_access_token_url or "").strip() or None
-    db_server.oauth2_client_id = (server.oauth2_client_id or "").strip() or None
-    if server.oauth2_client_secret is not None and (server.oauth2_client_secret or "").strip():
-        db_server.oauth2_client_secret = (server.oauth2_client_secret or "").strip()
-    elif not (server.oauth2_access_token_url or "").strip() and not (server.oauth2_client_id or "").strip():
-        db_server.oauth2_client_secret = None  # Clear when OAuth is disabled
-    db_server.oauth2_scope = (server.oauth2_scope or "").strip() or None
+    auth_type = _normalize_mcp_auth_type(server, db_server)
+    _validate_mcp_auth_request(server, auth_type, db_server)
+
+    db_server.auth_type = auth_type
+    if auth_type == "bearer":
+        db_server.api_key = api_key
+        db_server.oauth2_access_token_url = None
+        db_server.oauth2_client_id = None
+        db_server.oauth2_client_secret = None
+        db_server.oauth2_scope = None
+        db_server.token_url = None
+        db_server.token_username = None
+        db_server.token_password = None
+        db_server.token_grant_type = None
+        db_server.token_request_format = None
+    elif auth_type == "oauth_client_credentials":
+        db_server.api_key = None
+        db_server.oauth2_access_token_url = (server.oauth2_access_token_url or "").strip() or db_server.oauth2_access_token_url
+        db_server.oauth2_client_id = (server.oauth2_client_id or "").strip() or db_server.oauth2_client_id
+        if server.oauth2_client_secret is not None and (server.oauth2_client_secret or "").strip():
+            db_server.oauth2_client_secret = (server.oauth2_client_secret or "").strip()
+        db_server.oauth2_scope = (server.oauth2_scope or "").strip() or None
+        db_server.token_url = None
+        db_server.token_username = None
+        db_server.token_password = None
+        db_server.token_grant_type = None
+        db_server.token_request_format = None
+    elif auth_type == "password_grant":
+        db_server.api_key = None
+        db_server.oauth2_access_token_url = None
+        db_server.oauth2_client_id = None
+        db_server.oauth2_client_secret = None
+        db_server.oauth2_scope = None
+        db_server.token_url = (server.token_url or "").strip() or db_server.token_url
+        db_server.token_username = (server.token_username or "").strip() or db_server.token_username
+        if server.token_password is not None and (server.token_password or "").strip():
+            db_server.token_password = (server.token_password or "").strip()
+        db_server.token_grant_type = (server.token_grant_type or "").strip() or "password"
+        db_server.token_request_format = (server.token_request_format or "").strip() or "json"
+    else:
+        db_server.api_key = None
+        db_server.oauth2_access_token_url = None
+        db_server.oauth2_client_id = None
+        db_server.oauth2_client_secret = None
+        db_server.oauth2_scope = None
+        db_server.token_url = None
+        db_server.token_username = None
+        db_server.token_password = None
+        db_server.token_grant_type = None
+        db_server.token_request_format = None
 
     # Update server
     db_server.name = server.name
     db_server.transport_type = server.transport_type
     db_server.url = server.url
-    db_server.api_key = api_key
     db_server.command = server.command
     db_server.args = args
     db_server.env = env
@@ -3217,7 +3437,8 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         )
                         if llm_suggestions:
                             capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
-                    if pending_interrupt and _interrupt_type(pending_interrupt) == "clarification":
+                    pending_interrupt_type = _interrupt_type(pending_interrupt) if pending_interrupt else None
+                    if pending_interrupt and pending_interrupt_type == "clarification":
                         final_text = str(pending_interrupt.get("question") or "").strip() or final_text
                         execution_meta = _clarification_request_metadata(
                             pending_interrupt,
@@ -3231,10 +3452,12 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                             last_state,
                             capture,
                             pending=bool(pending_interrupt),
-                            pending_approval=bool(pending_interrupt and _interrupt_type(pending_interrupt) == "approval"),
-                            pending_interrupt_type=_interrupt_type(pending_interrupt) if pending_interrupt else None,
+                            pending_approval=bool(pending_interrupt and pending_interrupt_type == "approval"),
+                            pending_interrupt_type=pending_interrupt_type,
                         )
-                        if pending_interrupt and _interrupt_type(pending_interrupt) == "approval" and not final_text.strip():
+                        if pending_interrupt and pending_interrupt_type == "agent_selection":
+                            final_text = _agent_selection_request_text(pending_interrupt)
+                        elif pending_interrupt and pending_interrupt_type == "approval" and not final_text.strip():
                             final_text = "Awaiting your approval for the suggested action below."
 
                     await _save_or_update_assistant_message(
@@ -3338,7 +3561,12 @@ async def chat_resume_endpoint(request: dict):
     if not thread_id.startswith(expected_prefix):
         raise HTTPException(status_code=400, detail="thread_id does not match conversation_id")
     model_id = (request.get("model_id") or "").strip() or "openai.gpt-4o"
-    resume_interrupt_type = "clarification" if isinstance(resume.get("clarification_response"), dict) else "approval"
+    if isinstance(resume.get("clarification_response"), dict):
+        resume_interrupt_type = "clarification"
+    elif isinstance(resume.get("agent_selection"), dict):
+        resume_interrupt_type = "agent_selection"
+    else:
+        resume_interrupt_type = "approval"
 
     async def generate_resume_responses():
         full_response = ""
@@ -3356,6 +3584,39 @@ async def chat_resume_endpoint(request: dict):
             except Exception:
                 system_prompt = ""
                 logger.exception("Failed to build resume system prompt for conversation %s", conversation_id)
+            if resume_interrupt_type == "agent_selection":
+                try:
+                    selection = resume.get("agent_selection") or {}
+                    selected_name = str(selection.get("name") or selection.get("id") or "Fusion agent").strip()
+                    selected_id = str(selection.get("id") or "").strip()
+                    content = f"Selected Fusion agent: {selected_name}"
+                    if selected_id and selected_id != selected_name:
+                        content += f" ({selected_id})"
+                    user_msg = ChatMessage(
+                        role="user",
+                        content=content[:10000],
+                        created_at=datetime.utcnow(),
+                        conversation_id=conversation_id,
+                        execution_metadata=json.dumps({
+                            "message_kind": "agent_selection_response",
+                            "thread_id": thread_id,
+                            "agent_selection": selection,
+                        }, default=_safe_json_default),
+                    )
+                    db.add(user_msg)
+                    conv_result = await db.execute(
+                        select(Conversation).where(Conversation.id == conversation_id)
+                    )
+                    conv = conv_result.scalar_one_or_none()
+                    if conv:
+                        conv.updated_at = datetime.utcnow()
+                    await db.commit()
+                except Exception:
+                    logger.exception(
+                        "Failed to persist Fusion agent selection before resume for conversation=%s thread_id=%s",
+                        conversation_id,
+                        thread_id,
+                    )
             if resume_interrupt_type == "clarification":
                 try:
                     clarification_response = resume.get("clarification_response") or {}
@@ -3592,7 +3853,7 @@ async def sql_sandbox_execute(request: dict):
     # Find the execute_read_only_sql tool from ACTIVE_TOOLS
     tool = None
     for t in ACTIVE_TOOLS:
-        if t.name.endswith("execute_read_only_sql"):
+        if t.name.lower().endswith("execute_read_only_sql"):
             tool = t
             break
 

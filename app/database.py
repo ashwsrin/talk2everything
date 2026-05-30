@@ -45,8 +45,6 @@ else:
     engine = create_async_engine(
         settings.database_url,
         echo=False,
-        pool_size=5,
-        max_overflow=0,        # SQLite doesn't benefit from large pools
     )
 
 # Create async session factory
@@ -66,7 +64,7 @@ class Base(DeclarativeBase):
 class MCPServer(Base):
     __tablename__ = "mcp_servers"
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     name = Column(String(255), nullable=False)
     transport_type = Column(String(50), nullable=False, default='sse')  # 'sse', 'stdio', or 'streamable_http'
     url = Column(String(1024), nullable=True)  # For SSE and streamable_http
@@ -79,6 +77,13 @@ class MCPServer(Base):
     exclude_optional_params = Column(Boolean, default=False, nullable=False)
     include_in_llm = Column(Boolean, default=True, nullable=False)
     system_instruction = Column(Text, nullable=True)
+    # MCP HTTP auth. auth_type values: none, bearer, oauth_client_credentials, password_grant.
+    auth_type = Column(String(50), nullable=True)
+    token_url = Column(String(1024), nullable=True)
+    token_username = Column(String(255), nullable=True)
+    token_password = Column(String(1024), nullable=True)
+    token_grant_type = Column(String(100), nullable=True)
+    token_request_format = Column(String(20), nullable=True)
     # OAuth 2.0 Client Credentials (optional; used instead of api_key when set)
     oauth2_access_token_url = Column(String(1024), nullable=True)
     oauth2_client_id = Column(String(255), nullable=True)
@@ -90,7 +95,7 @@ class MCPServer(Base):
 class Conversation(Base):
     __tablename__ = "conversations"
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     title = Column(String(255), nullable=False, default="New Conversation")
     user_name = Column(String(255), nullable=False, default="User")
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -104,7 +109,7 @@ class Conversation(Base):
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     role = Column(String(50), nullable=False)  # 'user' or 'assistant'
     content = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -124,7 +129,7 @@ class ChatMessage(Base):
 class ChatMessageAttachment(Base):
     __tablename__ = "chat_message_attachments"
 
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     message_id = Column(
         Integer,
         ForeignKey("chat_messages.id", ondelete="CASCADE"),
@@ -144,7 +149,7 @@ class ChatMessageAttachment(Base):
 class SqlSandboxVersion(Base):
     __tablename__ = "sql_sandbox_versions"
 
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     message_id = Column(
         Integer,
         ForeignKey("chat_messages.id", ondelete="CASCADE"),
@@ -196,7 +201,7 @@ class AppSetting(Base):
 class ModelConfig(Base):
     __tablename__ = "model_configs"
     
-    id = Column(Integer, primary_key=True)
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
     model_id = Column(String(255), nullable=False, unique=True)
     enabled = Column(Boolean, default=True, nullable=False)
     text_input = Column(Boolean, default=True, nullable=False)
@@ -216,6 +221,8 @@ class WorkerAgent(Base):
     model_id = Column(String(255), nullable=True)        # Override model (null = use default)
     # A2A external agent fields
     a2a_discovery_url = Column(String(1024), nullable=True) # e.g. https://.../.well-known/agent.json
+    a2a_catalog_url = Column(String(1024), nullable=True)   # e.g. https://.../agents/search
+    a2a_search_query = Column(String(255), nullable=True)   # Search term sent to the Fusion agent catalog
     a2a_auth_type = Column(String(50), nullable=True)       # e.g. None, "Api-Key", "Bearer"
     a2a_auth_token = Column(Text, nullable=True)            # The token/key value
     a2a_token_url = Column(String(1024), nullable=True)     # For dynamic Bearer token auth via OAuth/Basic
@@ -305,6 +312,104 @@ class DashboardVisualization(Base):
     dashboard = relationship("Dashboard", back_populates="visualizations")
 
 
+ORACLE_SEQUENCE_ID_TABLES = [
+    ("mcp_servers", "T2E_MCP_SERVERS_ID_SEQ", "T2E_MCP_SERVERS_BI"),
+    ("conversations", "T2E_CONVERSATIONS_ID_SEQ", "T2E_CONVERSATIONS_BI"),
+    ("chat_messages", "T2E_CHAT_MSG_ID_SEQ", "T2E_CHAT_MESSAGES_BI"),
+    ("chat_message_attachments", "T2E_MSG_ATTACH_ID_SEQ", "T2E_MSG_ATTACH_BI"),
+    ("sql_sandbox_versions", "T2E_SQL_SB_VER_ID_SEQ", "T2E_SQL_SB_VER_BI"),
+    ("model_configs", "T2E_MODEL_CONFIGS_ID_SEQ", "T2E_MODEL_CONFIGS_BI"),
+]
+
+
+async def migrate_oracle_id_generation(conn):
+    """Backfill ID generation for Oracle tables created before Identity was added."""
+    if not (settings.oracle_db_dsn and settings.oracle_db_user):
+        return
+
+    for table_name, sequence_name, trigger_name in ORACLE_SEQUENCE_ID_TABLES:
+        try:
+            id_row = (
+                await conn.execute(
+                    text(
+                        """
+                        select identity_column
+                        from user_tab_columns
+                        where table_name = :table_name
+                          and column_name = 'ID'
+                        """
+                    ),
+                    {"table_name": table_name.upper()},
+                )
+            ).first()
+            if id_row is None:
+                continue
+            if str(id_row[0]).upper() == "YES":
+                continue
+
+            max_id = (
+                await conn.execute(text(f"select coalesce(max(id), 0) from {table_name}"))
+            ).scalar()
+            next_id = int(max_id or 0) + 1
+
+            sequence_exists = (
+                await conn.execute(
+                    text(
+                        """
+                        select count(*)
+                        from user_sequences
+                        where sequence_name = :sequence_name
+                        """
+                    ),
+                    {"sequence_name": sequence_name.upper()},
+                )
+            ).scalar()
+
+            if not int(sequence_exists or 0):
+                await conn.exec_driver_sql(
+                    f"create sequence {sequence_name} start with {next_id} increment by 1 nocache"
+                )
+            else:
+                last_number = (
+                    await conn.execute(
+                        text(
+                            """
+                            select last_number
+                            from user_sequences
+                            where sequence_name = :sequence_name
+                            """
+                        ),
+                        {"sequence_name": sequence_name.upper()},
+                    )
+                ).scalar()
+                if int(last_number or 1) < next_id:
+                    increment_by = next_id - int(last_number or 1)
+                    await conn.exec_driver_sql(
+                        f"alter sequence {sequence_name} increment by {increment_by}"
+                    )
+                    await conn.execute(text(f"select {sequence_name}.nextval from dual"))
+                    await conn.exec_driver_sql(
+                        f"alter sequence {sequence_name} increment by 1"
+                    )
+
+            await conn.exec_driver_sql(
+                f"""
+                create or replace trigger {trigger_name}
+                before insert on {table_name}
+                for each row
+                when (new.id is null)
+                begin
+                    select {sequence_name}.nextval into :new.id from dual;
+                end;
+                """
+            )
+            print(f"[MIGRATION] Ensured Oracle ID generation for {table_name}")
+        except Exception as e:
+            print(f"[MIGRATION] migrate_oracle_id_generation {table_name}: {e}")
+            import traceback
+            traceback.print_exc()
+
+
 # Initialize database - create tables if they don't exist
 async def init_db():
     """Create all tables if they don't exist and migrate schema if needed."""
@@ -312,6 +417,10 @@ async def init_db():
         async with engine.begin() as conn:
             # Create tables if they don't exist
             await conn.run_sync(Base.metadata.create_all)
+
+            # Legacy Oracle tables may predate identity columns. Ensure inserts
+            # can still omit the integer primary key after schema migration.
+            await migrate_oracle_id_generation(conn)
             
             # Migrate existing mcp_servers table to add new columns
             await migrate_mcp_servers_table(conn)
@@ -370,25 +479,56 @@ async def migrate_mcp_servers_table(conn):
         existing_columns = list(existing_columns_dict.keys())
         print(f"[MIGRATION] Existing columns in mcp_servers: {existing_columns}")
         
-        # List of new columns to add
-        new_columns = [
-            ('transport_type', 'TEXT NOT NULL DEFAULT \'sse\''),
-            ('command', 'TEXT'),
-            ('args', 'TEXT'),
-            ('env', 'TEXT'),
-            ('cwd', 'TEXT'),
-            ('exclude_optional_params', 'BOOLEAN NOT NULL DEFAULT 0'),
-            ('include_in_llm', 'BOOLEAN NOT NULL DEFAULT 1'),
-            ('system_instruction', 'TEXT'),
-            ('oauth2_access_token_url', 'TEXT'),
-            ('oauth2_client_id', 'TEXT'),
-            ('oauth2_client_secret', 'TEXT'),
-            ('oauth2_scope', 'TEXT'),
-        ]
+        is_oracle = conn.dialect.name.lower().startswith("oracle")
+
+        # List of new columns to add. Keep raw migration DDL dialect-aware because
+        # Oracle does not support SQLite's "ADD COLUMN ... TEXT" syntax.
+        if is_oracle:
+            new_columns = [
+                ('transport_type', "VARCHAR2(50) DEFAULT 'sse' NOT NULL"),
+                ('command', 'CLOB'),
+                ('args', 'CLOB'),
+                ('env', 'CLOB'),
+                ('cwd', 'VARCHAR2(1024)'),
+                ('exclude_optional_params', 'NUMBER(1) DEFAULT 0 NOT NULL'),
+                ('include_in_llm', 'NUMBER(1) DEFAULT 1 NOT NULL'),
+                ('system_instruction', 'CLOB'),
+                ('auth_type', 'VARCHAR2(50)'),
+                ('token_url', 'VARCHAR2(1024)'),
+                ('token_username', 'VARCHAR2(255)'),
+                ('token_password', 'VARCHAR2(1024)'),
+                ('token_grant_type', 'VARCHAR2(100)'),
+                ('token_request_format', 'VARCHAR2(20)'),
+                ('oauth2_access_token_url', 'VARCHAR2(1024)'),
+                ('oauth2_client_id', 'VARCHAR2(255)'),
+                ('oauth2_client_secret', 'VARCHAR2(1024)'),
+                ('oauth2_scope', 'VARCHAR2(1024)'),
+            ]
+        else:
+            new_columns = [
+                ('transport_type', 'TEXT NOT NULL DEFAULT \'sse\''),
+                ('command', 'TEXT'),
+                ('args', 'TEXT'),
+                ('env', 'TEXT'),
+                ('cwd', 'TEXT'),
+                ('exclude_optional_params', 'BOOLEAN NOT NULL DEFAULT 0'),
+                ('include_in_llm', 'BOOLEAN NOT NULL DEFAULT 1'),
+                ('system_instruction', 'TEXT'),
+                ('auth_type', 'TEXT'),
+                ('token_url', 'TEXT'),
+                ('token_username', 'TEXT'),
+                ('token_password', 'TEXT'),
+                ('token_grant_type', 'TEXT'),
+                ('token_request_format', 'TEXT'),
+                ('oauth2_access_token_url', 'TEXT'),
+                ('oauth2_client_id', 'TEXT'),
+                ('oauth2_client_secret', 'TEXT'),
+                ('oauth2_scope', 'TEXT'),
+            ]
         
         # If transport_type is missing, this is the old schema - recreate the table
         # This will also fix the url NOT NULL constraint issue
-        needs_recreate = 'transport_type' not in existing_columns
+        needs_recreate = 'transport_type' not in existing_columns and not is_oracle
         
         if needs_recreate:
             print("[MIGRATION] Recreating mcp_servers table to fix schema...")
@@ -408,14 +548,30 @@ async def migrate_mcp_servers_table(conn):
                     is_active BOOLEAN NOT NULL,
                     exclude_optional_params BOOLEAN NOT NULL DEFAULT 0,
                     include_in_llm BOOLEAN NOT NULL DEFAULT 1,
-                    system_instruction TEXT
+                    system_instruction TEXT,
+                    auth_type TEXT,
+                    token_url TEXT,
+                    token_username TEXT,
+                    token_password TEXT,
+                    token_grant_type TEXT,
+                    token_request_format TEXT,
+                    oauth2_access_token_url TEXT,
+                    oauth2_client_id TEXT,
+                    oauth2_client_secret TEXT,
+                    oauth2_scope TEXT
                 )
             """))
             
             # Step 2: Copy data from old table to new table
             # Only copy columns that exist in both tables
             old_cols = [col for col in existing_columns if col != 'id']
-            new_cols = ['name', 'transport_type', 'url', 'api_key', 'command', 'args', 'env', 'cwd', 'is_active', 'exclude_optional_params', 'include_in_llm']
+            new_cols = [
+                'name', 'transport_type', 'url', 'api_key', 'command', 'args', 'env', 'cwd',
+                'is_active', 'exclude_optional_params', 'include_in_llm', 'system_instruction',
+                'auth_type', 'token_url', 'token_username', 'token_password', 'token_grant_type',
+                'token_request_format', 'oauth2_access_token_url', 'oauth2_client_id',
+                'oauth2_client_secret', 'oauth2_scope',
+            ]
             cols_to_copy = [col for col in old_cols if col in new_cols]
             
             if cols_to_copy:
@@ -446,7 +602,10 @@ async def migrate_mcp_servers_table(conn):
             for col_name, col_def in new_columns:
                 if col_name not in existing_columns:
                     try:
-                        await conn.execute(text(f'ALTER TABLE mcp_servers ADD COLUMN {col_name} {col_def}'))
+                        if is_oracle:
+                            await conn.execute(text(f'ALTER TABLE mcp_servers ADD ({col_name} {col_def})'))
+                        else:
+                            await conn.execute(text(f'ALTER TABLE mcp_servers ADD COLUMN {col_name} {col_def}'))
                         print(f"[MIGRATION] Added column {col_name} to mcp_servers table")
                         added_count += 1
                     except Exception as e:
@@ -640,6 +799,12 @@ async def migrate_worker_agents_tables(conn):
                 if "a2a_discovery_url" not in col_names:
                     sync_conn.execute(text("ALTER TABLE worker_agents ADD a2a_discovery_url VARCHAR(1024)"))
                     print("[MIGRATION] Added a2a_discovery_url to worker_agents")
+                if "a2a_catalog_url" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE worker_agents ADD a2a_catalog_url VARCHAR(1024)"))
+                    print("[MIGRATION] Added a2a_catalog_url to worker_agents")
+                if "a2a_search_query" not in col_names:
+                    sync_conn.execute(text("ALTER TABLE worker_agents ADD a2a_search_query VARCHAR(255)"))
+                    print("[MIGRATION] Added a2a_search_query to worker_agents")
                 if "a2a_auth_type" not in col_names:
                     sync_conn.execute(text("ALTER TABLE worker_agents ADD a2a_auth_type VARCHAR(50)"))
                     print("[MIGRATION] Added a2a_auth_type to worker_agents")
@@ -677,6 +842,17 @@ async def migrate_worker_agents_tables(conn):
                 sync_conn.execute(text("UPDATE worker_agents SET response_mode = 'supervised' WHERE response_mode IS NULL"))
                 sync_conn.execute(text("UPDATE worker_agents SET a2a_continuation_enabled = 1 WHERE a2a_continuation_enabled IS NULL"))
                 sync_conn.execute(text("UPDATE worker_agents SET delegation_input_mode = 'supervisor_task' WHERE delegation_input_mode IS NULL"))
+                sync_conn.execute(text("""
+                    UPDATE worker_agents
+                    SET
+                        a2a_catalog_url = COALESCE(
+                            a2a_catalog_url,
+                            'https://fa-esec-dev23-saasfademo1.ds-fa.oraclepdemos.com/api/fusion-ai/orchestrator/a2a/v1/agents/search'
+                        ),
+                        a2a_search_query = COALESCE(a2a_search_query, 'Helpdesk'),
+                        a2a_discovery_url = NULL
+                    WHERE a2a_discovery_url = 'https://fa-esec-dev23-saasfademo1.ds-fa.oraclepdemos.com/api/fusion-ai/orchestrator/a2a/v1/L1_HELPDESK_TC_V1/.well-known/agent.json'
+                """))
             
             if "worker_agent_tool_mappings" not in names:
                 WorkerAgentToolMapping.__table__.create(sync_conn, checkfirst=True)

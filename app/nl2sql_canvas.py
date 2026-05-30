@@ -19,7 +19,7 @@ NL2SQL_TOOL_SUFFIXES = (
 
 
 def is_nl2sql_tool(tool_name: str) -> bool:
-    name = (tool_name or "").strip()
+    name = (tool_name or "").strip().lower()
     return any(name.endswith(suffix) for suffix in NL2SQL_TOOL_SUFFIXES)
 
 
@@ -742,10 +742,11 @@ def _normalize_schema_candidates(value: Any) -> List[Dict[str, Any]]:
 
 def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: Any) -> Optional[Dict[str, Any]]:
     name = (tool_name or "").strip()
+    normalized_name = name.lower()
     args = args if isinstance(args, dict) else {}
     parsed = _parse_json_maybe(result)
 
-    if name.endswith("determine_subject_area"):
+    if normalized_name.endswith("determine_subject_area"):
         subject_area = _build_subject_area_summary(parsed)
         subject_area_name = str(subject_area.get("subject_area_name") or "").strip()
         return {
@@ -759,7 +760,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
-    if name.endswith("execute_read_only_sql"):
+    if normalized_name.endswith("execute_read_only_sql"):
         rows = _normalize_rows(parsed)
         sql_query = str(args.get("sql_query") or "").strip()
         sql_tables = _extract_table_names_from_sql(sql_query)
@@ -863,7 +864,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
         )
         return payload
 
-    if name.endswith("get_sample_data"):
+    if normalized_name.endswith("get_sample_data"):
         rows = _normalize_rows(parsed)
         columns = list(rows[0].keys()) if rows else []
         table_name = str(args.get("table_name") or "").strip()
@@ -885,7 +886,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
-    if name.endswith("get_table_metadata"):
+    if normalized_name.endswith("get_table_metadata"):
         table_names = str(args.get("table_names") or args.get("table_name") or "").strip()
         columns = _extract_columns_from_metadata_text(parsed)
         metadata_tables = _parse_table_names_arg(table_names)
@@ -905,7 +906,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
-    if name.endswith("search_schema_objects"):
+    if normalized_name.endswith("search_schema_objects"):
         candidates = _normalize_schema_candidates(parsed)
         return {
             "tool_name": name,
@@ -919,7 +920,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
-    if name.endswith("analyze_data_insights"):
+    if normalized_name.endswith("analyze_data_insights"):
         insights = _parse_analysis_report(parsed)
         return {
             "tool_name": name,
