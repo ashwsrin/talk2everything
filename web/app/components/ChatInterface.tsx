@@ -56,7 +56,7 @@ function buildNL2SQLStateFromArtifacts(
 ): NL2SQLState {
   const nextTableName = typeof artifacts.table_name === 'string' && artifacts.table_name
     ? artifacts.table_name
-    : 'AI_FCCS_RATIOS_V';
+    : '';
   const nextTableCandidates = Array.isArray(artifacts.table_candidates)
     ? artifacts.table_candidates as NL2SQLState['tableCandidates']
     : [];
@@ -759,7 +759,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         query: nl2sqlState.originalQuery,
-        table_name: nl2sqlState.tableName || 'AI_FCCS_RATIOS_V',
+        table_name: nl2sqlState.tableName || '',
       }),
       signal: controller.signal,
     })
@@ -889,7 +889,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         isVisible: true,
         detectedToolName: event.tool_name ? String(event.tool_name) : prev.detectedToolName,
         runStatus: 'running',
-        tableName: event.table_name ? String(event.table_name) : prev.tableName || 'AI_FCCS_RATIOS_V',
+        tableName: event.table_name ? String(event.table_name) : prev.tableName,
       }));
       return;
     }

@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.mcp_manager import ACTIVE_TOOLS
 
-DEFAULT_TABLE_NAME = "AI_FCCS_RATIOS_V"
+DEFAULT_TABLE_NAME = ""
 _CACHE_TTL_SECONDS = 300
 
 _schema_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -98,7 +98,7 @@ _MONTH_NAMES = {
 
 def _normalize_table_name(table_name: Optional[str]) -> str:
     raw = (table_name or "").strip().upper()
-    return raw or DEFAULT_TABLE_NAME
+    return raw
 
 
 def _cache_is_fresh(ts: float) -> bool:
@@ -254,11 +254,16 @@ def _build_schema_options_from_columns(columns: List[Dict[str, str]]) -> Dict[st
 
 
 def _fallback_schema_options(table_name: str) -> Optional[Dict[str, Any]]:
-    return _FALLBACK_SCHEMA_MAP.get(_normalize_table_name(table_name))
+    normalized = _normalize_table_name(table_name)
+    if not normalized:
+        return None
+    return _FALLBACK_SCHEMA_MAP.get(normalized)
 
 
 async def get_schema_options(table_name: Optional[str]) -> Dict[str, Any]:
     normalized = _normalize_table_name(table_name)
+    if not normalized:
+        raise ValueError("No table selected yet")
     async with _cache_lock:
         cached = _schema_cache.get(normalized)
         if cached and _cache_is_fresh(cached[0]):
@@ -386,10 +391,12 @@ def _dedupe_tokens(tokens: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 
 async def parse_intent(query: str, table_name: Optional[str]) -> Tuple[List[Dict[str, str]], float]:
-    schema_options = await get_schema_options(table_name)
     query_text = (query or "").strip()
     query_lower = query_text.lower()
-    tokens = _match_schema_terms(query_lower, schema_options)
+    tokens: List[Dict[str, str]] = []
+    if _normalize_table_name(table_name):
+        schema_options = await get_schema_options(table_name)
+        tokens.extend(_match_schema_terms(query_lower, schema_options))
     tokens.extend(_detect_period_tokens(query_text, query_lower))
     tokens.extend(_detect_filter_tokens(query_lower))
     tokens.extend(_detect_action_tokens(query_lower))

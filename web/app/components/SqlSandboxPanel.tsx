@@ -24,11 +24,48 @@ interface SqlSandboxPanelProps {
     apiBaseUrl: string;
     conversationId: number | null;
     messageId: string;
-    messages: any[];
+    messages: unknown[];
     userQuestion?: string;
     disableEdit?: boolean;
     dashboardsEnabled?: boolean;
     onSandboxRun: (editedSql: string) => void;
+}
+
+type DashboardOption = { id: number; name: string };
+
+type DashboardSuggestion = {
+    title: string;
+    viz_type: string;
+    x_field?: string | null;
+    y_field?: string | null;
+    z_field?: string | null;
+    size: 'small' | 'medium' | 'large';
+    vega_spec?: Record<string, unknown>;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function apiErrorMessage(data: unknown, fallback: string): string {
+    if (isRecord(data) && typeof data.detail === 'string') return data.detail;
+    if (typeof data === 'string' && data) return data;
+    return fallback;
+}
+
+function normalizeSuggestion(value: unknown): DashboardSuggestion | null {
+    if (!isRecord(value) || typeof value.viz_type !== 'string') return null;
+    const rawSize = typeof value.size === 'string' ? value.size : 'medium';
+    const size = rawSize === 'small' || rawSize === 'large' ? rawSize : 'medium';
+    return {
+        title: typeof value.title === 'string' ? value.title : 'Visualization',
+        viz_type: value.viz_type,
+        x_field: typeof value.x_field === 'string' ? value.x_field : null,
+        y_field: typeof value.y_field === 'string' ? value.y_field : null,
+        z_field: typeof value.z_field === 'string' ? value.z_field : null,
+        size,
+        vega_spec: isRecord(value.vega_spec) ? value.vega_spec : undefined,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -52,16 +89,8 @@ export default function SqlSandboxPanel({
     const [addSaving, setAddSaving] = useState(false);
     const [addError, setAddError] = useState<string | null>(null);
     const [addSuccess, setAddSuccess] = useState<string | null>(null);
-    const [dashboards, setDashboards] = useState<Array<{ id: number; name: string }>>([]);
-    const [suggestions, setSuggestions] = useState<Array<{
-        title: string;
-        viz_type: string;
-        x_field?: string | null;
-        y_field?: string | null;
-        z_field?: string | null;
-        size: 'small' | 'medium' | 'large';
-        vega_spec?: Record<string, unknown>;
-    }>>([]);
+    const [dashboards, setDashboards] = useState<DashboardOption[]>([]);
+    const [suggestions, setSuggestions] = useState<DashboardSuggestion[]>([]);
     const [selectedSuggestionIndex, setSelectedSuggestionIndex] = useState(0);
     const [targetMode, setTargetMode] = useState<'existing' | 'new'>('existing');
     const [selectedDashboardId, setSelectedDashboardId] = useState<number | null>(null);
@@ -106,7 +135,7 @@ export default function SqlSandboxPanel({
         onSandboxRun(editedSql);
     }, [editedSql, onSandboxRun]);
 
-    const parseResponse = useCallback(async (response: Response): Promise<any> => {
+    const parseResponse = useCallback(async (response: Response): Promise<unknown> => {
         const text = await response.text();
         if (!text) return null;
         try {
@@ -117,6 +146,15 @@ export default function SqlSandboxPanel({
     }, []);
 
     const formatVizTypeLabel = useCallback((vizType: string): string => {
+        const labels: Record<string, string> = {
+            combo: 'Bar + Line',
+            grouped_bar: 'Grouped Bar',
+            stacked_bar: 'Stacked Bar',
+            normalized_stacked_bar: '100% Stacked Bar',
+            scatter_bubble: 'Scatter Bubble',
+            kpi: 'KPI',
+        };
+        if (labels[vizType]) return labels[vizType];
         return (vizType || '')
             .split('_')
             .map((p) => p ? p[0].toUpperCase() + p.slice(1) : p)
@@ -137,19 +175,18 @@ export default function SqlSandboxPanel({
             });
             const data = await parseResponse(response);
             if (!response.ok) {
-                throw new Error(
-                    (typeof data === 'object' && data?.detail) ||
-                    (typeof data === 'string' && data) ||
-                    'Failed to fetch dashboard suggestions'
-                );
+                throw new Error(apiErrorMessage(data, 'Failed to fetch dashboard suggestions'));
             }
-            const dashboardList = Array.isArray(data?.dashboards) ? data.dashboards : [];
-            const suggestionList = Array.isArray(data?.suggestions) ? data.suggestions : [];
+            const dashboardList = isRecord(data) && Array.isArray(data.dashboards) ? data.dashboards : [];
+            const suggestionList = isRecord(data) && Array.isArray(data.suggestions) ? data.suggestions : [];
             const normalizedDashboards = dashboardList
-                .filter((d: any) => typeof d?.id === 'number' && typeof d?.name === 'string')
-                .map((d: any) => ({ id: d.id, name: d.name }));
+                .filter((d): d is DashboardOption => isRecord(d) && typeof d.id === 'number' && typeof d.name === 'string')
+                .map((d) => ({ id: d.id, name: d.name }));
+            const normalizedSuggestions = suggestionList
+                .map(normalizeSuggestion)
+                .filter((s): s is DashboardSuggestion => !!s);
             setDashboards(normalizedDashboards);
-            setSuggestions(suggestionList);
+            setSuggestions(normalizedSuggestions);
             setSelectedSuggestionIndex(0);
             if (normalizedDashboards.length > 0) {
                 setTargetMode('existing');
@@ -248,13 +285,9 @@ export default function SqlSandboxPanel({
                 });
                 const createData = await parseResponse(createRes);
                 if (!createRes.ok) {
-                    throw new Error(
-                        (typeof createData === 'object' && createData?.detail) ||
-                        (typeof createData === 'string' && createData) ||
-                        'Failed to create dashboard'
-                    );
+                    throw new Error(apiErrorMessage(createData, 'Failed to create dashboard'));
                 }
-                dashboardId = createData.id;
+                dashboardId = isRecord(createData) && typeof createData.id === 'number' ? createData.id : null;
             }
             if (!dashboardId) {
                 throw new Error('Please select a dashboard.');
@@ -275,11 +308,7 @@ export default function SqlSandboxPanel({
             });
             const vizData = await parseResponse(createVizRes);
             if (!createVizRes.ok) {
-                throw new Error(
-                    (typeof vizData === 'object' && vizData?.detail) ||
-                    (typeof vizData === 'string' && vizData) ||
-                    'Failed to add visualization'
-                );
+                throw new Error(apiErrorMessage(vizData, 'Failed to add visualization'));
             }
             setAddSuccess('Visualization added to dashboard.');
             setTimeout(() => {

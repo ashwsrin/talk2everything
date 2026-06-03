@@ -7,6 +7,7 @@ import { useApiConfig } from '../contexts/ApiConfigContext';
 import { usePathname } from 'next/navigation';
 
 const THEME_OPTIONS = [
+  { id: 'ross-stores' as const, label: 'Ross Stores' },
   { id: 'light' as const, label: 'Basic Light' },
   { id: 'dark' as const, label: 'Basic Dark' },
   { id: 'redwood-light' as const, label: 'Redwood Light (Warm Neutral + Redwood Red)' },
@@ -31,6 +32,7 @@ export default function Header() {
   const isDashboardView = pathname?.startsWith('/dashboard/');
   const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   const currentThemeLabel = THEME_OPTIONS.find((o) => o.id === theme)?.label ?? theme;
+  const isRossTheme = theme === 'ross-stores';
 
   const fetchDashboards = useCallback(async () => {
     try {
@@ -88,14 +90,29 @@ export default function Header() {
     <header className="w-full h-14 bg-app-surface border-b border-app-border flex items-center justify-between px-6 z-50">
       {/* Logo Section */}
       <div className="flex items-center gap-2">
-        <img
-          src="/logo.png"
-          alt="Talk2Everything"
-          className="h-9 w-9 object-contain"
-        />
-        <h1 className="text-2xl font-bold text-app-text">
-          Talk2Everything
-        </h1>
+        {isRossTheme ? (
+          <div className="flex items-center gap-4">
+            <img
+              src="/ross-logo.png"
+              alt="Ross Stores"
+              className="h-9 w-auto object-contain"
+            />
+            <span className="border-l border-app-border pl-4 text-[1.375rem] font-semibold leading-none text-app-text">
+              Talk2Data
+            </span>
+          </div>
+        ) : (
+          <>
+            <img
+              src="/logo.png"
+              alt="Talk2Everything"
+              className="h-9 w-9 object-contain"
+            />
+            <h1 className="text-2xl font-bold text-app-text">
+              Talk2Everything
+            </h1>
+          </>
+        )}
       </div>
 
       {/* Actions Section */}

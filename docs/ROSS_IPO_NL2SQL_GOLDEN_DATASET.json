@@ -1,0 +1,178 @@
+[
+  {
+    "id": "ROSS-IPO-EASY-01",
+    "subject_area": "Purchase Order Selection",
+    "difficulty": "easy",
+    "question": "How many open purchase orders and units are currently assigned to each distribution center?",
+    "tables": ["IPO_DEMO_PURCHASE_ORDERS", "IPO_DEMO_DCS"],
+    "sql": "SELECT d.code AS current_dc,\n       d.name AS distribution_center_name,\n       COUNT(*) AS po_count,\n       SUM(po.units) AS total_units\nFROM IPO_DEMO_PURCHASE_ORDERS po\nJOIN IPO_DEMO_DCS d\n  ON d.id = po.current_assigned_dc_id\nWHERE po.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND po.status = 'OPEN'\nGROUP BY d.code, d.name\nORDER BY total_units DESC, current_dc"
+  },
+  {
+    "id": "ROSS-IPO-EASY-02",
+    "subject_area": "Purchase Order Selection",
+    "difficulty": "easy",
+    "question": "Which vendors have the highest inbound unit volume?",
+    "tables": ["IPO_DEMO_PURCHASE_ORDERS"],
+    "sql": "SELECT po.vendor_name,\n       COUNT(*) AS po_count,\n       SUM(po.units) AS total_units,\n       ROUND(SUM(po.transport_cost_estimate), 2) AS estimated_transport_cost\nFROM IPO_DEMO_PURCHASE_ORDERS po\nWHERE po.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nGROUP BY po.vendor_name\nORDER BY total_units DESC, estimated_transport_cost DESC\nFETCH FIRST 10 ROWS ONLY"
+  },
+  {
+    "id": "ROSS-IPO-EASY-03",
+    "subject_area": "PO Window",
+    "difficulty": "easy",
+    "question": "Which POs fall in the Daily Short Horizon PO window from May 30, 2026 through June 13, 2026?",
+    "tables": ["IPO_WEATHER_INCIDENT_PO_ROWS", "IPO_WEATHER_INCIDENT_PO_18FE58"],
+    "sql": "SELECT po.po_number,\n       po.vendor,\n       details.product_group,\n       details.ship_date,\n       po.current_dc,\n       po.units\nFROM IPO_WEATHER_INCIDENT_PO_ROWS po\nJOIN IPO_WEATHER_INCIDENT_PO_18FE58 details\n  ON details.id = po.id\n AND details.run_id = po.run_id\nWHERE po.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND TO_DATE(details.ship_date, 'MM/DD/YYYY') BETWEEN DATE '2026-05-30' AND DATE '2026-06-13'\nORDER BY TO_DATE(details.ship_date, 'MM/DD/YYYY'), po.po_number"
+  },
+  {
+    "id": "ROSS-IPO-EASY-04",
+    "subject_area": "Distribution Center Health",
+    "difficulty": "easy",
+    "question": "Which distribution centers are over capacity, under capacity, or healthy by month?",
+    "tables": ["IPO_DC_HEALTH"],
+    "sql": "SELECT month,\n       dc_code,\n       status,\n       units,\n       min AS min_units,\n       target AS target_units,\n       max AS max_units\nFROM IPO_DC_HEALTH\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY month, status, dc_code"
+  },
+  {
+    "id": "ROSS-IPO-EASY-05",
+    "subject_area": "Scenario Planning",
+    "difficulty": "easy",
+    "question": "What scenarios are available and what is their status?",
+    "tables": ["IPO_DEMO_SCENARIOS"],
+    "sql": "SELECT id AS scenario_id,\n       name AS scenario_name,\n       month,\n       status,\n       created_by,\n       notes\nFROM IPO_DEMO_SCENARIOS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY month, status, scenario_name"
+  },
+  {
+    "id": "ROSS-IPO-EASY-06",
+    "subject_area": "Publish Readiness",
+    "difficulty": "easy",
+    "question": "Which scenarios are safe to publish and what savings are expected?",
+    "tables": ["IPO_PUBLISH_READINESS", "IPO_DEMO_SCENARIOS"],
+    "sql": "SELECT s.name AS scenario_name,\n       pr.publish_safe,\n       pr.assignments_to_update,\n       pr.estimated_savings,\n       pr.post_publish_hard_breaches,\n       pr.active_dc_groups\nFROM IPO_PUBLISH_READINESS pr\nJOIN IPO_DEMO_SCENARIOS s\n  ON s.id = pr.scenario_id\n AND s.run_id = pr.run_id\nWHERE pr.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY pr.publish_safe DESC, pr.estimated_savings DESC"
+  },
+  {
+    "id": "ROSS-IPO-EASY-07",
+    "subject_area": "Data Governance",
+    "difficulty": "easy",
+    "question": "Which data feeds are warning, blocked, or near edge?",
+    "tables": ["IPO_DATA_CATALOG_STATUS"],
+    "sql": "SELECT name AS data_feed,\n       owner,\n       source_system,\n       freshness_status,\n       confidence_pct,\n       issue_flag\nFROM IPO_DATA_CATALOG_STATUS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND freshness_status IN ('warning', 'blocked', 'near-edge')\nORDER BY confidence_pct ASC, data_feed"
+  },
+  {
+    "id": "ROSS-IPO-EASY-08",
+    "subject_area": "NL2SQL Metadata",
+    "difficulty": "easy",
+    "question": "Which NL2SQL objects should I use for purchase order analytics?",
+    "tables": ["IPO_NL2SQL_OBJECTS"],
+    "sql": "SELECT table_name,\n       business_name,\n       subject_area,\n       row_count,\n       description\nFROM IPO_NL2SQL_OBJECTS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND subject_area = 'Purchase Orders'\nORDER BY row_count DESC, table_name"
+  },
+  {
+    "id": "ROSS-IPO-MOD-01",
+    "subject_area": "Distribution Center Capacity",
+    "difficulty": "moderate",
+    "question": "Which DCs have projected capacity exceptions in the control tower?",
+    "tables": ["IPO_CONTROL_CENTER_DERI_7E034A"],
+    "sql": "SELECT month,\n       dc,\n       bu,\n       projected_status,\n       projected AS projected_units_k,\n       min AS min_units_k,\n       max AS max_units_k,\n       projected_util,\n       projected_preticket_status,\n       projected_flow_status\nFROM IPO_CONTROL_CENTER_DERI_7E034A\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND projected_status <> 'On Plan'\nORDER BY month, projected_status, projected_util DESC, dc"
+  },
+  {
+    "id": "ROSS-IPO-MOD-02",
+    "subject_area": "Distribution Center Capacity",
+    "difficulty": "moderate",
+    "question": "Which DCs have the biggest projected change from current units?",
+    "tables": ["IPO_CONTROL_CENTER_DERI_7E034A"],
+    "sql": "SELECT month,\n       dc,\n       bu,\n       src_current AS current_units_k,\n       projected AS projected_units_k,\n       ROUND(projected - src_current, 1) AS projected_change_k,\n       current_status,\n       projected_status\nFROM IPO_CONTROL_CENTER_DERI_7E034A\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY ABS(projected - src_current) DESC, month, dc\nFETCH FIRST 10 ROWS ONLY"
+  },
+  {
+    "id": "ROSS-IPO-MOD-03",
+    "subject_area": "PO Flow and Packaway",
+    "difficulty": "moderate",
+    "question": "What is the flow versus packaway mix by current DC?",
+    "tables": ["IPO_DEMO_PURCHASE_ORDERS", "IPO_DEMO_DCS"],
+    "sql": "SELECT d.code AS current_dc,\n       COUNT(*) AS po_count,\n       SUM(po.units) AS total_units,\n       ROUND(AVG(po.flow_percent), 1) AS avg_flow_pct,\n       ROUND(AVG(po.packaway_percent), 1) AS avg_packaway_pct\nFROM IPO_DEMO_PURCHASE_ORDERS po\nJOIN IPO_DEMO_DCS d\n  ON d.id = po.current_assigned_dc_id\nWHERE po.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nGROUP BY d.code\nORDER BY avg_flow_pct DESC, total_units DESC"
+  },
+  {
+    "id": "ROSS-IPO-MOD-04",
+    "subject_area": "PO Risk and Locks",
+    "difficulty": "moderate",
+    "question": "How much PO volume is locked, import, POE, or domestic?",
+    "tables": ["IPO_DEMO_PURCHASE_ORDERS"],
+    "sql": "SELECT CASE\n         WHEN is_locked = 1 THEN 'Locked'\n         WHEN is_import = 1 THEN 'Import'\n         WHEN is_poe = 1 THEN 'POE'\n         WHEN is_domestic = 1 THEN 'Domestic'\n         ELSE 'Other'\n       END AS po_segment,\n       COUNT(*) AS po_count,\n       SUM(units) AS total_units,\n       ROUND(SUM(transport_cost_estimate), 2) AS estimated_transport_cost\nFROM IPO_DEMO_PURCHASE_ORDERS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nGROUP BY CASE\n         WHEN is_locked = 1 THEN 'Locked'\n         WHEN is_import = 1 THEN 'Import'\n         WHEN is_poe = 1 THEN 'POE'\n         WHEN is_domestic = 1 THEN 'Domestic'\n         ELSE 'Other'\n       END\nORDER BY total_units DESC"
+  },
+  {
+    "id": "ROSS-IPO-MOD-05",
+    "subject_area": "Scenario Assignment",
+    "difficulty": "moderate",
+    "question": "For the Balanced Network scenario, where are POs assigned and what is the transport cost?",
+    "tables": ["IPO_DEMO_SCENARIO_ASSIGNMENTS", "IPO_DEMO_SCENARIOS", "IPO_DEMO_DCS"],
+    "sql": "SELECT s.name AS scenario_name,\n       d.code AS assigned_dc,\n       COUNT(*) AS assigned_po_count,\n       ROUND(SUM(sa.transport_cost), 2) AS total_transport_cost,\n       ROUND(AVG(sa.final_score), 4) AS avg_final_score\nFROM IPO_DEMO_SCENARIO_ASSIGNMENTS sa\nJOIN IPO_DEMO_SCENARIOS s\n  ON s.id = sa.scenario_id\n AND s.run_id = sa.run_id\nJOIN IPO_DEMO_DCS d\n  ON d.id = sa.assigned_dc_id\n AND d.run_id = sa.run_id\nWHERE sa.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND s.name = 'Balanced Network'\nGROUP BY s.name, d.code\nORDER BY total_transport_cost DESC, assigned_dc"
+  },
+  {
+    "id": "ROSS-IPO-MOD-06",
+    "subject_area": "Weather Incident Recovery",
+    "difficulty": "moderate",
+    "question": "Which weather incident POs are flagged for movement and why?",
+    "tables": ["IPO_WEATHER_INCIDENT_AS_53FD9B"],
+    "sql": "SELECT po_number,\n       vendor,\n       current_dc,\n       new_dc,\n       units,\n       sku_release_type,\n       reason\nFROM IPO_WEATHER_INCIDENT_AS_53FD9B\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND flagged = 1\nORDER BY units DESC, po_number"
+  },
+  {
+    "id": "ROSS-IPO-MOD-07",
+    "subject_area": "Constraint Management",
+    "difficulty": "moderate",
+    "question": "Which hard scenario constraints are active by month?",
+    "tables": ["IPO_CONSTRAINT_POLICIES", "IPO_DEMO_SCENARIOS"],
+    "sql": "SELECT s.name AS scenario_name,\n       cp.month,\n       cp.constraint AS constraint_name,\n       cp.context,\n       cp.min,\n       cp.target,\n       cp.max,\n       cp.alert_enabled\nFROM IPO_CONSTRAINT_POLICIES cp\nJOIN IPO_DEMO_SCENARIOS s\n  ON s.id = cp.scenario_id\n AND s.run_id = cp.run_id\nWHERE cp.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND cp.is_hard = 1\nORDER BY cp.month, scenario_name, constraint_name"
+  },
+  {
+    "id": "ROSS-IPO-MOD-08",
+    "subject_area": "NL2SQL Metadata",
+    "difficulty": "moderate",
+    "question": "Which purchase order columns are measures and how should they be aggregated?",
+    "tables": ["IPO_NL2SQL_COLUMNS"],
+    "sql": "SELECT table_name,\n       column_name,\n       business_name,\n       semantic_type,\n       default_aggregation,\n       unit,\n       description\nFROM IPO_NL2SQL_COLUMNS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND table_name = 'IPO_DEMO_PURCHASE_ORDERS'\n  AND is_measure = 1\nORDER BY default_aggregation, column_name"
+  },
+  {
+    "id": "ROSS-IPO-HARD-01",
+    "subject_area": "Optimization Value",
+    "difficulty": "hard",
+    "question": "Which scenario assignments appear to reduce transport cost versus the current PO estimate?",
+    "tables": ["IPO_DEMO_SCENARIO_ASSIGNMENTS", "IPO_DEMO_PURCHASE_ORDERS", "IPO_DEMO_SCENARIOS", "IPO_DEMO_DCS"],
+    "sql": "WITH assignment_cost AS (\n    SELECT s.name AS scenario_name,\n           d.code AS assigned_dc,\n           po.po_number,\n           po.vendor_name,\n           po.units,\n           po.transport_cost_estimate AS current_cost_estimate,\n           sa.transport_cost AS scenario_transport_cost,\n           po.transport_cost_estimate - sa.transport_cost AS estimated_savings\n    FROM IPO_DEMO_SCENARIO_ASSIGNMENTS sa\n    JOIN IPO_DEMO_PURCHASE_ORDERS po\n      ON po.id = sa.po_id\n     AND po.run_id = sa.run_id\n    JOIN IPO_DEMO_SCENARIOS s\n      ON s.id = sa.scenario_id\n     AND s.run_id = sa.run_id\n    JOIN IPO_DEMO_DCS d\n      ON d.id = sa.assigned_dc_id\n     AND d.run_id = sa.run_id\n    WHERE sa.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n)\nSELECT scenario_name,\n       assigned_dc,\n       COUNT(*) AS po_count,\n       SUM(units) AS total_units,\n       ROUND(SUM(estimated_savings), 2) AS estimated_transport_savings,\n       ROUND(AVG(estimated_savings), 2) AS avg_savings_per_po\nFROM assignment_cost\nWHERE estimated_savings > 0\nGROUP BY scenario_name, assigned_dc\nORDER BY estimated_transport_savings DESC, assigned_dc"
+  },
+  {
+    "id": "ROSS-IPO-HARD-02",
+    "subject_area": "Capacity Recovery Narrative",
+    "difficulty": "hard",
+    "question": "For the weather incident, what volume moves away from CVDC and where does it land?",
+    "tables": ["IPO_WEATHER_INCIDENT_AS_53FD9B", "IPO_WEATHER_INCIDENT_CAPACITY"],
+    "sql": "SELECT a.current_dc,\n       a.new_dc,\n       COUNT(*) AS po_count,\n       SUM(a.units) AS moved_units,\n       c.impacted_dc,\n       c.fallback_dc,\n       c.lost_capacity_units,\n       c.reduced_min,\n       c.reduced_max\nFROM IPO_WEATHER_INCIDENT_AS_53FD9B a\nCROSS JOIN IPO_WEATHER_INCIDENT_CAPACITY c\nWHERE a.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND c.run_id = a.run_id\n  AND a.flagged = 1\nGROUP BY a.current_dc, a.new_dc, c.impacted_dc, c.fallback_dc, c.lost_capacity_units, c.reduced_min, c.reduced_max\nORDER BY moved_units DESC"
+  },
+  {
+    "id": "ROSS-IPO-HARD-03",
+    "subject_area": "Planner Action List",
+    "difficulty": "hard",
+    "question": "Which DCs should planners focus on when projected over-capacity intersects with high inbound PO volume?",
+    "tables": ["IPO_CONTROL_CENTER_DERI_7E034A", "IPO_DEMO_PURCHASE_ORDERS", "IPO_DEMO_DCS"],
+    "sql": "WITH po_volume AS (\n    SELECT d.code AS dc,\n           SUM(po.units) AS po_units,\n           COUNT(*) AS po_count\n    FROM IPO_DEMO_PURCHASE_ORDERS po\n    JOIN IPO_DEMO_DCS d\n      ON d.id = po.current_assigned_dc_id\n     AND d.run_id = po.run_id\n    WHERE po.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n    GROUP BY d.code\n)\nSELECT cc.month,\n       cc.dc,\n       cc.projected_status,\n       cc.projected AS projected_units_k,\n       cc.max AS max_units_k,\n       cc.projected_util,\n       NVL(pv.po_count, 0) AS current_po_count,\n       NVL(pv.po_units, 0) AS current_po_units\nFROM IPO_CONTROL_CENTER_DERI_7E034A cc\nLEFT JOIN po_volume pv\n  ON pv.dc = cc.dc\nWHERE cc.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND cc.projected_status = 'Over Capacity'\nORDER BY cc.projected_util DESC, current_po_units DESC, cc.dc"
+  },
+  {
+    "id": "ROSS-IPO-HARD-04",
+    "subject_area": "Publish Gate",
+    "difficulty": "hard",
+    "question": "Which scenarios have publish blockers, hard breaches, and expected savings?",
+    "tables": ["IPO_PUBLISH_READINESS", "IPO_DEMO_SCENARIOS", "IPO_CONSTRAINT_POLICIES"],
+    "sql": "WITH hard_constraints AS (\n    SELECT scenario_id,\n           run_id,\n           COUNT(*) AS hard_constraint_count\n    FROM IPO_CONSTRAINT_POLICIES\n    WHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n      AND is_hard = 1\n    GROUP BY scenario_id, run_id\n)\nSELECT s.name AS scenario_name,\n       s.status AS scenario_status,\n       pr.publish_safe,\n       pr.assignments_to_update,\n       pr.estimated_savings,\n       pr.post_publish_hard_breaches,\n       NVL(hc.hard_constraint_count, 0) AS hard_constraint_count\nFROM IPO_PUBLISH_READINESS pr\nJOIN IPO_DEMO_SCENARIOS s\n  ON s.id = pr.scenario_id\n AND s.run_id = pr.run_id\nLEFT JOIN hard_constraints hc\n  ON hc.scenario_id = pr.scenario_id\n AND hc.run_id = pr.run_id\nWHERE pr.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY pr.publish_safe ASC, pr.post_publish_hard_breaches DESC, pr.estimated_savings DESC"
+  },
+  {
+    "id": "ROSS-IPO-HARD-05",
+    "subject_area": "Narrative Readiness",
+    "difficulty": "hard",
+    "question": "What are the strongest business metrics to narrate from the IPO portal data?",
+    "tables": ["IPO_OVERVIEW_METRICS", "IPO_DEMO_SCENARIOS", "IPO_PUBLISH_READINESS"],
+    "sql": "SELECT s.name AS scenario_name,\n       om.month,\n       om.open_pos,\n       om.changeable_pos,\n       ROUND(om.predicted_ib_cost, 2) AS predicted_inbound_cost,\n       om.capacity_risk_count,\n       om.vendor_split_count,\n       pr.assignments_to_update,\n       pr.estimated_savings,\n       pr.publish_safe\nFROM IPO_OVERVIEW_METRICS om\nJOIN IPO_DEMO_SCENARIOS s\n  ON s.id = om.scenario_id\n AND s.run_id = om.run_id\nLEFT JOIN IPO_PUBLISH_READINESS pr\n  ON pr.scenario_id = om.scenario_id\n AND pr.run_id = om.run_id\nWHERE om.run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\nORDER BY om.month, pr.estimated_savings DESC, scenario_name"
+  },
+  {
+    "id": "ROSS-IPO-HARD-06",
+    "subject_area": "NL2SQL Metadata",
+    "difficulty": "hard",
+    "question": "Show the recommended join hints for the key Ross IPO NL2SQL objects.",
+    "tables": ["IPO_NL2SQL_OBJECTS"],
+    "sql": "SELECT table_name,\n       business_name,\n       subject_area,\n       grain,\n       join_hints,\n       nl2sql_prompt\nFROM IPO_NL2SQL_OBJECTS\nWHERE run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)\n  AND table_name IN (\n    'IPO_DEMO_PURCHASE_ORDERS',\n    'IPO_DEMO_DCS',\n    'IPO_DEMO_VENDORS',\n    'IPO_DEMO_SCENARIO_ASSIGNMENTS',\n    'IPO_DC_HEALTH',\n    'IPO_CONTROL_CENTER_DERI_7E034A',\n    'IPO_WEATHER_INCIDENT_PO_ROWS',\n    'IPO_WEATHER_INCIDENT_AS_53FD9B'\n  )\nORDER BY subject_area, table_name"
+  }
+]

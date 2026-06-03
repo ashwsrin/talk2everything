@@ -186,7 +186,7 @@ def list_subject_areas() -> list[str]:
                 return subject_areas
         except Exception as e:
             logger.warning("list_subject_areas fallback due to metadata lookup failure: %s", e)
-    return ["Finance", "Human Resources", "Supply Chain Management"]
+    return ["Ross IPO Inbound Planning & Optimization", "Finance", "Human Resources", "Supply Chain Management"]
 
 
 # --- Tool 2: search_schema_objects ---
@@ -220,6 +220,22 @@ def _tokenize_schema_query(text: str) -> list[str]:
 
 
 _FALLBACK_SUBJECT_AREA_TABLE_MAP: dict[str, list[dict[str, str]]] = {
+    "Ross IPO Inbound Planning & Optimization": [
+        {"table_name": "IPO_DEMO_PURCHASE_ORDERS", "table_role": "Inbound purchase order fact"},
+        {"table_name": "IPO_DEMO_DCS", "table_role": "Distribution center dimension"},
+        {"table_name": "IPO_DEMO_VENDORS", "table_role": "Vendor dimension"},
+        {"table_name": "IPO_DC_HEALTH", "table_role": "Distribution center capacity health"},
+        {"table_name": "IPO_CONTROL_CENTER_DERI_7E034A", "table_role": "Control tower network status"},
+        {"table_name": "IPO_DEMO_SCENARIOS", "table_role": "Scenario header"},
+        {"table_name": "IPO_DEMO_SCENARIO_ASSIGNMENTS", "table_role": "Scenario PO assignment recommendations"},
+        {"table_name": "IPO_CONSTRAINT_POLICIES", "table_role": "Optimization constraints and guardrails"},
+        {"table_name": "IPO_PUBLISH_READINESS", "table_role": "Publish readiness decision gate"},
+        {"table_name": "IPO_WEATHER_INCIDENT_PO_ROWS", "table_role": "Weather incident daily short-horizon PO list; join to PO_18FE58 for SHIP_DATE date windows"},
+        {"table_name": "IPO_WEATHER_INCIDENT_PO_18FE58", "table_role": "Weather incident PO ship-date and product details for short-horizon date filters"},
+        {"table_name": "IPO_WEATHER_INCIDENT_AS_53FD9B", "table_role": "Weather incident reroute recommendations"},
+        {"table_name": "IPO_NL2SQL_OBJECTS", "table_role": "Semantic table catalog"},
+        {"table_name": "IPO_NL2SQL_COLUMNS", "table_role": "Semantic column catalog"},
+    ],
     "Finance": [
         {"table_name": "AI_FCCS_RATIOS_V", "table_role": "Financial KPI and ratio view"},
         {"table_name": "AI_FCCS_ENTITY_VALUES_V", "table_role": "Entity-level financial values view"},
@@ -243,6 +259,49 @@ _FALLBACK_SUBJECT_AREA_TABLE_MAP: dict[str, list[dict[str, str]]] = {
 
 
 _FALLBACK_SUBJECT_AREA_SIGNAL_HINTS: dict[str, list[str]] = {
+    "Ross IPO Inbound Planning & Optimization": [
+        "ross ipo",
+        "ross stores ipo",
+        "inbound planning",
+        "inbound optimization",
+        "ipo portal",
+        "ipo control center",
+        "network status",
+        "control tower",
+        "purchase order",
+        "open POs",
+        "inbound units",
+        "distribution center",
+        "dc capacity",
+        "dc health",
+        "current assigned dc",
+        "optimized dc",
+        "vendor inbound volume",
+        "flow packaway",
+        "pre-ticket",
+        "projected utilization",
+        "over capacity",
+        "under capacity",
+        "scenario planning",
+        "balanced network",
+        "scenario assignment",
+        "transport cost",
+        "estimated savings",
+        "hard constraints",
+        "publish readiness",
+        "publish safe",
+        "weather incident",
+        "short horizon po window",
+        "daily short horizon po window",
+        "may 30 june 13",
+        "ship date window",
+        "inbound window bucket not date",
+        "join po rows to po details",
+        "cvdc",
+        "azdc",
+        "semantic catalog",
+        "join hints",
+    ],
     "Finance": [
         "finance",
         "financials",
@@ -704,6 +763,114 @@ def _wrap_text(text: str, width: int = 78) -> str:
     return "\n".join(out)
 
 
+def _read_lob_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if hasattr(value, "read"):
+        try:
+            return str(value.read() or "")
+        except Exception:
+            return ""
+    return str(value)
+
+
+def _fetch_semantic_table_metadata(conn: oracledb.Connection, table_name: str) -> dict[str, str]:
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT business_name,
+                   subject_area,
+                   grain,
+                   description,
+                   synonyms,
+                   common_questions,
+                   join_hints,
+                   annotations,
+                   nl2sql_prompt
+            FROM IPO_NL2SQL_OBJECTS
+            WHERE table_name = :tn
+              AND run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)
+            """,
+            tn=table_name,
+        )
+        row = cur.fetchone()
+        if not row:
+            return {}
+        names = [d[0].lower() for d in cur.description]
+        return {name: _read_lob_text(value).strip() for name, value in zip(names, row)}
+    except Exception as e:
+        logger.debug("No semantic table metadata for %s: %s", table_name, e)
+        return {}
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+
+def _fetch_semantic_column_metadata(conn: oracledb.Connection, table_name: str) -> dict[str, dict[str, str]]:
+    cur = None
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT column_name,
+                   business_name,
+                   description,
+                   semantic_type,
+                   is_measure,
+                   is_dimension,
+                   is_identifier,
+                   is_time,
+                   default_aggregation,
+                   unit,
+                   synonyms,
+                   examples,
+                   annotations
+            FROM IPO_NL2SQL_COLUMNS
+            WHERE table_name = :tn
+              AND run_id = (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS)
+            """,
+            tn=table_name,
+        )
+        names = [d[0].lower() for d in cur.description]
+        rows: dict[str, dict[str, str]] = {}
+        for row in cur.fetchall():
+            item = {name: _read_lob_text(value).strip() for name, value in zip(names, row)}
+            column_name = item.get("column_name", "").upper()
+            if column_name:
+                rows[column_name] = item
+        return rows
+    except Exception as e:
+        logger.debug("No semantic column metadata for %s: %s", table_name, e)
+        return {}
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+
+def _semantic_flags(item: dict[str, str]) -> str:
+    flags: list[str] = []
+    if str(item.get("is_time") or "0") == "1":
+        flags.append("time")
+    if str(item.get("is_measure") or "0") == "1":
+        flags.append("measure")
+    if str(item.get("is_dimension") or "0") == "1":
+        flags.append("dimension")
+    if str(item.get("is_identifier") or "0") == "1":
+        flags.append("identifier")
+    semantic_type = item.get("semantic_type") or ""
+    if semantic_type and semantic_type not in flags:
+        flags.insert(0, semantic_type)
+    return ", ".join(flags)
+
+
 def _fetch_table_metadata(conn: oracledb.Connection, table_name: str) -> str:
     """Fetch metadata for one table and return a Markdown section. On error raises."""
     # A. Columns + comments
@@ -731,6 +898,9 @@ def _fetch_table_metadata(conn: oracledb.Connection, table_name: str) -> str:
     tab_comment_row = cur.fetchone()
     table_comment = (tab_comment_row[0] or "").strip() if tab_comment_row else ""
     cur.close()
+
+    semantic_table = _fetch_semantic_table_metadata(conn, table_name)
+    semantic_columns = _fetch_semantic_column_metadata(conn, table_name)
 
     # B. Constraints P and R
     cur = conn.cursor()
@@ -802,6 +972,24 @@ def _fetch_table_metadata(conn: oracledb.Connection, table_name: str) -> str:
         for para in wrapped.split("\n"):
             lines.append(para)
         lines.append("")
+    if semantic_table:
+        lines.append("**Semantic Catalog Guidance:**")
+        lines.append("")
+        semantic_fields = [
+            ("Business name", "business_name"),
+            ("Subject area", "subject_area"),
+            ("Grain", "grain"),
+            ("Description", "description"),
+            ("Join hints", "join_hints"),
+            ("NL2SQL prompt", "nl2sql_prompt"),
+            ("Synonyms", "synonyms"),
+            ("Common questions", "common_questions"),
+        ]
+        for label, key in semantic_fields:
+            value = semantic_table.get(key, "")
+            if value:
+                lines.append(f"- **{label}:** {_wrap_text(value, 120)}")
+        lines.append("")
     if annotations_available and table_anns:
         lines.append("**Table Annotations:**")
         lines.append("")
@@ -821,6 +1009,21 @@ def _fetch_table_metadata(conn: oracledb.Connection, table_name: str) -> str:
         nullable = (r.get("NULLABLE") or "Y").upper()
         nullable_h = "No" if nullable == "N" else "Yes"
         comment_raw = (r.get("COMMENTS") or "").replace("\n", " ").strip()
+        semantic = semantic_columns.get(str(name).upper(), {})
+        semantic_parts: list[str] = []
+        if semantic.get("description") and semantic.get("description") != comment_raw:
+            semantic_parts.append(semantic["description"])
+        flags = _semantic_flags(semantic)
+        if flags:
+            semantic_parts.append(f"Semantic role: {flags}")
+        if semantic.get("default_aggregation"):
+            semantic_parts.append(f"Default aggregation: {semantic['default_aggregation']}")
+        if semantic.get("unit"):
+            semantic_parts.append(f"Unit: {semantic['unit']}")
+        if semantic.get("examples"):
+            semantic_parts.append(f"Examples: {semantic['examples']}")
+        if semantic_parts:
+            comment_raw = " ".join(part for part in [comment_raw, *semantic_parts] if part)
         comment = comment_raw if comment_raw else "(No description)"
         comment_esc = comment.replace("|", "(pipe)")  # keep table columns intact if description contains |
         if not annotations_available:

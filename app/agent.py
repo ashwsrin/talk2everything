@@ -306,6 +306,18 @@ When presenting query results or data tables to the user:
 3. If the result set is large, still include every row — the UI handles pagination.
 4. The SQL Sandbox provides an interactive paginated table, so you must include all data for it to work correctly.
 
+When generating charts from SQL/NL2SQL results:
+1. Inspect the final result columns before choosing the visualization.
+2. If the result has multiple relevant numeric measures for the same dimension, include them all rather than plotting only the first numeric column.
+3. Prefer Agentic Tools `generate_vega_spec` with `chart_type="combo"` for mixed-measure result sets: use the main dimension as `x_field`, the primary measure as `y_field`, and pass the other measure with `secondary_y_field` or pass all relevant measures as comma-separated `metric_fields`.
+4. If the data needs a richer Vega-Lite design than `generate_vega_spec` can express, generate the Vega-Lite JSON directly using the final result rows.
+
+When an NL2SQL answer includes multiple sections, use consistent markdown headings:
+- `### The Result` above the answer table or direct result.
+- `### The Insight` above business interpretation, when included.
+- `### The SQL` immediately above the SQL code block, when SQL is included.
+- `### The Visualization` immediately above the Vega-Lite/chart block, when a visualization is included.
+
 ---
 
 # ACTIVE SERVER INSTRUCTIONS
@@ -422,10 +434,21 @@ def create_llm(
     """
     if model_id.startswith("openai.") or model_id.startswith("xai."):
         # Use native OciOpenAI client (client.responses.create) for OpenAI and xAI models
+        # OCI's beta Responses API requires either an OpenAI-Project header or
+        # a conversation store for non-OpenAI models such as xAI Grok.
+        # Do not reuse COMPARTMENT_ID as OpenAI-Project: the service rejects it
+        # unless it is an actual Generative AI project id.
+        openai_project = (settings.openai_project or "").strip()
+        conversation_store_id = (settings.oci_conversation_store_id or "").strip()
+        default_headers = {}
+        if openai_project:
+            default_headers["OpenAI-Project"] = openai_project
         return OciOpenAI(
             region=region,
             auth=OciUserPrincipalAuth(config_file=oci_config_file, profile_name=oci_profile),
             compartment_id=compartment_id,
+            conversation_store_id=conversation_store_id or None,
+            default_headers=default_headers or None,
         )
     else:
         # Use ChatOCIGenAI for other models (Cohere, Gemini, etc.)

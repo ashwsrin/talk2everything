@@ -1,14 +1,12 @@
 'use client';
 
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useId, useMemo, useState } from 'react';
 import type { IntentToken, NL2SQLState } from '../../../lib/agui-state';
 
 const SAMPLE_VALUE_PREVIEW_LIMIT = 4;
 
 const TABS = [
   { key: 'overview', label: 'Overview' },
-  { key: 'schema', label: 'Schema' },
-  { key: 'lineage', label: 'Lineage' },
   { key: 'suggest', label: 'Suggest' },
 ] as const;
 
@@ -28,12 +26,6 @@ type PendingApproval = {
   primaryLabel: string;
   secondaryLabel: string;
 } | null;
-
-type LineageStage = {
-  key: string;
-  primary: string;
-  secondary: string;
-};
 
 type IntentSectionKey = 'metric' | 'dimension' | 'period' | 'filter' | 'action';
 
@@ -101,100 +93,6 @@ const INTENT_SECTION_META: Record<IntentSectionKey, {
     chipTone: 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/50 dark:bg-amber-500/10 dark:text-amber-200',
   },
 };
-
-function formatPlural(count: number, singular: string, plural = `${singular}s`) {
-  return `${count} ${count === 1 ? singular : plural}`;
-}
-
-function getFriendlyToolLabel(toolName: string | null | undefined) {
-  const name = (toolName || '').toLowerCase();
-  if (!name) return null;
-  if (name.includes('determine_subject_area')) return 'Subject-area routing';
-  if (name.includes('execute_read_only_sql') || name.includes('execute_sql')) return 'Read-only SQL';
-  if (name.includes('get_table_metadata')) return 'Metadata lookup';
-  if (name.includes('get_sample_data')) return 'Sample check';
-  if (name.includes('search_schema_objects') || name.includes('search_schema')) return 'Schema search';
-  if (name.includes('analyze_data')) return 'Insight analysis';
-  return toolName?.split('.').pop() || toolName || null;
-}
-
-function getLineageDurationLabel(state: NL2SQLState) {
-  const timestamps = state.lineage
-    .map((entry) => Date.parse(entry.timestamp || ''))
-    .filter((value) => Number.isFinite(value))
-    .sort((a, b) => a - b);
-  if (timestamps.length < 2) return null;
-
-  const durationMs = Math.max(0, timestamps[timestamps.length - 1] - timestamps[0]);
-  if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
-
-  const durationSeconds = durationMs / 1000;
-  return `${durationSeconds >= 10 ? Math.round(durationSeconds) : durationSeconds.toFixed(1)}s`;
-}
-
-function buildLineageStages(state: NL2SQLState): LineageStage[] {
-  const hasIntentSignals = Boolean(state.originalQuery.trim()) || state.intentTokens.length > 0;
-  const hasRouting = Boolean(state.subjectArea?.subject_area_name)
-    || state.lineage.some((entry) => entry.kind === 'subject_area');
-  const hasSchemaSignals = state.tableCandidates.length > 0
-    || state.metadataColumns.length > 0
-    || state.sampleColumns.length > 0
-    || state.lineage.some((entry) => (
-      entry.kind === 'schema_search'
-      || entry.kind === 'metadata'
-      || entry.kind === 'sample_data'
-    ));
-  const hasSql = Boolean(state.sql.trim()) || state.lineage.some((entry) => entry.kind === 'sql_execution');
-  const hasInsightAnalysis = Boolean(state.analysisInsights)
-    || state.lineage.some((entry) => entry.kind === 'insight_analysis');
-  const executionEntry = [...state.lineage].reverse().find((entry) => entry.kind === 'sql_execution');
-  const rowCountLabel = typeof executionEntry?.row_count === 'number'
-    ? formatPlural(executionEntry.row_count, 'row')
-    : 'Rows pending';
-
-  const stages: LineageStage[] = [];
-  if (hasIntentSignals) {
-    stages.push({ key: 'intent', primary: 'User query', secondary: 'Intent parse' });
-  }
-  if (hasRouting) {
-    stages.push({
-      key: 'routing',
-      primary: 'Domain routing',
-      secondary: state.subjectArea?.subject_area_name || 'Subject area',
-    });
-  }
-  if (hasSchemaSignals || hasSql) {
-    stages.push({
-      key: 'planning',
-      primary: 'Schema match',
-      secondary: hasSql ? 'SQL gen' : 'Table select',
-    });
-  }
-  if (executionEntry) {
-    stages.push({ key: 'execution', primary: 'Oracle DB', secondary: rowCountLabel });
-    stages.push({
-      key: 'anomalies',
-      primary: 'Anomaly scan',
-      secondary: formatPlural(state.anomalies.length, 'flag'),
-    });
-  }
-  if (hasInsightAnalysis) {
-    stages.push({
-      key: 'insights',
-      primary: 'Insight analysis',
-      secondary: 'Briefing ready',
-    });
-  }
-  return stages;
-}
-
-function LineageChip({ children }: { children: ReactNode }) {
-  return (
-    <span className="inline-flex items-center rounded-full border border-app-border bg-app-bg px-2.5 py-1 text-[12px] leading-none text-app-text shadow-[0_1px_0_rgba(255,255,255,0.4)]">
-      {children}
-    </span>
-  );
-}
 
 function getRunSummaryText(
   state: NL2SQLState,
@@ -620,14 +518,7 @@ export default function SchemaPanel({
   onRunIntentQuery: (query: string) => void;
   onUseSuggestion: (query: string) => void;
 }) {
-  const lineageStages = buildLineageStages(state);
-  const lineageDurationLabel = getLineageDurationLabel(state);
-  const lineageToolLabel = getFriendlyToolLabel(
-    [...state.lineage].reverse().find((entry) => entry.kind === 'sql_execution')?.tool_name || state.detectedToolName,
-  );
-  const lineageFooter = [lineageToolLabel, lineageDurationLabel ? `${lineageDurationLabel} end-to-end` : null]
-    .filter(Boolean)
-    .join(' · ');
+  const activeTab: NL2SQLState['activeTab'] = state.activeTab === 'lineage' || state.activeTab === 'schema' ? 'overview' : state.activeTab;
   const refinedSuggestionGroups = useMemo(
     () => buildRefinedSuggestionGroups(state),
     [state],
@@ -716,7 +607,7 @@ export default function SchemaPanel({
                 type="button"
                 onClick={() => onSelectTab(tab.key)}
                 className={`border-b-2 px-0 py-3 text-sm transition-colors ${
-                  state.activeTab === tab.key
+                  activeTab === tab.key
                     ? 'border-app-accent text-app-text'
                     : 'border-transparent text-app-text-muted hover:text-app-text'
                 }`}
@@ -754,7 +645,7 @@ export default function SchemaPanel({
           )}
         </div>
 
-        {state.activeTab === 'overview' && (
+        {activeTab === 'overview' && (
           <section className="space-y-4">
             <div className="flex items-center justify-between gap-3 rounded-2xl border border-app-border bg-app-surface px-3 py-3">
               <div>
@@ -1162,122 +1053,7 @@ export default function SchemaPanel({
           </section>
         )}
 
-        {state.activeTab === 'schema' && (
-          <section className="space-y-4">
-            {state.tableCandidates.length > 0 && (
-              <div>
-                <div className="flex items-center justify-between">
-                  <div className="text-xs font-semibold text-app-text">Candidate tables</div>
-                  <div className="text-[11px] text-app-text-muted">{state.tableCandidates.length} found</div>
-                </div>
-                <div className="mt-2 space-y-2">
-                  {state.tableCandidates.slice(0, 4).map((candidate) => (
-                    <div key={candidate.table_name} className="rounded-xl border border-app-border bg-app-surface px-3 py-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-medium text-app-text">{candidate.table_name}</div>
-                        {typeof candidate.similarity_score === 'number' && (
-                          <div className="text-[11px] text-app-text-muted">
-                            {(candidate.similarity_score * 100).toFixed(0)}%
-                          </div>
-                        )}
-                      </div>
-                      {candidate.object_type && (
-                        <div className="mt-1 text-[11px] uppercase tracking-wide text-app-text-muted">
-                          {candidate.object_type}
-                        </div>
-                      )}
-                      {candidate.reasoning && (
-                        <p className="mt-1 text-[11px] text-app-text-muted">{candidate.reasoning}</p>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {state.schemaOptions && (
-              <div className="space-y-3">
-                <div>
-                  <div className="text-xs font-semibold text-app-text">Metrics</div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {state.schemaOptions.metrics.map((metric) => (
-                      <span key={metric.value} className="rounded-full bg-app-surface px-2 py-1 text-[11px] text-app-text">
-                        {metric.label}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-xs font-semibold text-app-text">Dimensions</div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {state.schemaOptions.dimensions.map((dimension) => (
-                      <span key={dimension.value} className="rounded-full bg-app-surface px-2 py-1 text-[11px] text-app-text">
-                        {dimension.label}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div>
-              <div className="text-xs font-semibold text-app-text">Columns</div>
-              <div className="mt-2 space-y-2">
-                {(state.metadataColumns.length > 0
-                  ? state.metadataColumns
-                  : state.schemaOptions?.columns || []
-                ).slice(0, 20).map((column) => (
-                  <div key={column.name} className="rounded-xl border border-app-border bg-app-surface px-3 py-2">
-                    <div className="text-xs font-medium text-app-text">{column.name}</div>
-                    {column.type && <div className="text-[11px] text-app-text-muted">{column.type}</div>}
-                  </div>
-                ))}
-                {state.sampleColumns.length > 0 && (
-                  <div className="rounded-xl border border-app-border bg-app-surface px-3 py-2">
-                    <div className="text-xs font-medium text-app-text">Sample columns</div>
-                    <div className="mt-1 text-[11px] text-app-text-muted">
-                      {state.sampleColumns.join(', ')}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </section>
-        )}
-
-        {state.activeTab === 'lineage' && (
-          <section className="space-y-3">
-            {lineageStages.length === 0 ? (
-              <p className="text-xs text-app-text-muted">Lineage will populate as NL2SQL tools complete.</p>
-            ) : (
-              <div>
-                <p className="text-sm text-app-text-muted">How this result was derived</p>
-                <div className="mt-3 rounded-2xl border border-app-border bg-app-surface px-3 py-3">
-                  <div className="space-y-2.5">
-                    {lineageStages.map((stage, index) => (
-                      <div key={stage.key}>
-                        <div className="flex flex-wrap items-center gap-2 text-app-text-muted">
-                          <LineageChip>{stage.primary}</LineageChip>
-                          <span className="text-sm leading-none" aria-hidden="true">&rarr;</span>
-                          <LineageChip>{stage.secondary}</LineageChip>
-                        </div>
-                        {index < lineageStages.length - 1 && (
-                          <div className="ml-5 mt-1 text-sm leading-none text-app-text-muted" aria-hidden="true">&darr;</div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  {lineageFooter && (
-                    <p className="mt-4 text-[11px] text-app-text-muted">{lineageFooter}</p>
-                  )}
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {state.activeTab === 'suggest' && (
+        {activeTab === 'suggest' && (
           <section className="space-y-2">
             {refinedSuggestionGroups.length === 0 ? (
               <p className="text-xs text-app-text-muted">

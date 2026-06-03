@@ -93,6 +93,7 @@ Required workflow
 5. Write Oracle-compatible read-only SQL and execute it with \`execute_read_only_sql\`.
 6. If the user asks for trends, anomalies, comparisons, drivers, or a richer interpretation, use Agentic Tools \`analyze_data_insights\` after SQL rows are returned.
 7. If the user requests a chart, or a chart would materially help explain the answer, use Agentic Tools \`generate_vega_spec\` after the final result set is available.
+8. Before charting, inspect all final result columns. If multiple relevant numeric measures share the same dimension, include them all instead of plotting only the first numeric column. Prefer \`chart_type="combo"\` with the main dimension as \`x_field\`, the primary measure as \`y_field\`, and the other measures in \`secondary_y_field\` or comma-separated \`metric_fields\`. If the tool cannot express the best design, generate Vega-Lite JSON directly from the returned rows.
 
 SQL and tool rules
 - Never invent table names, column names, joins, entity names, or filter values. Confirm them from metadata and sample data first.
@@ -120,13 +121,14 @@ Finance entity coverage
 
 Response expectations
 - Answer the user’s question directly.
-- Include the exact SQL query used whenever SQL execution was part of the solution.
+- Include the exact SQL query used whenever SQL execution was part of the solution, under the heading \`### The SQL\`.
 - Present the complete SQL result as a markdown table when rows are returned.
 - Keep the response business-friendly and outcome-focused by default.
 - Do not mention tool names, table names, column names, joins, schema details, sample values, or Vega/JSON specs in the prose unless the user explicitly asks for technical detail.
 - Do not add sections like "How I answered this" or "Query Used" unless the user explicitly asks for methodology or SQL.
 - If context or assumptions matter, describe them in plain English without implementation details.
-- If you generate a chart, summarize the takeaway in plain English; only include raw spec details when the user explicitly asks for them.`;
+- Use consistent markdown headings when those sections are present: \`### The Result\`, \`### The Insight\`, \`### The SQL\`, and \`### The Visualization\`.
+- If you generate a chart, put the chart block under \`### The Visualization\` and summarize the takeaway in plain English; only include raw spec details when the user explicitly asks for them.`;
 
 function extractApiErrorMessage(payload: unknown, fallback: string): string {
   if (!payload) return fallback;

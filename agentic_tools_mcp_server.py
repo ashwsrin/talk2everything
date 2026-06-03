@@ -416,6 +416,113 @@ def analyze_data_insights(data_rows: list[dict[str, Any]] | str, user_question: 
 _VEGA_SCHEMA = "https://vega.github.io/schema/vega-lite/v5.json"
 _MAX_VEGA_ROWS = 2000
 _VEGA_CATEGORICAL_SCHEME = "tableau10"
+_VEGA_MULTI_METRIC_COLORS = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed"]
+_VEGA_NON_MEASURE_FIELD_PATTERN = re.compile(
+    r"(^id$|_id$|^run_id$|^row_?num$|^rank$|code$|zip|postal|phone|latitude|longitude)",
+    re.IGNORECASE,
+)
+
+
+def _vega_is_numeric_value(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(float(value))
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip().replace(",", "").replace("$", "").replace("%", "")
+    if not normalized:
+        return False
+    try:
+        return math.isfinite(float(normalized))
+    except ValueError:
+        return False
+
+
+def _vega_infer_numeric_fields(values: list[dict[str, Any]]) -> list[str]:
+    if not values:
+        return []
+    fields = [str(field) for field in values[0].keys()]
+    numeric_fields: list[str] = []
+    for field in fields:
+        if _VEGA_NON_MEASURE_FIELD_PATTERN.search(field):
+            continue
+        non_empty_values = [
+            row.get(field)
+            for row in values[:100]
+            if row.get(field) is not None and str(row.get(field)).strip() != ""
+        ]
+        if not non_empty_values:
+            continue
+        numeric_count = sum(1 for value in non_empty_values if _vega_is_numeric_value(value))
+        if numeric_count >= max(1, math.ceil(len(non_empty_values) * 0.7)):
+            numeric_fields.append(field)
+    return numeric_fields
+
+
+def _vega_parse_metric_fields(metric_fields: str | None) -> list[str]:
+    if not metric_fields:
+        return []
+    return [field.strip() for field in metric_fields.split(",") if field.strip()]
+
+
+def _vega_unique_fields(fields: list[str | None]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for field in fields:
+        field_name = (field or "").strip()
+        if not field_name:
+            continue
+        lookup = field_name.lower()
+        if lookup in seen:
+            continue
+        seen.add(lookup)
+        out.append(field_name)
+    return out
+
+
+def _vega_metric_label(field_name: str) -> str:
+    return field_name.replace("_", " ").strip().title() or field_name
+
+
+def _vega_x_type(chart_type: str, values: list[dict[str, Any]], x_field: str) -> str:
+    if chart_type in ("bar", "pie", "stacked_bar", "grouped_bar", "combo"):
+        return "nominal"
+    sample_values = [
+        row.get(x_field)
+        for row in values[:100]
+        if row.get(x_field) is not None and str(row.get(x_field)).strip() != ""
+    ]
+    if re.search(r"(date|time|month|quarter|week|year|day)", x_field or "", re.IGNORECASE):
+        return "temporal"
+    if sample_values and sum(1 for value in sample_values if _vega_is_numeric_value(value)) >= len(sample_values) * 0.7:
+        return "quantitative"
+    return "ordinal"
+
+
+def _vega_resolve_metric_fields(
+    values: list[dict[str, Any]],
+    chart_type: str,
+    x_field: str,
+    y_field: str,
+    category_field: str | None,
+    secondary_y_field: str | None,
+    metric_fields: str | None,
+) -> list[str]:
+    explicit_fields = _vega_parse_metric_fields(metric_fields)
+    fields = _vega_unique_fields([y_field, secondary_y_field, *explicit_fields])
+    if len(fields) > 1 or chart_type not in ("bar", "line", "combo"):
+        return fields[: len(_VEGA_MULTI_METRIC_COLORS)]
+    if category_field:
+        return fields
+
+    excluded = {field.lower() for field in (x_field, category_field or "") if field}
+    inferred_fields = [
+        field
+        for field in _vega_infer_numeric_fields(values)
+        if field.lower() not in excluded and field.lower() != y_field.lower()
+    ]
+    return _vega_unique_fields([y_field, *inferred_fields])[: len(_VEGA_MULTI_METRIC_COLORS)]
 
 
 def _vega_tooltip_fields(
@@ -437,6 +544,20 @@ def _vega_tooltip_fields(
     return tooltip
 
 
+def _vega_multi_metric_tooltip_fields(
+    chart_type: str,
+    x_field: str,
+    metric_fields: list[str],
+    category_field: str | None = None,
+) -> list[dict[str, Any]]:
+    x_type = _vega_x_type(chart_type, [], x_field)
+    tooltip: list[dict[str, Any]] = [{"field": x_field, "type": x_type}]
+    if category_field:
+        tooltip.append({"field": category_field, "type": "nominal"})
+    tooltip.extend({"field": field, "type": "quantitative"} for field in metric_fields)
+    return tooltip
+
+
 def _vega_nominal_color_encoding(field_name: str) -> dict[str, Any]:
     return {
         "field": field_name,
@@ -446,20 +567,64 @@ def _vega_nominal_color_encoding(field_name: str) -> dict[str, Any]:
     }
 
 
+def _vega_multi_metric_layers(
+    chart_type: str,
+    values: list[dict[str, Any]],
+    x_field: str,
+    metric_fields: list[str],
+    category_field: str | None = None,
+) -> list[dict[str, Any]]:
+    x_type = _vega_x_type(chart_type, values, x_field)
+    tooltip = _vega_multi_metric_tooltip_fields(chart_type, x_field, metric_fields, category_field)
+    layers: list[dict[str, Any]] = []
+    for index, metric_field in enumerate(metric_fields):
+        use_bar = chart_type != "line" and index == 0
+        mark: Any = {"type": "bar", "opacity": 0.74} if use_bar else {"type": "line", "point": True, "strokeWidth": 2.5}
+        y_axis: dict[str, Any] = {"title": _vega_metric_label(metric_field)}
+        if index == 1:
+            y_axis["orient"] = "right"
+        layers.append(
+            {
+                "mark": mark,
+                "encoding": {
+                    "x": {"field": x_field, "type": x_type},
+                    "y": {
+                        "field": metric_field,
+                        "type": "quantitative",
+                        "axis": y_axis,
+                    },
+                    "color": {
+                        "datum": _vega_metric_label(metric_field),
+                        "type": "nominal",
+                        "scale": {"range": _VEGA_MULTI_METRIC_COLORS[: len(metric_fields)]},
+                        "legend": {"title": "Measures"},
+                    },
+                    "tooltip": tooltip,
+                },
+            }
+        )
+    return layers
+
+
 @mcp.tool()
 def generate_vega_spec(
     data: list[dict[str, Any]] | str,
     chart_type: Literal["bar", "line", "pie", "scatter", "stacked_bar", "grouped_bar", "combo"],
     x_field: str,
     y_field: str,
-    title: str = "Data Visualization",
+    title: str | None = "Data Visualization",
     category_field: str | None = None,
     secondary_y_field: str | None = None,
+    metric_fields: str | None = None,
 ) -> str:
     """
     Generates a complete, self-contained Vega-Lite v5 JSON specification for common chart types.
     Returns a JSON string that the web app can parse and render. Use when the user asks for a chart.
-    For complex visualizations (e.g. Sankey, geospatial), the LLM should skip this tool and generate
+    For SQL/NL2SQL result sets with multiple relevant numeric measure columns, prefer chart_type="combo"
+    and include the measures via y_field plus secondary_y_field, or a comma-separated metric_fields value
+    such as "open_po_count,total_units". If metric_fields is omitted, bar/line/combo charts infer and include
+    other numeric measure columns when the data shape clearly supports it. For complex visualizations
+    (e.g. Sankey, geospatial, unusual multi-axis layouts), the LLM should skip this tool and generate
     Vega-Lite JSON directly in the response.
     """
     if isinstance(data, str):
@@ -480,6 +645,22 @@ def generate_vega_spec(
         spec["meta"] = {"truncated": True, "total_rows": len(data), "displayed_rows": _MAX_VEGA_ROWS}
     spec["width"] = "container"
     spec["height"] = 400
+
+    metric_field_list = _vega_resolve_metric_fields(
+        values,
+        chart_type,
+        x_field,
+        y_field,
+        category_field,
+        secondary_y_field,
+        metric_fields,
+    )
+
+    if chart_type in ("bar", "line", "combo") and len(metric_field_list) > 1:
+        spec["layer"] = _vega_multi_metric_layers(chart_type, values, x_field, metric_field_list, category_field)
+        spec["resolve"] = {"scale": {"y": "independent"}}
+        spec["selection"] = {"grid": {"type": "interval", "bind": "scales"}}
+        return json.dumps(spec)
 
     tooltip = _vega_tooltip_fields(chart_type, x_field, y_field, category_field, secondary_y_field)
 

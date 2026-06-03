@@ -269,7 +269,6 @@ CREATE OR REPLACE PACKAGE BODY nl2sql_adb_mcp_pkg AS
 
       DECLARE
         table_comment VARCHAR2(4000);
-        column_count PLS_INTEGER := 0;
       BEGIN
         SELECT comments
           INTO table_comment
@@ -289,6 +288,57 @@ CREATE OR REPLACE PACKAGE BODY nl2sql_adb_mcp_pkg AS
           NULL;
       END;
 
+      DECLARE
+        semantic_business_name VARCHAR2(4000);
+        semantic_subject_area VARCHAR2(4000);
+        semantic_grain VARCHAR2(4000);
+        semantic_description VARCHAR2(4000);
+        semantic_join_hints VARCHAR2(4000);
+        semantic_prompt VARCHAR2(4000);
+      BEGIN
+        SELECT business_name,
+               subject_area,
+               DBMS_LOB.SUBSTR(grain, 2000, 1),
+               DBMS_LOB.SUBSTR(description, 2000, 1),
+               DBMS_LOB.SUBSTR(join_hints, 2000, 1),
+               DBMS_LOB.SUBSTR(nl2sql_prompt, 2000, 1)
+          INTO semantic_business_name,
+               semantic_subject_area,
+               semantic_grain,
+               semantic_description,
+               semantic_join_hints,
+               semantic_prompt
+          FROM ipo_nl2sql_objects
+         WHERE table_name = current_table
+           AND run_id = (SELECT MAX(run_id) FROM ipo_migration_runs)
+           AND ROWNUM = 1;
+
+        put_clob_line(output, '**Semantic Catalog Guidance:**');
+        put_clob_line(output, '');
+        IF semantic_business_name IS NOT NULL THEN
+          put_clob_line(output, '- **Business name:** ' || semantic_business_name);
+        END IF;
+        IF semantic_subject_area IS NOT NULL THEN
+          put_clob_line(output, '- **Subject area:** ' || semantic_subject_area);
+        END IF;
+        IF semantic_grain IS NOT NULL THEN
+          put_clob_line(output, '- **Grain:** ' || semantic_grain);
+        END IF;
+        IF semantic_description IS NOT NULL THEN
+          put_clob_line(output, '- **Description:** ' || semantic_description);
+        END IF;
+        IF semantic_join_hints IS NOT NULL THEN
+          put_clob_line(output, '- **Join hints:** ' || semantic_join_hints);
+        END IF;
+        IF semantic_prompt IS NOT NULL THEN
+          put_clob_line(output, '- **NL2SQL prompt:** ' || semantic_prompt);
+        END IF;
+        put_clob_line(output, '');
+      EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+          NULL;
+      END;
+
       put_clob_line(output, '**Column Metadata:**');
       put_clob_line(output, '');
       put_clob_line(output, '```');
@@ -302,12 +352,25 @@ CREATE OR REPLACE PACKAGE BODY nl2sql_adb_mcp_pkg AS
                c.data_precision,
                c.data_scale,
                c.nullable,
-               cc.comments
+               cc.comments,
+               DBMS_LOB.SUBSTR(sc.description, 1200, 1) AS semantic_description,
+               sc.semantic_type,
+               sc.is_time,
+               sc.is_measure,
+               sc.is_dimension,
+               sc.is_identifier,
+               sc.default_aggregation,
+               sc.unit,
+               DBMS_LOB.SUBSTR(sc.examples, 600, 1) AS semantic_examples
           FROM all_tab_columns c
           LEFT JOIN all_col_comments cc
             ON c.owner = cc.owner
            AND c.table_name = cc.table_name
            AND c.column_name = cc.column_name
+          LEFT JOIN ipo_nl2sql_columns sc
+            ON sc.table_name = c.table_name
+           AND sc.column_name = c.column_name
+           AND sc.run_id = (SELECT MAX(run_id) FROM ipo_migration_runs)
          WHERE c.owner = owner_name
            AND c.table_name = current_table
          ORDER BY c.column_id
@@ -322,7 +385,23 @@ CREATE OR REPLACE PACKAGE BODY nl2sql_adb_mcp_pkg AS
             ELSE col_row.data_type
           END || ' | ' ||
           CASE WHEN col_row.nullable = 'N' THEN 'No' ELSE 'Yes' END || ' | ' ||
-          REPLACE(COALESCE(col_row.comments, '(No description)'), '|', '(pipe)')
+          REPLACE(
+            COALESCE(col_row.comments, '') ||
+            CASE
+              WHEN col_row.semantic_description IS NOT NULL AND NVL(col_row.comments, ' ') <> col_row.semantic_description THEN ' ' || col_row.semantic_description
+              ELSE ''
+            END ||
+            CASE WHEN col_row.semantic_type IS NOT NULL THEN ' Semantic type: ' || col_row.semantic_type ELSE '' END ||
+            CASE WHEN col_row.is_time = 1 THEN ' Role: time.' ELSE '' END ||
+            CASE WHEN col_row.is_measure = 1 THEN ' Role: measure.' ELSE '' END ||
+            CASE WHEN col_row.is_dimension = 1 THEN ' Role: dimension.' ELSE '' END ||
+            CASE WHEN col_row.is_identifier = 1 THEN ' Role: identifier.' ELSE '' END ||
+            CASE WHEN col_row.default_aggregation IS NOT NULL THEN ' Default aggregation: ' || col_row.default_aggregation ELSE '' END ||
+            CASE WHEN col_row.unit IS NOT NULL THEN ' Unit: ' || col_row.unit ELSE '' END ||
+            CASE WHEN col_row.semantic_examples IS NOT NULL THEN ' Examples: ' || col_row.semantic_examples ELSE '' END,
+            '|',
+            '(pipe)'
+          )
         );
       END LOOP;
       put_clob_line(output, '```');

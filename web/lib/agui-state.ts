@@ -346,7 +346,7 @@ export function createEmptyNL2SQLState(): NL2SQLState {
     detectedToolName: null,
     runStatus: 'idle',
     sql: '',
-    tableName: 'AI_FCCS_RATIOS_V',
+    tableName: '',
     subjectArea: null,
     tableCandidates: [],
     workingTables: [],

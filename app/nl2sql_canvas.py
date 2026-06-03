@@ -952,7 +952,7 @@ def merge_nl2sql_artifacts(
         or str(args.get("table_names") or "").split(",")[0].strip()
         or _extract_table_name_from_sql(str(args.get("sql_query") or ""))
         or merged.get("table_name")
-        or "AI_FCCS_RATIOS_V"
+        or ""
     )
     merged["table_name"] = inferred_table
     if "lineage" not in merged or not isinstance(merged.get("lineage"), list):

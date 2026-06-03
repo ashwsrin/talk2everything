@@ -699,6 +699,7 @@ class DashboardVizCreate(BaseModel):
         "kpi",
         "pie",
         "table",
+        "combo",
     ] = "bar"
     x_field: Optional[str] = None
     y_field: Optional[str] = None
@@ -724,6 +725,7 @@ class DashboardVizUpdate(BaseModel):
         "kpi",
         "pie",
         "table",
+        "combo",
     ]] = None
     x_field: Optional[str] = None
     y_field: Optional[str] = None
@@ -967,6 +969,140 @@ def _collect_fields_by_type(rows: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     return {"numeric": numeric, "categorical": categorical, "temporal": temporal}
 
 
+_DASHBOARD_MULTI_METRIC_COLORS = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed"]
+_DASHBOARD_NON_MEASURE_FIELD_PATTERN = re.compile(
+    r"(^id$|_id$|^run_id$|^row_?num$|^rank$|code$|zip|postal|phone|latitude|longitude)",
+    re.IGNORECASE,
+)
+
+
+def _metric_label(field_name: str) -> str:
+    return field_name.replace("_", " ").strip().title() or field_name
+
+
+def _unique_field_names(fields: List[Optional[str]]) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for field in fields:
+        name = (field or "").strip()
+        if not name:
+            continue
+        lookup = name.lower()
+        if lookup in seen:
+            continue
+        seen.add(lookup)
+        out.append(name)
+    return out
+
+
+def _pick_metric_fields(
+    rows: List[Dict[str, Any]],
+    x_field: Optional[str],
+    y_field: Optional[str],
+    z_field: Optional[str] = None,
+    explicit_fields: Optional[List[str]] = None,
+) -> List[str]:
+    excluded = {field.lower() for field in (x_field, z_field) if field}
+    fields_by_type = _collect_fields_by_type(rows)
+    numeric_fields = [
+        field
+        for field in fields_by_type.get("numeric", [])
+        if field.lower() not in excluded and not _DASHBOARD_NON_MEASURE_FIELD_PATTERN.search(field)
+    ]
+    preferred = _unique_field_names([y_field, *(explicit_fields or []), *numeric_fields])
+    return [
+        field
+        for field in preferred
+        if field.lower() not in excluded and _infer_field_type(rows, field) == "quantitative"
+    ][: len(_DASHBOARD_MULTI_METRIC_COLORS)]
+
+
+def _x_encoding_for_field(rows: List[Dict[str, Any]], x_field: Optional[str]) -> Dict[str, Any]:
+    x_type = _infer_field_type(rows, x_field)
+    if x_type == "quantitative":
+        x_type = "ordinal"
+    return {"field": x_field or "", "type": x_type}
+
+
+def _multi_metric_tooltip(x_field: Optional[str], metric_fields: List[str], z_field: Optional[str] = None) -> List[Dict[str, Any]]:
+    return [
+        {"field": field}
+        for field in [x_field, z_field, *metric_fields]
+        if field
+    ]
+
+
+def _build_combo_vega_spec(
+    base: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    x_field: Optional[str],
+    metric_fields: List[str],
+) -> Dict[str, Any]:
+    x_encoding = _x_encoding_for_field(rows, x_field)
+    layers: List[Dict[str, Any]] = []
+    tooltip = _multi_metric_tooltip(x_field, metric_fields)
+    for index, metric_field in enumerate(metric_fields):
+        is_bar = index == 0
+        mark: Any = {"type": "bar", "opacity": 0.76} if is_bar else {"type": "line", "point": True, "strokeWidth": 2.5}
+        y_axis: Dict[str, Any] = {"title": _metric_label(metric_field)}
+        if index == 1:
+            y_axis["orient"] = "right"
+        layers.append({
+            "mark": mark,
+            "encoding": {
+                "x": x_encoding,
+                "y": {"field": metric_field, "type": "quantitative", "axis": y_axis},
+                "color": {
+                    "datum": _metric_label(metric_field),
+                    "type": "nominal",
+                    "scale": {"range": _DASHBOARD_MULTI_METRIC_COLORS[: len(metric_fields)]},
+                    "legend": {"title": "Measures"},
+                },
+                "tooltip": tooltip,
+            },
+        })
+    return {
+        **base,
+        "layer": layers,
+        "resolve": {"scale": {"y": "independent"}},
+        "selection": {"grid": {"type": "interval", "bind": "scales"}},
+    }
+
+
+def _build_folded_metric_bar_spec(
+    base: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    x_field: Optional[str],
+    metric_fields: List[str],
+    *,
+    stack: Optional[str] = None,
+) -> Dict[str, Any]:
+    x_encoding = _x_encoding_for_field(rows, x_field)
+    encoding: Dict[str, Any] = {
+        "x": x_encoding,
+        "y": {"field": "value", "type": "quantitative", **({"stack": stack} if stack else {})},
+        "color": {
+            "field": "measure",
+            "type": "nominal",
+            "scale": {"range": _DASHBOARD_MULTI_METRIC_COLORS[: len(metric_fields)]},
+            "legend": {"title": "Measures"},
+        },
+        "tooltip": [
+            *([{"field": x_field, "type": x_encoding.get("type", "nominal")}] if x_field else []),
+            {"field": "measure", "type": "nominal"},
+            {"field": "value", "type": "quantitative"},
+        ],
+    }
+    if not stack:
+        encoding["xOffset"] = {"field": "measure"}
+    return {
+        **base,
+        "transform": [{"fold": metric_fields, "as": ["measure", "value"]}],
+        "mark": "bar",
+        "encoding": encoding,
+    }
+
+
 def _build_vega_spec(
     rows: List[Dict[str, Any]],
     title: str,
@@ -974,6 +1110,7 @@ def _build_vega_spec(
     x_field: Optional[str],
     y_field: Optional[str],
     z_field: Optional[str] = None,
+    metric_fields: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     fields_by_type = _collect_fields_by_type(rows)
     numeric_fields = fields_by_type.get("numeric", [])
@@ -991,6 +1128,9 @@ def _build_vega_spec(
         "legend": None,
         "scale": {"scheme": "tableau10"},
     }
+    resolved_metric_fields = _pick_metric_fields(rows, x_field, y_field, z_field, metric_fields)
+    if viz_type == "combo" and x_field and len(resolved_metric_fields) >= 2:
+        return _build_combo_vega_spec(base, rows, x_field, resolved_metric_fields)
     if viz_type == "table":
         return {
             **base,
@@ -1086,6 +1226,8 @@ def _build_vega_spec(
                 "encoding": enc,
             }
     if viz_type == "grouped_bar":
+        if x_field and len(resolved_metric_fields) >= 2 and not _should_use_series_color(rows, z_field, x_field):
+            return _build_folded_metric_bar_spec(base, rows, x_field, resolved_metric_fields)
         # Grouped bars need a usable series split field; fallback to bar if unavailable.
         use_group = _should_use_series_color(rows, z_field, x_field)
         if not use_group:
@@ -1103,6 +1245,8 @@ def _build_vega_spec(
                 },
             }
     if viz_type == "stacked_bar":
+        if x_field and len(resolved_metric_fields) >= 2 and not _should_use_series_color(rows, z_field, x_field):
+            return _build_folded_metric_bar_spec(base, rows, x_field, resolved_metric_fields, stack="zero")
         # Stacked bars also depend on a meaningful series field.
         use_stack = _should_use_series_color(rows, z_field, x_field)
         if not use_stack:
@@ -1119,6 +1263,8 @@ def _build_vega_spec(
                 },
             }
     if viz_type == "normalized_stacked_bar":
+        if x_field and len(resolved_metric_fields) >= 2 and not _should_use_series_color(rows, z_field, x_field):
+            return _build_folded_metric_bar_spec(base, rows, x_field, resolved_metric_fields, stack="normalize")
         use_stack = _should_use_series_color(rows, z_field, x_field)
         if not use_stack:
             viz_type = "bar"
@@ -1530,7 +1676,13 @@ async def get_dashboard_suggestions(body: DashboardSuggestRequest, user_name: st
     numeric_fields = fields_by_type.get("numeric", [])
     categorical_fields = fields_by_type.get("categorical", [])
     can_split_series = _should_use_series_color(rows, fields.get("z"), fields.get("x"))
-    base_viz_type = "grouped_bar" if (fields.get("y") and can_split_series) else ("bar" if fields.get("y") else "table")
+    multi_metric_fields = _pick_metric_fields(rows, fields.get("x"), fields.get("y"), fields.get("z"))
+    has_multi_metric_dimension = bool(fields.get("x") and len(multi_metric_fields) >= 2)
+    base_viz_type = (
+        "combo"
+        if (fields.get("y") and has_multi_metric_dimension)
+        else ("grouped_bar" if (fields.get("y") and can_split_series) else ("bar" if fields.get("y") else "table"))
+    )
     generated_title = await generate_visualization_title(
         body.user_question,
         sql_query,
@@ -1541,7 +1693,10 @@ async def get_dashboard_suggestions(body: DashboardSuggestRequest, user_name: st
     default_title = (generated_title or "Visualization").strip()[:120] or "Visualization"
 
     if fields.get("y"):
-        candidates = ["bar", "line", "point"]
+        candidates = []
+        if has_multi_metric_dimension:
+            candidates.extend(["combo", "grouped_bar", "stacked_bar"])
+        candidates.extend(["bar", "line", "point"])
         if can_split_series:
             candidates = ["grouped_bar", "stacked_bar", "normalized_stacked_bar"] + candidates
         if len(categorical_fields) >= 2 and len(numeric_fields) >= 1:
@@ -1588,6 +1743,10 @@ async def get_dashboard_suggestions(body: DashboardSuggestRequest, user_name: st
             sx = categorical_fields[0] if len(categorical_fields) > 0 else sx
             sz = categorical_fields[1] if len(categorical_fields) > 1 else sz
             sy = numeric_fields[0] if numeric_fields else sy
+        elif vt == "combo":
+            sx = fields.get("x")
+            sy = multi_metric_fields[0] if multi_metric_fields else sy
+            sz = None
 
         suggestions.append({
             "title": default_title,
@@ -1596,7 +1755,15 @@ async def get_dashboard_suggestions(body: DashboardSuggestRequest, user_name: st
             "y_field": sy,
             "z_field": sz,
             "size": "medium",
-            "vega_spec": _build_vega_spec(rows, default_title, vt, sx, sy, sz),
+            "vega_spec": _build_vega_spec(
+                rows,
+                default_title,
+                vt,
+                sx,
+                sy,
+                sz,
+                multi_metric_fields if vt in ("combo", "grouped_bar", "stacked_bar", "normalized_stacked_bar") else None,
+            ),
         })
 
     dashboards_result = await db.execute(

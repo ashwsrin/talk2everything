@@ -2,9 +2,10 @@
 
 import { createContext, useContext, useEffect, useState } from 'react';
 
-export type Theme = 'light' | 'dark' | 'redwood-light' | 'redwood-teal-light' | 'redwood-dark' | 'redwood-plum-dark';
+export type Theme = 'ross-stores' | 'light' | 'dark' | 'redwood-light' | 'redwood-teal-light' | 'redwood-dark' | 'redwood-plum-dark';
 
-const THEME_IDS: Theme[] = ['light', 'dark', 'redwood-light', 'redwood-teal-light', 'redwood-dark', 'redwood-plum-dark'];
+const DEFAULT_THEME: Theme = 'ross-stores';
+const THEME_IDS: Theme[] = ['ross-stores', 'light', 'dark', 'redwood-light', 'redwood-teal-light', 'redwood-dark', 'redwood-plum-dark'];
 
 interface ThemeContextType {
   theme: Theme;
@@ -25,13 +26,13 @@ function applyTheme(theme: Theme) {
 }
 
 function normalizeSavedTheme(saved: string | null): Theme {
-  if (!saved) return 'redwood-teal-light';
+  if (!saved) return DEFAULT_THEME;
   if (THEME_IDS.includes(saved as Theme)) return saved as Theme;
-  return 'redwood-teal-light';
+  return DEFAULT_THEME;
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>('redwood-teal-light');
+  const [theme, setThemeState] = useState<Theme>(DEFAULT_THEME);
 
   useEffect(() => {
     const saved = localStorage.getItem('theme');

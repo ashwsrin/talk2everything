@@ -141,6 +141,68 @@ function ensureBarColors(node: unknown, rows: Record<string, unknown>[]) {
   }
 }
 
+function cloneRecordValue(value: Record<string, unknown>) {
+  return JSON.parse(JSON.stringify(value)) as Record<string, unknown>
+}
+
+function getEncodingField(channel: unknown): string | null {
+  return isRecord(channel) && typeof channel.field === 'string' ? channel.field : null
+}
+
+function getLayerYField(layer: unknown, sharedEncoding: Record<string, unknown> | null) {
+  if (!isRecord(layer)) return null
+  const layerEncoding = isRecord(layer.encoding) ? layer.encoding : null
+  return getEncodingField(layerEncoding?.y) || getEncodingField(sharedEncoding?.y)
+}
+
+function ensureLayeredMultiMeasureScales(node: unknown) {
+  if (Array.isArray(node)) {
+    node.forEach(ensureLayeredMultiMeasureScales)
+    return
+  }
+  if (!isRecord(node)) return
+
+  const layers = Array.isArray(node.layer) ? node.layer : []
+  if (layers.length > 1) {
+    const sharedEncoding = isRecord(node.encoding) ? node.encoding : null
+    const distinctYFields = Array.from(
+      new Set(
+        layers
+          .map((layer) => getLayerYField(layer, sharedEncoding))
+          .filter((field): field is string => !!field)
+      )
+    )
+
+    if (distinctYFields.length > 1) {
+      if (!isRecord(node.resolve)) node.resolve = {}
+      const resolve = node.resolve as Record<string, unknown>
+      if (!isRecord(resolve.scale)) resolve.scale = {}
+      const scale = resolve.scale as Record<string, unknown>
+      scale.y = 'independent'
+
+      const sharedX = isRecord(sharedEncoding?.x) ? sharedEncoding.x : null
+      layers.forEach((layer, index) => {
+        if (!isRecord(layer)) return
+        if (!isRecord(layer.encoding)) layer.encoding = {}
+        const encoding = layer.encoding as Record<string, unknown>
+        if (sharedX && !encoding.x) {
+          encoding.x = cloneRecordValue(sharedX)
+        }
+        if (isRecord(encoding.y)) {
+          if (!isRecord(encoding.y.axis)) encoding.y.axis = {}
+          const axis = encoding.y.axis as Record<string, unknown>
+          if (axis.title == null) axis.title = distinctYFields[index] || getEncodingField(encoding.y) || 'Value'
+          if (index === 1 && axis.orient == null) axis.orient = 'right'
+        }
+      })
+    }
+  }
+
+  for (const value of Object.values(node)) {
+    ensureLayeredMultiMeasureScales(value)
+  }
+}
+
 export default function VegaLiteEmbed({ spec, minHeightClassName = 'min-h-[420px]' }: VegaLiteEmbedProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -165,6 +227,7 @@ export default function VegaLiteEmbed({ spec, minHeightClassName = 'min-h-[420px
     const specRows = Array.isArray((parsed.data as { values?: unknown } | undefined)?.values)
       ? ((parsed.data as { values?: unknown[] }).values ?? []).filter((row): row is Record<string, unknown> => isRecord(row))
       : [];
+    ensureLayeredMultiMeasureScales(parsed);
     normalizeSpecFormats(parsed, specRows);
     ensureBarColors(parsed, specRows);
     // Patch spec with default width/height when missing so chart is not shrunk

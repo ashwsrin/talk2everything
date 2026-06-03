@@ -345,7 +345,7 @@ export default function Sidebar({
                                   }}
                                   onBlur={() => cancelEditingTitle()}
                                   disabled={savingTitle}
-                                  className="flex-1 min-w-0 text-sm font-medium bg-app-surface border border-app-border rounded px-2 py-1 text-app-text focus:outline-none focus:ring-2 focus:ring-app-accent"
+                                  className="flex-1 min-w-0 text-sm font-medium rounded border border-slate-300 bg-white px-2 py-1 text-slate-950 placeholder-slate-500 shadow-sm focus:outline-none focus:ring-2 focus:ring-app-accent focus:border-transparent disabled:opacity-60"
                                   onClick={(e) => e.stopPropagation()}
                                   aria-label="Edit conversation title"
                                 />
@@ -354,7 +354,7 @@ export default function Sidebar({
                                   onMouseDown={(e) => e.preventDefault()}
                                   onClick={(e) => { e.stopPropagation(); saveEditingTitle(); }}
                                   disabled={savingTitle}
-                                  className="p-1.5 rounded hover:bg-green-100 dark:hover:bg-green-900/30 text-app-text-muted hover:text-green-600 dark:hover:text-green-400 transition-colors shrink-0 disabled:opacity-50"
+                                  className="p-1.5 rounded text-slate-600 hover:bg-green-100 hover:text-green-700 transition-colors shrink-0 disabled:opacity-50"
                                   title="Save title"
                                   aria-label="Save title"
                                 >
@@ -419,20 +419,20 @@ export default function Sidebar({
             onClick={() => setDeleteConfirmId(null)}
           >
             <div
-              className="bg-app-surface rounded-lg p-6 max-w-sm w-full mx-4 shadow-xl"
+              className="rounded-lg border border-app-border bg-white p-6 max-w-sm w-full mx-4 shadow-xl"
               onClick={(e) => e.stopPropagation()}
             >
-              <h3 className="text-lg font-semibold text-app-text mb-2">
+              <h3 className="text-lg font-semibold text-slate-950 mb-2">
                 Delete Conversation?
               </h3>
-              <p className="text-sm text-app-text-muted mb-4">
+              <p className="text-sm leading-6 text-slate-700 mb-4">
                 This will permanently delete this conversation and all its messages. This action cannot be undone.
               </p>
               <div className="flex justify-end gap-2">
                 <button
                   onClick={() => setDeleteConfirmId(null)}
                   disabled={deleting}
-                  className="px-4 py-2 text-sm rounded bg-app-border hover:opacity-90 text-app-text transition-colors disabled:opacity-50"
+                  className="px-4 py-2 text-sm rounded border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition-colors disabled:opacity-50"
                 >
                   Cancel
                 </button>
