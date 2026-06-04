@@ -17,8 +17,11 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir . && \
     pip install --no-cache-dir --no-deps fakeredis==2.32.1
 
-# Expose SSE port
-EXPOSE 8081
+# Default bind address. Override AGENTIC_MCP_HOST/AGENTIC_MCP_PORT at runtime.
+ENV AGENTIC_MCP_HOST=0.0.0.0
+ENV AGENTIC_MCP_PORT=8081
+
+EXPOSE $AGENTIC_MCP_PORT
 
 # Run the MCP server
 CMD ["python", "agentic_tools_mcp_server.py"]

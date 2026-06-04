@@ -10,5 +10,7 @@ build
 local_app.db
 .git.backup
 mcpenv
+secrets
+secrets/
 *.pyc
 .DS_Store

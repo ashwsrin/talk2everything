@@ -742,4 +742,6 @@ def generate_vega_spec(
 if __name__ == "__main__":
     # Stateless HTTP avoids Docket-backed session storage, which is unnecessary
     # for this local SSE deployment and can fail when transitive redis shims drift.
-    mcp.run(transport="sse", host="0.0.0.0", port=8081, stateless_http=True)
+    host = os.environ["AGENTIC_MCP_HOST"]
+    port = int(os.environ["AGENTIC_MCP_PORT"])
+    mcp.run(transport="sse", host=host, port=port, stateless_http=True)

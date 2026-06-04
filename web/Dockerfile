@@ -27,7 +27,7 @@ COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
 
 # Set default API URL for Docker network so rewrites compile correctly
-ARG API_URL=http://app:8000
+ARG API_URL
 ENV API_URL=$API_URL
 
 # Build the app
@@ -55,8 +55,9 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 USER nextjs
 
-EXPOSE 3001
-
+ENV HOSTNAME=0.0.0.0
 ENV PORT=3001
+
+EXPOSE $PORT
 
 CMD ["node", "server.js"]

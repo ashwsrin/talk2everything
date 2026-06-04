@@ -1296,4 +1296,6 @@ if __name__ == "__main__":
     # Run with SSE on a dedicated port for Talk2Everything (e.g. 8082 to avoid clashing with Agentic Tools on 8081)
     # Stateless HTTP avoids Docket-backed session storage, which is unnecessary
     # for this local SSE deployment and can fail when transitive redis shims drift.
-    mcp.run(transport="sse", host="0.0.0.0", port=8082, stateless_http=True)
+    host = os.environ["NL2SQL_MCP_HOST"]
+    port = int(os.environ["NL2SQL_MCP_PORT"])
+    mcp.run(transport="sse", host=host, port=port, stateless_http=True)

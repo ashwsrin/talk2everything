@@ -67,7 +67,7 @@ app = FastAPI(
 )
 
 # Add CORS middleware — origins from CORS_ORIGINS env var (comma-separated)
-_cors_origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+_cors_origins = [o.strip() for o in settings.effective_cors_origins.split(",") if o.strip()]
 print(f"[STARTUP] CORS allowed origins: {_cors_origins}")
 app.add_middleware(
     CORSMiddleware,

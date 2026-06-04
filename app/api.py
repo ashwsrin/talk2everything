@@ -3176,7 +3176,7 @@ async def get_conversation_messages(
     msg_ids = [m.id for m in messages]
     attachments_by_msg: Dict[int, List[Dict[str, Any]]] = {}
     if msg_ids:
-        base_url = (settings.backend_url or "").strip().rstrip("/") or "http://localhost:8000"
+        base_url = settings.effective_backend_url
         att_result = await db.execute(
             select(ChatMessageAttachment).where(ChatMessageAttachment.message_id.in_(msg_ids))
         )

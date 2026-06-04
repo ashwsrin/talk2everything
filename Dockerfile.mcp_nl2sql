@@ -17,8 +17,11 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir . && \
     pip install --no-cache-dir --no-deps fakeredis==2.32.1
 
-# Expose SSE port
-EXPOSE 8082
+# Default bind address. Override NL2SQL_MCP_HOST/NL2SQL_MCP_PORT at runtime.
+ENV NL2SQL_MCP_HOST=0.0.0.0
+ENV NL2SQL_MCP_PORT=8082
+
+EXPOSE $NL2SQL_MCP_PORT
 
 # Run the MCP server
 CMD ["python", "nl2sql_mcp_server.py"]

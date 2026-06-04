@@ -3,7 +3,7 @@ import { NextRequest } from 'next/server';
 export const dynamic = 'force-dynamic';
 
 async function handleProxy(req: NextRequest, { params }: { params: Promise<{ path?: string[] }> }) {
-    const backendUrl = process.env.API_URL || 'http://127.0.0.1:8000';
+    const backendUrl = (process.env.API_URL || buildBackendUrlFromEnv()).replace(/\/$/, '');
 
     // Resolve params (in Next.js 15, params is a Promise)
     const resolvedParams = await params;
@@ -43,6 +43,18 @@ async function handleProxy(req: NextRequest, { params }: { params: Promise<{ pat
         console.error(`Error proxying ${req.method} to backend:`, error);
         return new Response(`Proxy Error: ${error instanceof Error ? error.message : String(error)}`, { status: 500 });
     }
+}
+
+function buildBackendUrlFromEnv(): string {
+    const scheme = process.env.API_SCHEME;
+    const host = process.env.API_HOST;
+    const port = process.env.API_PORT;
+
+    if (!scheme || !host || !port) {
+        throw new Error('Set API_URL or API_SCHEME, API_HOST, and API_PORT.');
+    }
+
+    return `${scheme}://${host}:${port}`;
 }
 
 export {

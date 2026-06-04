@@ -7,11 +7,17 @@ services:
         NPM_REGISTRY: ${NPM_REGISTRY:-}
         NPM_STRICT_SSL: ${NPM_STRICT_SSL:-true}
         NPM_TOKEN: ${NPM_TOKEN:-}
+        API_URL: ${API_URL:-http://${APP_SERVICE_HOST:-app}:${APP_PORT:-8000}}
     ports:
-      - "3001:3001"
+      - "${WEB_HOST_PORT:-3001}:${WEB_PORT:-3001}"
     environment:
       # Internal URL for Next.js to proxy `/api/*` requests to the backend
-      API_URL: ${API_URL:-http://app:8000}
+      API_URL: ${API_URL:-http://${APP_SERVICE_HOST:-app}:${APP_PORT:-8000}}
+      API_SCHEME: ${API_SCHEME:-http}
+      API_HOST: ${API_HOST:-${APP_SERVICE_HOST:-app}}
+      API_PORT: ${API_PORT:-${APP_PORT:-8000}}
+      HOSTNAME: ${WEB_HOST:-0.0.0.0}
+      PORT: ${WEB_PORT:-3001}
     depends_on:
       - app
 
@@ -20,23 +26,24 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     ports:
-      - "8000:8000"
+      - "${APP_HOST_PORT:-8000}:${APP_PORT:-8000}"
     environment:
       # Pass through other env vars from .env
-      ORACLE_NL2SQL_DSN: ${ORACLE_NL2SQL_DSN}
-      ORACLE_NL2SQL_USER: ${ORACLE_NL2SQL_USER}
-      ORACLE_NL2SQL_PASSWORD: ${ORACLE_NL2SQL_PASSWORD}
-      ORACLE_NL2SQL_WALLET_PATH: /wallet
-      ORACLE_NL2SQL_WALLET_PASSWORD: ${ORACLE_NL2SQL_WALLET_PASSWORD}
-      # Override wallet path for container
-      ORACLE_WALLET_PATH: /wallet
+      APP_HOST: ${APP_HOST:-0.0.0.0}
+      APP_PORT: ${APP_PORT:-8000}
+      BACKEND_PUBLIC_SCHEME: ${BACKEND_PUBLIC_SCHEME:-http}
+      BACKEND_PUBLIC_HOST: ${BACKEND_PUBLIC_HOST:-localhost}
+      BACKEND_PUBLIC_PORT: ${BACKEND_PUBLIC_PORT:-${APP_HOST_PORT:-8000}}
+      OCI_CONFIG_FILE: ${OCI_CONFIG_FILE:-/app/secrets/.oci/config}
+      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallets}
+      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallets}
+      NL2SQL_MCP_URL: ${NL2SQL_MCP_URL:-http://${NL2SQL_MCP_SERVICE_HOST:-mcp-nl2sql}:${NL2SQL_MCP_PORT:-8082}/sse}
+      AGENTIC_MCP_URL: ${AGENTIC_MCP_URL:-http://${AGENTIC_MCP_SERVICE_HOST:-mcp-agentic}:${AGENTIC_MCP_PORT:-8081}/sse}
     env_file:
       - .env
+      - .env.nl2sql
     volumes:
-      # Mount local OCI config for SDK authentication (local dev only)
-      - ~/.oci:/root/.oci:ro
-      # Mount Oracle Wallet
-      - ~/Desktop/T2D/Wallet_TECPDATP01:/wallet:ro
+      - ${SECRETS_HOST_DIR:-./secrets}:${CONTAINER_SECRETS_DIR:-/app/secrets}:ro
     depends_on:
       - mcp-nl2sql
       - mcp-agentic
@@ -46,26 +53,32 @@ services:
       context: .
       dockerfile: Dockerfile.mcp_nl2sql
     ports:
-      - "8082:8082"
+      - "${NL2SQL_MCP_HOST_PORT:-8082}:${NL2SQL_MCP_PORT:-8082}"
     env_file:
       - .env
+      - .env.nl2sql
     environment:
       PYTHONUNBUFFERED: 1
-      ORACLE_WALLET_PATH: /wallet
-      ORACLE_NL2SQL_WALLET_PATH: /wallet
+      NL2SQL_MCP_HOST: ${NL2SQL_MCP_HOST:-0.0.0.0}
+      NL2SQL_MCP_PORT: ${NL2SQL_MCP_PORT:-8082}
+      OCI_CONFIG_FILE: ${OCI_CONFIG_FILE:-/app/secrets/.oci/config}
+      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallets}
+      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallets}
     volumes:
-      - ~/.oci:/root/.oci:ro
-      - ~/Desktop/T2D/Wallet_TECPDATP01:/wallet:ro
+      - ${SECRETS_HOST_DIR:-./secrets}:${CONTAINER_SECRETS_DIR:-/app/secrets}:ro
 
   mcp-agentic:
     build:
       context: .
       dockerfile: Dockerfile.mcp_agentic
     ports:
-      - "8083:8081"
+      - "${AGENTIC_MCP_HOST_PORT:-8083}:${AGENTIC_MCP_PORT:-8081}"
     env_file:
       - .env
     environment:
       PYTHONUNBUFFERED: 1
+      AGENTIC_MCP_HOST: ${AGENTIC_MCP_HOST:-0.0.0.0}
+      AGENTIC_MCP_PORT: ${AGENTIC_MCP_PORT:-8081}
+      OCI_CONFIG_FILE: ${OCI_CONFIG_FILE:-/app/secrets/.oci/config}
     volumes:
-      - ~/.oci:/root/.oci:ro
+      - ${SECRETS_HOST_DIR:-./secrets}:${CONTAINER_SECRETS_DIR:-/app/secrets}:ro

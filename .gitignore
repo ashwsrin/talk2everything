@@ -46,3 +46,6 @@ build/
 
 # Project-local backups/tmp
 .git.backup/
+
+*secrets
+poetry.lock
