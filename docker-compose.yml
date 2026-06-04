@@ -35,8 +35,8 @@ services:
       BACKEND_PUBLIC_HOST: ${BACKEND_PUBLIC_HOST:-localhost}
       BACKEND_PUBLIC_PORT: ${BACKEND_PUBLIC_PORT:-${APP_HOST_PORT:-8000}}
       OCI_CONFIG_FILE: ${OCI_CONFIG_FILE:-/app/secrets/.oci/config}
-      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallets}
-      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallets}
+      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallet/Wallet_TECPDATP01}
+      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallet/Wallet_TECPDATP01}
       NL2SQL_MCP_URL: ${NL2SQL_MCP_URL:-http://${NL2SQL_MCP_SERVICE_HOST:-mcp-nl2sql}:${NL2SQL_MCP_PORT:-8082}/sse}
       AGENTIC_MCP_URL: ${AGENTIC_MCP_URL:-http://${AGENTIC_MCP_SERVICE_HOST:-mcp-agentic}:${AGENTIC_MCP_PORT:-8081}/sse}
     env_file:
@@ -62,8 +62,8 @@ services:
       NL2SQL_MCP_HOST: ${NL2SQL_MCP_HOST:-0.0.0.0}
       NL2SQL_MCP_PORT: ${NL2SQL_MCP_PORT:-8082}
       OCI_CONFIG_FILE: ${OCI_CONFIG_FILE:-/app/secrets/.oci/config}
-      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallets}
-      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallets}
+      ORACLE_WALLET_PATH: ${ORACLE_WALLET_PATH:-/app/secrets/wallet/Wallet_TECPDATP01}
+      ORACLE_NL2SQL_WALLET_PATH: ${ORACLE_NL2SQL_WALLET_PATH:-/app/secrets/wallet/Wallet_TECPDATP01}
     volumes:
       - ${SECRETS_HOST_DIR:-./secrets}:${CONTAINER_SECRETS_DIR:-/app/secrets}:ro
 
