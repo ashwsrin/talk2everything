@@ -208,11 +208,38 @@ const isVegaLiteSpecRecord = (value: unknown): value is Record<string, unknown> 
 const looksLikeRawVegaMarkdown = (value: string) => {
   const raw = value.trim();
   if (!raw) return false;
-  const lower = raw.toLowerCase();
-  if (lower.includes('vega-lite') || lower.includes('vega.github.io/schema/vega-lite')) return true;
-  if (raw.includes('"$schema"') && raw.includes('"data"') && raw.includes('"values"')) return true;
-  if (raw.startsWith('```') && (raw.includes('"mark"') || raw.includes('"encoding"'))) return true;
-  return false;
+  const fenced = raw.match(/^```(?:json|vega|vega-lite)?\s*\n([\s\S]*?)\n?```$/i);
+  const candidate = (fenced?.[1] || raw).trim();
+  try {
+    const parsed = JSON.parse(candidate) as Record<string, unknown>;
+    const schema = typeof parsed?.$schema === 'string' ? parsed.$schema.toLowerCase() : '';
+    return schema.includes('vega-lite');
+  } catch {
+    // Fall through to a conservative chart-only shape check.
+  }
+  const compact = candidate.replace(/\s+/g, ' ').trim().toLowerCase();
+  return (
+    compact.startsWith('{') &&
+    compact.endsWith('}') &&
+    compact.includes('vega-lite') &&
+    compact.includes('"mark"') &&
+    compact.includes('"encoding"')
+  );
+};
+
+const stripVegaMarkdownBlocks = (value: string) => {
+  return (value || '').replace(/```(\w+)?\n([\s\S]*?)```/g, (full, language, code) => {
+    const lang = String(language || '').trim().toLowerCase();
+    if (lang === 'vega' || lang === 'vega-lite') return '';
+    try {
+      const parsed = JSON.parse(String(code || '').trim()) as Record<string, unknown>;
+      const schema = typeof parsed?.$schema === 'string' ? parsed.$schema.toLowerCase() : '';
+      if (schema.includes('vega-lite')) return '';
+    } catch {
+      // Keep non-JSON code blocks.
+    }
+    return full;
+  }).replace(/\n{3,}/g, '\n\n').trim();
 };
 
 const AssistantMessageContent = React.memo(function AssistantMessageContent({
@@ -437,20 +464,20 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
       const title = typeof validArtifactVegaSpec.title === 'string' ? validArtifactVegaSpec.title.trim() : '';
       return title ? `Generated visualization: ${title}.` : 'Generated visualization.';
     }
-    return normalizedContent;
+    return validArtifactVegaSpec ? stripVegaMarkdownBlocks(normalizedContent) : normalizedContent;
   }, [normalizedContent, validArtifactVegaSpec]);
 
   return (
     <div className="text-sm">
-      {validArtifactVegaSpec && (
-        <div className="mb-3 min-w-[320px]">
-          <VegaLiteEmbed spec={validArtifactVegaSpec} />
-        </div>
-      )}
       {displayContent.trim() && (
         <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents}>
           {displayContent}
         </ReactMarkdown>
+      )}
+      {validArtifactVegaSpec && (
+        <div className="mt-3 min-w-[320px]">
+          <VegaLiteEmbed spec={validArtifactVegaSpec} />
+        </div>
       )}
     </div>
   );

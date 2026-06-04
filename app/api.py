@@ -211,14 +211,27 @@ def _looks_like_raw_vega_response(text: str) -> bool:
     raw = (text or "").strip()
     if not raw:
         return True
-    lower = raw.lower()
-    if "vega-lite" in lower or "vega.github.io/schema/vega-lite" in lower:
-        return True
-    if '"$schema"' in raw and '"data"' in raw and '"values"' in raw:
-        return True
-    if raw.startswith("```") and ('"mark"' in raw or '"encoding"' in raw):
-        return True
-    return False
+    candidate = raw
+    fenced = re.fullmatch(r"```(?:json|vega|vega-lite)?\s*\n([\s\S]*?)\n?```", raw, flags=re.IGNORECASE)
+    if fenced:
+        candidate = fenced.group(1).strip()
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            schema = str(parsed.get("$schema") or "").lower()
+            return "vega-lite" in schema
+    except Exception:
+        pass
+    # Only collapse clearly chart-only fragments. Narrative answers can contain
+    # Vega-Lite specs at the end and should be preserved as prose plus chart.
+    compact = re.sub(r"\s+", " ", candidate).strip().lower()
+    return bool(
+        compact.startswith("{")
+        and compact.endswith("}")
+        and "vega-lite" in compact
+        and '"mark"' in compact
+        and '"encoding"' in compact
+    )
 
 
 def _visualization_response_text(vega_spec: Dict[str, Any]) -> str:
