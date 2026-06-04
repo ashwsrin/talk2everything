@@ -11,7 +11,7 @@ import CompactNL2SQLPanel from './nl2sql/CompactNL2SQLPanel';
 import SchemaPanel from './nl2sql/SchemaPanel';
 import { useApiConfig } from '../contexts/ApiConfigContext';
 import { createEmptyNL2SQLState, ensureSelectedTableCandidate, mergeNL2SQLSnapshot, mergeWorkingTables, type NL2SQLState, type SchemaOptions, type IntentToken } from '../../lib/agui-state';
-import { parseVegaLiteSpec } from '../../lib/vega-lite';
+import { isRecord, parseVegaLiteSpec } from '../../lib/vega-lite';
 
 interface ChatInterfaceProps {
   conversationId: number | null;
@@ -86,6 +86,7 @@ function buildNL2SQLStateFromArtifacts(
     ),
     metrics: Array.isArray(artifacts.metrics) ? artifacts.metrics as NL2SQLState['metrics'] : [],
     chartData: Array.isArray(artifacts.chart_data) ? artifacts.chart_data as NL2SQLState['chartData'] : [],
+    vegaSpec: isRecord(artifacts.vega_spec) ? artifacts.vega_spec : null,
     anomalies: Array.isArray(artifacts.anomalies) ? artifacts.anomalies as NL2SQLState['anomalies'] : [],
     metadataColumns: Array.isArray(artifacts.metadata_columns) ? artifacts.metadata_columns as NL2SQLState['metadataColumns'] : [],
     sampleColumns: Array.isArray(artifacts.sample_columns) ? artifacts.sample_columns as string[] : [],
@@ -185,6 +186,7 @@ function StreamingStatusCard({
 
 type AssistantMessageContentProps = {
   apiBaseUrl: string;
+  artifactVegaSpec?: Record<string, unknown> | null;
   content: string;
   copiedCodeBlockKey: string | null;
   currentConversationId: number | null;
@@ -197,8 +199,25 @@ type AssistantMessageContentProps = {
   userQuestion?: string;
 };
 
+const isVegaLiteSpecRecord = (value: unknown): value is Record<string, unknown> => {
+  if (!isRecord(value)) return false;
+  const schema = typeof value.$schema === 'string' ? value.$schema : '';
+  return schema.toLowerCase().includes('vega-lite');
+};
+
+const looksLikeRawVegaMarkdown = (value: string) => {
+  const raw = value.trim();
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  if (lower.includes('vega-lite') || lower.includes('vega.github.io/schema/vega-lite')) return true;
+  if (raw.includes('"$schema"') && raw.includes('"data"') && raw.includes('"values"')) return true;
+  if (raw.startsWith('```') && (raw.includes('"mark"') || raw.includes('"encoding"'))) return true;
+  return false;
+};
+
 const AssistantMessageContent = React.memo(function AssistantMessageContent({
   apiBaseUrl,
+  artifactVegaSpec,
   content,
   copiedCodeBlockKey,
   currentConversationId,
@@ -409,16 +428,35 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
   ]);
 
   const normalizedContent = useMemo(() => normalizeAssistantMarkdown(content), [content]);
+  const validArtifactVegaSpec = useMemo(
+    () => isVegaLiteSpecRecord(artifactVegaSpec) ? artifactVegaSpec : null,
+    [artifactVegaSpec],
+  );
+  const displayContent = useMemo(() => {
+    if (validArtifactVegaSpec && looksLikeRawVegaMarkdown(normalizedContent)) {
+      const title = typeof validArtifactVegaSpec.title === 'string' ? validArtifactVegaSpec.title.trim() : '';
+      return title ? `Generated visualization: ${title}.` : 'Generated visualization.';
+    }
+    return normalizedContent;
+  }, [normalizedContent, validArtifactVegaSpec]);
 
   return (
     <div className="text-sm">
-      <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents}>
-        {normalizedContent}
-      </ReactMarkdown>
+      {validArtifactVegaSpec && (
+        <div className="mb-3 min-w-[320px]">
+          <VegaLiteEmbed spec={validArtifactVegaSpec} />
+        </div>
+      )}
+      {displayContent.trim() && (
+        <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents}>
+          {displayContent}
+        </ReactMarkdown>
+      )}
     </div>
   );
 }, (prevProps, nextProps) => (
   prevProps.apiBaseUrl === nextProps.apiBaseUrl &&
+  prevProps.artifactVegaSpec === nextProps.artifactVegaSpec &&
   prevProps.content === nextProps.content &&
   prevProps.copiedCodeBlockKey === nextProps.copiedCodeBlockKey &&
   prevProps.currentConversationId === nextProps.currentConversationId &&
@@ -2767,6 +2805,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             && (message as any).nl2sql_artifacts
             && typeof (message as any).nl2sql_artifacts === 'object'
           );
+          const artifactVegaSpec = hasNL2SQLArtifacts && isVegaLiteSpecRecord((message as any).nl2sql_artifacts.vega_spec)
+            ? (message as any).nl2sql_artifacts.vega_spec as Record<string, unknown>
+            : null;
           const messageId = String(message.id ?? `msg-${index}`);
           const clarification = (
             (message as any).clarification
@@ -2851,6 +2892,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                         )}
                         <AssistantMessageContent
                           apiBaseUrl={apiBaseUrl}
+                          artifactVegaSpec={artifactVegaSpec}
                           content={message.content || ''}
                           copiedCodeBlockKey={copiedCodeBlockKey}
                           currentConversationId={currentConversationId}

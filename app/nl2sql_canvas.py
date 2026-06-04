@@ -64,6 +64,27 @@ def _normalize_rows(result: Any) -> List[Dict[str, Any]]:
     return []
 
 
+def _normalize_vega_spec(result: Any) -> Optional[Dict[str, Any]]:
+    parsed = _parse_json_maybe(result)
+
+    def is_vega_spec(value: Any) -> bool:
+        if not isinstance(value, dict):
+            return False
+        schema = str(value.get("$schema") or "").lower()
+        return "vega-lite" in schema
+
+    if is_vega_spec(parsed):
+        return parsed
+
+    if isinstance(parsed, dict):
+        for key in ("vega_spec", "spec", "chart_spec", "visualization", "result"):
+            nested = _parse_json_maybe(parsed.get(key))
+            if is_vega_spec(nested):
+                return nested
+
+    return None
+
+
 def _normalize_table_name(value: Any) -> str:
     return str(value or "").strip().strip('"')
 
@@ -906,6 +927,32 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
+    if normalized_name.endswith("generate_vega_spec"):
+        vega_spec = _normalize_vega_spec(parsed)
+        if not vega_spec:
+            return {
+                "tool_name": name,
+                "run_status": "completed",
+                "lineage_entry": {
+                    "kind": "visualization",
+                    "tool_name": name,
+                    "label": "Vega-Lite chart generation",
+                    "timestamp": _iso_utc_now(),
+                },
+            }
+        title = str(vega_spec.get("title") or args.get("title") or "Visualization").strip()
+        return {
+            "tool_name": name,
+            "vega_spec": vega_spec,
+            "run_status": "completed",
+            "lineage_entry": {
+                "kind": "visualization",
+                "tool_name": name,
+                "label": f"Vega-Lite chart{f': {title}' if title else ''}",
+                "timestamp": _iso_utc_now(),
+            },
+        }
+
     if normalized_name.endswith("search_schema_objects"):
         candidates = _normalize_schema_candidates(parsed)
         return {
@@ -982,6 +1029,7 @@ def merge_nl2sql_artifacts(
         "row_count": "row_count",
         "entity_field": "entity_field",
         "value_field": "value_field",
+        "vega_spec": "vega_spec",
         "run_status": "run_status",
     }
     for source_key, target_key in field_map.items():

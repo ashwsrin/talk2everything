@@ -289,7 +289,7 @@ export default function Sidebar({
         )}
 
         {/* Conversation list */}
-        <div className="flex-1 overflow-y-auto mb-4">
+        <div className="chat-history-scroll flex-1 overflow-y-auto mb-4">
           {loading ? (
             <div className="space-y-2">
               {Array.from({ length: 5 }).map((_, i) => (

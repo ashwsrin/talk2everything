@@ -114,6 +114,7 @@ export type NL2SQLState = {
   workingTables: WorkingTable[];
   metrics: MetricSummary[];
   chartData: BarDataPoint[];
+  vegaSpec: Record<string, unknown> | null;
   anomalies: AnomalyFlag[];
   schemaOptions: SchemaOptions | null;
   metadataColumns: SchemaColumn[];
@@ -352,6 +353,7 @@ export function createEmptyNL2SQLState(): NL2SQLState {
     workingTables: [],
     metrics: [],
     chartData: [],
+    vegaSpec: null,
     anomalies: [],
     schemaOptions: null,
     metadataColumns: [],
@@ -373,6 +375,7 @@ type SnapshotPayload = Partial<{
   working_tables: WorkingTable[];
   metrics: MetricSummary[];
   chart_data: BarDataPoint[];
+  vega_spec: Record<string, unknown>;
   anomalies: AnomalyFlag[];
   table_candidates: TableCandidate[];
   metadata_columns: SchemaColumn[];
@@ -421,6 +424,7 @@ export function mergeNL2SQLSnapshot(
     ),
     metrics: snapshot.metrics || state.metrics,
     chartData: snapshot.chart_data || state.chartData,
+    vegaSpec: snapshot.vega_spec || state.vegaSpec,
     anomalies: snapshot.anomalies || state.anomalies,
     metadataColumns: snapshot.metadata_columns || state.metadataColumns,
     sampleColumns: snapshot.sample_columns || state.sampleColumns,

@@ -196,6 +196,38 @@ def _resolve_assistant_response_text(full_response: str, last_state: Optional[Di
     return text
 
 
+def _extract_vega_spec_from_capture(capture: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    artifacts = capture.get("nl2sql_artifacts") if isinstance(capture, dict) else None
+    if not isinstance(artifacts, dict):
+        return None
+    spec = artifacts.get("vega_spec")
+    if not isinstance(spec, dict):
+        return None
+    schema = str(spec.get("$schema") or "").lower()
+    return spec if "vega-lite" in schema else None
+
+
+def _looks_like_raw_vega_response(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return True
+    lower = raw.lower()
+    if "vega-lite" in lower or "vega.github.io/schema/vega-lite" in lower:
+        return True
+    if '"$schema"' in raw and '"data"' in raw and '"values"' in raw:
+        return True
+    if raw.startswith("```") and ('"mark"' in raw or '"encoding"' in raw):
+        return True
+    return False
+
+
+def _visualization_response_text(vega_spec: Dict[str, Any]) -> str:
+    title = str(vega_spec.get("title") or "").strip()
+    if title:
+        return f"Generated visualization: {title}."
+    return "Generated visualization."
+
+
 def _resolve_resumed_assistant_response_text(full_response: str, last_state: Optional[Dict[str, Any]]) -> str:
     text = (full_response or "").strip()
     if text:
@@ -3604,6 +3636,9 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         )
                         if llm_suggestions:
                             capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    vega_spec = _extract_vega_spec_from_capture(capture)
+                    if vega_spec is not None and _looks_like_raw_vega_response(final_text):
+                        final_text = _visualization_response_text(vega_spec)
                     pending_interrupt_type = _interrupt_type(pending_interrupt) if pending_interrupt else None
                     if pending_interrupt and pending_interrupt_type == "clarification":
                         final_text = str(pending_interrupt.get("question") or "").strip() or final_text
@@ -3921,6 +3956,9 @@ async def chat_resume_endpoint(request: dict):
                         )
                         if llm_suggestions:
                             execution_capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    vega_spec = _extract_vega_spec_from_capture(execution_capture)
+                    if vega_spec is not None and _looks_like_raw_vega_response(final_text):
+                        final_text = _visualization_response_text(vega_spec)
                     resume_meta_obj = _build_assistant_execution_metadata(
                         [],
                         model_id,
