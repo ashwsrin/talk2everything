@@ -212,7 +212,7 @@ def _looks_like_raw_vega_response(text: str) -> bool:
     if not raw:
         return True
     candidate = raw
-    fenced = re.fullmatch(r"```(?:json|vega|vega-lite)?\s*\n([\s\S]*?)\n?```", raw, flags=re.IGNORECASE)
+    fenced = re.fullmatch(r"```(?:vega-lite|vega|json)?[^\n]*\n([\s\S]*?)\n?```", raw, flags=re.IGNORECASE)
     if fenced:
         candidate = fenced.group(1).strip()
     try:
@@ -239,6 +239,93 @@ def _visualization_response_text(vega_spec: Dict[str, Any]) -> str:
     if title:
         return f"Generated visualization: {title}."
     return "Generated visualization."
+
+
+_EXPLICIT_VISUALIZATION_RE = re.compile(
+    r"\b(chart|graph|visuali[sz]e|visualization|plot|bar chart|line chart|vega|dashboard)\b",
+    re.IGNORECASE,
+)
+_ELIGIBILITY_LOOKUP_RE = re.compile(
+    r"\b("
+    r"handle|handles|handled|not\s+handle|cannot\s+handle|can\s+handle|"
+    r"equipped|not\s+equipped|eligible|eligibility|not\s+eligible|"
+    r"first\s+choice|preferred|rank|pgcl|pg\s*#?|cl\s*#?"
+    r")\b",
+    re.IGNORECASE,
+)
+_AGGREGATE_VISUALIZATION_RE = re.compile(
+    r"\b(distribution|count\s+by|counts\s+by|summari[sz]e\s+counts|breakdown|trend|compare|comparison)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_eligibility_matrix_lookup_question(question: str) -> bool:
+    normalized = (question or "").strip()
+    if not normalized:
+        return False
+    if _EXPLICIT_VISUALIZATION_RE.search(normalized):
+        return False
+    if _AGGREGATE_VISUALIZATION_RE.search(normalized):
+        return False
+    return bool(_ELIGIBILITY_LOOKUP_RE.search(normalized))
+
+
+def _strip_visualization_markdown(text: str) -> str:
+    cleaned = text or ""
+    cleaned = re.sub(
+        r"\n{0,2}(?:---\s*)?#{1,6}\s*The Visualization\b[\s\S]*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"```(?:vega-lite|vega|json)?[^\n]*\n(?=[\s\S]*?(?:vega-lite|vega\.github\.io/schema/vega-lite|\$schema))[\s\S]*?```",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
+def _suppress_unhelpful_eligibility_visualization(
+    capture: Optional[Dict[str, Any]],
+    question: str,
+    final_text: str,
+) -> str:
+    artifacts = capture.get("nl2sql_artifacts") if isinstance(capture, dict) else None
+    if not isinstance(artifacts, dict):
+        return final_text
+    table_name = str(artifacts.get("table_name") or "").strip().upper()
+    if table_name != "IPO_ADMIN_ELIGIBILITY_MATRIX":
+        return final_text
+    if not _is_eligibility_matrix_lookup_question(question):
+        return final_text
+
+    removed = False
+    for key in ("vega_spec", "chart_data", "entity_field", "value_field"):
+        if key in artifacts:
+            artifacts.pop(key, None)
+            removed = True
+    lineage = artifacts.get("lineage")
+    if isinstance(lineage, list):
+        filtered_lineage = [
+            entry for entry in lineage
+            if not (isinstance(entry, dict) and str(entry.get("kind") or "").lower() == "visualization")
+        ]
+        if len(filtered_lineage) != len(lineage):
+            artifacts["lineage"] = filtered_lineage
+            removed = True
+    if removed:
+        artifacts["visualization_suppressed"] = {
+            "reason": (
+                "Eligibility matrix can/cannot-handle lookup questions are clearer as a result table, "
+                "insight, and SQL. Charts are only kept when explicitly requested or when the user asks "
+                "for aggregate distributions/counts."
+            ),
+            "table_name": "IPO_ADMIN_ELIGIBILITY_MATRIX",
+        }
+    return _strip_visualization_markdown(final_text)
 
 
 def _resolve_resumed_assistant_response_text(full_response: str, last_state: Optional[Dict[str, Any]]) -> str:
@@ -3649,6 +3736,11 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         )
                         if llm_suggestions:
                             capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    final_text = _suppress_unhelpful_eligibility_visualization(
+                        capture,
+                        str(user_message_content or ""),
+                        final_text,
+                    )
                     vega_spec = _extract_vega_spec_from_capture(capture)
                     if vega_spec is not None and _looks_like_raw_vega_response(final_text):
                         final_text = _visualization_response_text(vega_spec)
@@ -3969,6 +4061,11 @@ async def chat_resume_endpoint(request: dict):
                         )
                         if llm_suggestions:
                             execution_capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                    final_text = _suppress_unhelpful_eligibility_visualization(
+                        execution_capture,
+                        primary_user_question,
+                        final_text,
+                    )
                     vega_spec = _extract_vega_spec_from_capture(execution_capture)
                     if vega_spec is not None and _looks_like_raw_vega_response(final_text):
                         final_text = _visualization_response_text(vega_spec)
@@ -4032,7 +4129,7 @@ Edited SQL query:
 ```sql
 {sql}
 ```
-Query results (JSON, max 100 rows):
+Query results (JSON, max 25 rows):
 ```json
 {results}
 ```

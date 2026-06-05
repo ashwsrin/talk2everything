@@ -15,6 +15,7 @@ Use `Ross IPO Inbound Planning & Optimization` as the business-facing subject ar
 | `IPO_DEMO_VENDORS` | Vendor master | Supports supplier-level summaries and keep-vendor-whole narratives. |
 | `IPO_DC_HEALTH` | Capacity health | Direct table for over/under capacity questions by DC and month. |
 | `IPO_CONTROL_CENTER_DERI_7E034A` | Control tower | Best table for current versus projected utilization, pre-ticket health, and flow/packaway status. |
+| `IPO_PLANNER_SCENARIO_RUNS` | Planner scenario run history | Preferred table for scenarios I created, planner-led runs, execution history, compare scenarios, snapshot names, POS/PO counts, changes, costs, and status. |
 | `IPO_DEMO_SCENARIOS` | Scenario header | Scenario names, statuses, months, notes, and ownership. |
 | `IPO_DEMO_SCENARIO_ASSIGNMENTS` | Scenario recommendations | PO-to-DC assignments, transport cost, final score, reason code, and manual override indicator. |
 | `IPO_CONSTRAINT_POLICIES` | Optimization guardrails | Hard/soft constraints, target ranges, month, context, and alerting. |
@@ -30,7 +31,7 @@ Use `Ross IPO Inbound Planning & Optimization` as the business-facing subject ar
 1. Start with PO volume: "How many open POs and units are assigned to each DC?"
 2. Diagnose pressure: "Which DCs are projected over capacity?"
 3. Explain the driver: "Which vendors or product groups contribute the most units?"
-4. Introduce scenario logic: "What scenarios are available and which constraints are hard?"
+4. Introduce scenario logic: "Can you show me a summary of the scenarios I have created and highlight the changes across the scenarios?"
 5. Show optimization value: "Which assignments reduce transport cost?"
 6. Land the incident story: "For the weather incident, what volume moves away from CVDC and where does it land?"
 7. Close with governance: "Is this scenario safe to publish, and what savings are expected?"

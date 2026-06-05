@@ -208,7 +208,7 @@ const isVegaLiteSpecRecord = (value: unknown): value is Record<string, unknown> 
 const looksLikeRawVegaMarkdown = (value: string) => {
   const raw = value.trim();
   if (!raw) return false;
-  const fenced = raw.match(/^```(?:json|vega|vega-lite)?\s*\n([\s\S]*?)\n?```$/i);
+  const fenced = raw.match(/^```(?:vega-lite|vega|json)?[^\n]*\n([\s\S]*?)\n?```$/i);
   const candidate = (fenced?.[1] || raw).trim();
   try {
     const parsed = JSON.parse(candidate) as Record<string, unknown>;
@@ -227,8 +227,13 @@ const looksLikeRawVegaMarkdown = (value: string) => {
   );
 };
 
+const isVisualizationPlaceholderText = (value: unknown) => {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return /^Generated visualization(?::|\.)/i.test(text);
+};
+
 const stripVegaMarkdownBlocks = (value: string) => {
-  return (value || '').replace(/```(\w+)?\n([\s\S]*?)```/g, (full, language, code) => {
+  return (value || '').replace(/```([A-Za-z0-9_-]+)?[^\n]*\n([\s\S]*?)```/g, (full, language, code) => {
     const lang = String(language || '').trim().toLowerCase();
     if (lang === 'vega' || lang === 'vega-lite') return '';
     try {
@@ -2031,6 +2036,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     convId: number | null,
     options?: {
       keepStreamedAssistantIfMissing?: boolean;
+      preserveStreamedAssistantContent?: string;
       signal?: AbortSignal;
       suppressError?: boolean;
     }
@@ -2064,7 +2070,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           if (Number.isFinite(createdAtDelta) && createdAtDelta !== 0) return createdAtDelta;
           return Number(a?.id || 0) - Number(b?.id || 0);
         });
-        const formattedMessages = sortedDbMessages.map((msg: any) => ({
+        let formattedMessages = sortedDbMessages.map((msg: any) => ({
           id: `db-${msg.id}`,
           role: msg.role,
           content: msg.content,
@@ -2078,6 +2084,24 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           clarification: msg.clarification && typeof msg.clarification === 'object' ? msg.clarification : null,
           clarification_context_used: Array.isArray(msg.clarification_context_used) ? msg.clarification_context_used : [],
         }));
+        const streamedAssistantContent = String(options?.preserveStreamedAssistantContent || '').trim();
+        if (
+          streamedAssistantContent &&
+          !looksLikeRawVegaMarkdown(streamedAssistantContent) &&
+          !isVisualizationPlaceholderText(streamedAssistantContent)
+        ) {
+          const lastAssistantIndex = formattedMessages.findLastIndex((msg: any) => msg.role === 'assistant');
+          if (
+            lastAssistantIndex >= 0 &&
+            isVisualizationPlaceholderText(formattedMessages[lastAssistantIndex]?.content)
+          ) {
+            formattedMessages = formattedMessages.map((msg: any, msgIndex: number) => (
+              msgIndex === lastAssistantIndex
+                ? { ...msg, content: streamedAssistantContent }
+                : msg
+            ));
+          }
+        }
         if (options?.keepStreamedAssistantIfMissing) {
           setMessages((prev) => {
             if (formattedMessages.length >= prev.length) return formattedMessages;
@@ -2418,7 +2442,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
         if (!didSetPendingInterrupt) {
           // Refetch messages so the new assistant message gets its DB id (for execution-details icon)
-          await loadMessages(convId, { suppressError: true });
+          await loadMessages(convId, {
+            preserveStreamedAssistantContent: assistantMessage,
+            suppressError: true,
+          });
         }
 
         if (shouldRefreshConversationsSoon) {

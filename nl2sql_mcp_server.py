@@ -226,6 +226,7 @@ _FALLBACK_SUBJECT_AREA_TABLE_MAP: dict[str, list[dict[str, str]]] = {
         {"table_name": "IPO_DEMO_VENDORS", "table_role": "Vendor dimension"},
         {"table_name": "IPO_DC_HEALTH", "table_role": "Distribution center capacity health"},
         {"table_name": "IPO_CONTROL_CENTER_DERI_7E034A", "table_role": "Control tower network status"},
+        {"table_name": "IPO_PLANNER_SCENARIO_RUNS", "table_role": "Planner-led scenario run history, snapshot names, PO counts, changes, costs, and status"},
         {"table_name": "IPO_DEMO_SCENARIOS", "table_role": "Scenario header"},
         {"table_name": "IPO_DEMO_SCENARIO_ASSIGNMENTS", "table_role": "Scenario PO assignment recommendations"},
         {"table_name": "IPO_CONSTRAINT_POLICIES", "table_role": "Optimization constraints and guardrails"},
@@ -283,6 +284,14 @@ _FALLBACK_SUBJECT_AREA_SIGNAL_HINTS: dict[str, list[str]] = {
         "over capacity",
         "under capacity",
         "scenario planning",
+        "planner-led scenario runs",
+        "planner led scenario runs",
+        "scenarios I created",
+        "user-initiated scenario runs",
+        "execution history",
+        "compare scenarios",
+        "snapshot name",
+        "POS by scenario",
         "balanced network",
         "scenario assignment",
         "transport cost",
@@ -1243,7 +1252,7 @@ def _validate_read_only_sql(sql: str) -> str | None:
 def execute_read_only_sql(sql_query: str) -> dict[str, Any]:
     """
     Safely executes read-only SQL and returns results. Only SELECT and WITH
-    queries are allowed; results are automatically capped at 100 rows by the tool.
+    queries are allowed; results are automatically capped at 25 rows by the tool.
     DO NOT add FETCH FIRST, ROWNUM, or LIMIT clauses to restrict rows — the tool
     handles the cap. Returns a JSON result set or a structured error message for
     LLM self-correction.
@@ -1270,7 +1279,7 @@ def execute_read_only_sql(sql_query: str) -> dict[str, Any]:
         try:
             cur = conn.cursor()
             cur.execute(sql)
-            rows = cur.fetchmany(100)
+            rows = cur.fetchmany(25)
             col_names = [d[0] for d in cur.description] if cur.description else []
             cur.close()
             data = [

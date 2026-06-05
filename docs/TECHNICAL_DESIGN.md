@@ -50,7 +50,7 @@ This document intentionally excludes OCI OKE/VM deployment procedures. It focuse
 | PDF data-url pass-through threshold | Max bytes before text fallback | `2 MB` |
 | Agentic URL fetch tool | Returned content cap | `8000` chars |
 | NL2SQL sample rows | `get_sample_data` cap | `1..100` rows |
-| NL2SQL SQL execution result | `execute_read_only_sql` fetch cap | `100` rows |
+| NL2SQL SQL execution result | `execute_read_only_sql` fetch cap | `25` rows |
 | Agentic Vega rows | max rows in generated spec | `2000` rows |
 | OAuth token acquisition | HTTP timeout | `30s` |
 | Agentic fetch URL timeout | HTTP timeout | `15s` |
@@ -264,7 +264,7 @@ Current tool set:
 3. `search_schema_objects`
 4. `get_table_metadata`
 5. `get_sample_data` (limit clamped to 1..100)
-6. `execute_read_only_sql` (SELECT/WITH only, forbidden keyword checks, 100-row fetch cap)
+6. `execute_read_only_sql` (SELECT/WITH only, forbidden keyword checks, 25-row fetch cap)
 
 ADB migration note: the DB-facing NL2SQL tools above can also be hosted directly by
 Autonomous Database MCP using `DBMS_CLOUD_AI_AGENT.CREATE_TOOL`; deployment assets live in

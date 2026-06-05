@@ -26,7 +26,7 @@ post-processing helpers.
 ## Important Runtime Limits and Guardrails
 
 1. **Sample data row limit:** clamped to `1..100`.
-2. **SQL result row cap:** `execute_read_only_sql` returns up to `100` rows.
+2. **SQL result row cap:** `execute_read_only_sql` returns up to `25` rows.
 3. **Read-only SQL checks:**
    - must start with `SELECT` or `WITH`,
    - semicolons are blocked,

@@ -739,10 +739,10 @@ export default function SchemaPanel({
                         {group.groupName}
                       </div>
                       <div className="mt-2 space-y-2">
-                        {group.items.map((item) => {
+                        {group.items.map((item, itemIndex) => {
                           const pct = chartMax > 0 ? Math.max(6, Math.round((Math.abs(item.value) / chartMax) * 100)) : 0;
                           return (
-                            <div key={`${item.displayName || item.name}-${item.value}`} className="space-y-1">
+                            <div key={`${group.groupName}-${item.displayName || item.name}-${item.value}-${itemIndex}`} className="space-y-1">
                               <div className="flex items-center justify-between gap-2 text-xs">
                                 <div className="flex min-w-0 items-center gap-2">
                                   <span className="rounded-full border border-app-border bg-app-surface px-2 py-0.5 text-[11px] text-app-text-muted">
@@ -768,10 +768,10 @@ export default function SchemaPanel({
                 </div>
               ) : (
                 <div className="mt-3 space-y-2">
-                  {state.chartData.map((item) => {
+                  {state.chartData.map((item, itemIndex) => {
                     const pct = chartMax > 0 ? Math.max(6, Math.round((Math.abs(item.value) / chartMax) * 100)) : 0;
                     return (
-                      <div key={`${item.name}-${item.value}`} className="space-y-1">
+                      <div key={`${item.name}-${item.value}-${itemIndex}`} className="space-y-1">
                         <div className="flex items-start justify-between gap-2 text-xs">
                           <span className="min-w-0 flex-1 whitespace-normal text-app-text [overflow-wrap:anywhere]">
                             {item.name}

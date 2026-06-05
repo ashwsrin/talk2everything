@@ -23,6 +23,7 @@ TABLE_MAPPINGS: list[tuple[str, str]] = [
     ("IPO_DEMO_VENDORS", "Vendor dimension for supplier and keep-vendor-whole analysis"),
     ("IPO_DC_HEALTH", "DC capacity health by month with min, target, and max"),
     ("IPO_CONTROL_CENTER_DERI_7E034A", "Control tower for current and projected DC utilization"),
+    ("IPO_PLANNER_SCENARIO_RUNS", "Planner-led scenario run history and scenario comparisons"),
     ("IPO_DEMO_SCENARIOS", "Scenario header with status, month, owner, and notes"),
     ("IPO_DEMO_SCENARIO_ASSIGNMENTS", "Scenario PO assignment recommendations and transport cost"),
     ("IPO_CONSTRAINT_POLICIES", "Optimization hard and soft constraints with target ranges"),
@@ -76,6 +77,15 @@ KEYWORD_SIGNALS = [
     "under capacity",
     "healthy DC",
     "scenario planning",
+    "planner-led scenario runs",
+    "planner led scenario runs",
+    "user-initiated scenarios",
+    "user initiated scenario runs",
+    "execution history",
+    "scenario run history",
+    "compare scenarios",
+    "snapshot name",
+    "POs selected by scenario",
     "Balanced Network",
     "scenario assignment",
     "recommended assignment",
@@ -139,6 +149,9 @@ QUESTION_SIGNALS = [
     "Which POs fall in the Daily Short Horizon PO window from May 30, 2026 through June 13, 2026?",
     "Which distribution centers are over capacity, under capacity, or healthy by month?",
     "What scenarios are available and what is their status?",
+    "Can you show me a summary of the scenarios I have created and highlight the changes across the scenarios?",
+    "Which planner-led scenario runs have I created?",
+    "Compare the planner-led scenario runs by PO count, changes, cost, and status.",
     "Which scenarios are safe to publish and what savings are expected?",
     "Which NL2SQL objects should I use for purchase order analytics?",
     "Which DCs have projected capacity exceptions in the control tower?",
@@ -164,6 +177,12 @@ TABLE_SIGNAL_HINTS: dict[str, list[str]] = {
     "IPO_DEMO_VENDORS": ["vendor master", "supplier summaries", "keep vendor whole"],
     "IPO_DC_HEALTH": ["capacity health", "over capacity under capacity healthy", "min target max units"],
     "IPO_CONTROL_CENTER_DERI_7E034A": ["control center", "projected utilization", "pre-ticket flow packaway status"],
+    "IPO_PLANNER_SCENARIO_RUNS": [
+        "planner-led scenario runs",
+        "user-initiated scenario execution history",
+        "scenario name snapshot name month BU creator creation date POS status",
+        "compare scenarios by PO count changes cost status",
+    ],
     "IPO_DEMO_SCENARIOS": ["scenario status", "scenario month", "scenario owner notes"],
     "IPO_DEMO_SCENARIO_ASSIGNMENTS": ["PO assignment recommendation", "assigned DC transport cost", "final score reason code"],
     "IPO_CONSTRAINT_POLICIES": ["hard constraint", "soft constraint", "target range alert enabled"],
@@ -196,6 +215,10 @@ PO_WINDOW_JOIN_HINT = (
 
 
 TABLE_COMMENT_PATCHES: dict[str, str] = {
+    "IPO_PLANNER_SCENARIO_RUNS": (
+        "Business-facing planner scenario run history for NL2SQL. Use for user-created scenarios, planner-led runs, "
+        "execution history, compare scenarios, snapshot names, PO counts, changes, costs, and status."
+    ),
     "IPO_WEATHER_INCIDENT_PO_ROWS": (
         "Weather incident daily short-horizon purchase order rows. Use with "
         "IPO_WEATHER_INCIDENT_PO_18FE58 for date-window questions; INBOUND_WINDOW is a bucket label, not a calendar date."
@@ -208,6 +231,27 @@ TABLE_COMMENT_PATCHES: dict[str, str] = {
 
 
 COLUMN_COMMENT_PATCHES: dict[tuple[str, str], str] = {
+    ("IPO_PLANNER_SCENARIO_RUNS", "RUN_ID"): "Migration run identifier; filter to the latest run for current Ross IPO planner scenario history.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SCENARIO_RUN_ID"): "Unique identifier for the planner scenario run or scenario definition row.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SCENARIO_ID"): "Scenario definition identifier when the run maps to IPO_DEMO_SCENARIOS; null for scheduled or simulation-only runs.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SCENARIO_NAME"): "Business-facing scenario name shown in the planner execution history UI.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SNAPSHOT_NAME"): "Snapshot label shown in the planner-led scenario run table.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "MONTH_LABEL"): "Planning month label for the scenario run, such as Jun 2026.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "BU_NAME"): "Business unit or chain represented by the scenario run; All means the run spans multiple or all BUs.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "CREATED_BY"): "Planner, user, scheduler, or service account that created or executed the scenario run.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "CREATION_DATE"): "Creation or execution timestamp for the planner scenario run, stored as display text from the source data.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "PO_COUNT"): "Number of purchase orders in the run. This maps to the POS column in the scenario run UI.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "STATUS"): "Scenario run status such as completed, running, failed, approved, published, adjusted, or draft.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "RUN_TYPE"): "Run classification: Planner Created, User-Initiated, or System Scheduled.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SOURCE_TABLE"): "Underlying normalized source used for this row.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SCHEDULE_NAME"): "Recurring schedule name when the row came from scheduled execution history.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "SCHEDULE_ID"): "Recurring schedule identifier when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "NET_COST"): "Scenario net cost from simulation output when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "CHANGE_COUNT"): "Number of PO assignment changes or impacted POs reported by the scenario run when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "TOTAL_TRANSPORT_COST"): "Total transport cost aggregated from scenario assignments when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "TOTAL_PRODUCTION_COST"): "Total production cost aggregated from scenario assignments when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "TOP_BREACH"): "Top constraint or validation breach reported by simulation output when available.",
+    ("IPO_PLANNER_SCENARIO_RUNS", "TOP_COST_DRIVER"): "Largest cost driver reported by simulation output when available.",
     ("IPO_WEATHER_INCIDENT_PO_ROWS", "ID"): "Purchase order row identifier used to join to IPO_WEATHER_INCIDENT_PO_18FE58.ID.",
     ("IPO_WEATHER_INCIDENT_PO_ROWS", "RUN_ID"): "Migration run identifier; filter to the latest run for current Ross IPO demo data.",
     ("IPO_WEATHER_INCIDENT_PO_ROWS", "INBOUND_WINDOW"): (
@@ -324,6 +368,220 @@ SEMANTIC_COLUMN_PATCHES: dict[tuple[str, str], dict[str, Any]] = {
 }
 
 
+PLANNER_SCENARIO_RUN_VIEW_SQL = """
+CREATE OR REPLACE VIEW IPO_PLANNER_SCENARIO_RUNS AS
+WITH assignment_metrics AS (
+    SELECT
+        sa.run_id,
+        sa.scenario_id,
+        COUNT(DISTINCT sa.po_id) AS po_count,
+        ROUND(SUM(sa.transport_cost), 2) AS total_transport_cost,
+        ROUND(SUM(sa.production_cost_estimate), 2) AS total_production_cost,
+        COUNT(DISTINCT po.chain) AS bu_count,
+        MIN(po.chain) AS min_bu,
+        MAX(po.chain) AS max_bu
+    FROM ipo_demo_scenario_assignments sa
+    LEFT JOIN ipo_demo_purchase_orders po
+      ON po.run_id = sa.run_id
+     AND po.id = sa.po_id
+    GROUP BY sa.run_id, sa.scenario_id
+),
+latest_audit_user AS (
+    SELECT scenario, src_user
+    FROM (
+        SELECT
+            scenario,
+            src_user,
+            ROW_NUMBER() OVER (PARTITION BY scenario ORDER BY at DESC NULLS LAST, row_num DESC) AS rn
+        FROM ipo_audit_timeline
+        WHERE scenario IS NOT NULL
+          AND src_user IS NOT NULL
+    )
+    WHERE rn = 1
+)
+SELECT
+    e.run_id,
+    CAST(e.id AS VARCHAR2(128)) AS scenario_run_id,
+    CAST(NULL AS VARCHAR2(128)) AS scenario_id,
+    CAST(e.scenario_name AS VARCHAR2(256)) AS scenario_name,
+    CAST(e.snapshot_name AS VARCHAR2(256)) AS snapshot_name,
+    CAST(e.month_label AS VARCHAR2(64)) AS month_label,
+    CAST('All' AS VARCHAR2(64)) AS bu_name,
+    CAST(e.executed_by AS VARCHAR2(256)) AS created_by,
+    CAST(e.executed_at AS VARCHAR2(64)) AS creation_date,
+    e.po_count,
+    CAST(e.status AS VARCHAR2(64)) AS status,
+    CAST(CASE WHEN LOWER(e.executed_by) = 'system.scheduler' THEN 'System Scheduled' ELSE 'User-Initiated' END AS VARCHAR2(64)) AS run_type,
+    CAST('IPO_SCHEDULED_RUN_EXECUTIONS' AS VARCHAR2(64)) AS source_table,
+    CAST(e.schedule_name AS VARCHAR2(256)) AS schedule_name,
+    CAST(e.schedule_id AS VARCHAR2(128)) AS schedule_id,
+    CAST(NULL AS NUMBER) AS net_cost,
+    CAST(NULL AS NUMBER) AS change_count,
+    CAST(NULL AS NUMBER) AS total_transport_cost,
+    CAST(NULL AS NUMBER) AS total_production_cost,
+    CAST(NULL AS VARCHAR2(512)) AS top_breach,
+    CAST(NULL AS VARCHAR2(512)) AS top_cost_driver
+FROM ipo_scheduled_run_executions e
+UNION ALL
+SELECT
+    s.run_id,
+    CAST(s.id AS VARCHAR2(128)) AS scenario_run_id,
+    CAST(s.id AS VARCHAR2(128)) AS scenario_id,
+    CAST(s.name AS VARCHAR2(256)) AS scenario_name,
+    CAST('Scenario Definition' AS VARCHAR2(256)) AS snapshot_name,
+    CAST(
+        CASE
+            WHEN REGEXP_LIKE(s.month, '^\\d{4}-\\d{2}$')
+                THEN TO_CHAR(TO_DATE(s.month, 'YYYY-MM'), 'Mon YYYY', 'NLS_DATE_LANGUAGE=English')
+            ELSE s.month
+        END AS VARCHAR2(64)
+    ) AS month_label,
+    CAST(
+        CASE
+            WHEN am.po_count IS NULL THEN 'Unknown'
+            WHEN am.bu_count = 1 THEN am.min_bu
+            ELSE 'All'
+        END AS VARCHAR2(64)
+    ) AS bu_name,
+    CAST(s.created_by AS VARCHAR2(256)) AS created_by,
+    CAST(s.created_at AS VARCHAR2(64)) AS creation_date,
+    NVL(am.po_count, 0) AS po_count,
+    CAST(s.status AS VARCHAR2(64)) AS status,
+    CAST('Planner Created' AS VARCHAR2(64)) AS run_type,
+    CAST('IPO_DEMO_SCENARIOS' AS VARCHAR2(64)) AS source_table,
+    CAST(NULL AS VARCHAR2(256)) AS schedule_name,
+    CAST(NULL AS VARCHAR2(128)) AS schedule_id,
+    CAST(NULL AS NUMBER) AS net_cost,
+    CAST(NULL AS NUMBER) AS change_count,
+    am.total_transport_cost,
+    am.total_production_cost,
+    CAST(NULL AS VARCHAR2(512)) AS top_breach,
+    CAST(NULL AS VARCHAR2(512)) AS top_cost_driver
+FROM ipo_demo_scenarios s
+LEFT JOIN assignment_metrics am
+  ON am.run_id = s.run_id
+ AND am.scenario_id = s.id
+UNION ALL
+SELECT
+    sr.run_id,
+    CAST(sr.id AS VARCHAR2(128)) AS scenario_run_id,
+    CAST(NULL AS VARCHAR2(128)) AS scenario_id,
+    CAST(sr.scenario AS VARCHAR2(256)) AS scenario_name,
+    CAST(sr.time AS VARCHAR2(256)) AS snapshot_name,
+    CAST(
+        CASE
+            WHEN REGEXP_LIKE(sr.time, '^\\d{4}-\\d{2}-\\d{2}')
+                THEN TO_CHAR(TO_DATE(SUBSTR(sr.time, 1, 10), 'YYYY-MM-DD'), 'Mon YYYY', 'NLS_DATE_LANGUAGE=English')
+            ELSE NULL
+        END AS VARCHAR2(64)
+    ) AS month_label,
+    CAST('All' AS VARCHAR2(64)) AS bu_name,
+    CAST(NVL(au.src_user, 'planner.ops') AS VARCHAR2(256)) AS created_by,
+    CAST(sr.time AS VARCHAR2(64)) AS creation_date,
+    sr.changes AS po_count,
+    CAST(sr.status AS VARCHAR2(64)) AS status,
+    CAST('User-Initiated' AS VARCHAR2(64)) AS run_type,
+    CAST('IPO_SIMULATION_RUNS' AS VARCHAR2(64)) AS source_table,
+    CAST(NULL AS VARCHAR2(256)) AS schedule_name,
+    CAST(NULL AS VARCHAR2(128)) AS schedule_id,
+    sr.net_cost,
+    sr.changes AS change_count,
+    CAST(NULL AS NUMBER) AS total_transport_cost,
+    CAST(NULL AS NUMBER) AS total_production_cost,
+    CAST(sr.top_breach AS VARCHAR2(512)) AS top_breach,
+    CAST(sr.top_cost_driver AS VARCHAR2(512)) AS top_cost_driver
+FROM ipo_simulation_runs sr
+LEFT JOIN latest_audit_user au
+  ON au.scenario = sr.scenario
+"""
+
+
+PLANNER_SCENARIO_RUN_OBJECT = {
+    "TABLE_NAME": "IPO_PLANNER_SCENARIO_RUNS",
+    "DATASET_NAME": "planner_scenario_runs",
+    "BUSINESS_NAME": "Planner-Led Scenario Runs",
+    "SUBJECT_AREA": "Scenario Planning",
+    "GRAIN": "One row per planner-created scenario, user-initiated simulation run, or scheduled optimization execution.",
+    "DESCRIPTION": (
+        "Business-facing scenario run history used by the Ross IPO execution-history experience. "
+        "Use this view for planner-led scenarios, scenarios I created, user-initiated runs, scheduled executions, "
+        "snapshot names, planning month, BU, creator, PO count, status, changes, costs, and scenario comparisons."
+    ),
+    "PRIMARY_KEY_FIELD": "SCENARIO_RUN_ID",
+    "SOURCE_KIND": "view",
+    "SOURCE_PATH": None,
+    "SYNONYMS": json.dumps([
+        "Planner-Led Scenario Runs",
+        "planner scenarios",
+        "scenarios I created",
+        "user-initiated scenario runs",
+        "execution history",
+        "compare scenarios",
+        "scenario summary",
+    ]),
+    "COMMON_QUESTIONS": json.dumps([
+        "Can you show me a summary of the scenarios I have created and highlight the changes across the scenarios?",
+        "Which planner-led scenario runs have I created?",
+        "Compare the planner-led scenario runs by PO count, changes, cost, and status.",
+        "Show execution history by scenario name, snapshot, month, BU, creator, POS, and status.",
+    ]),
+    "JOIN_HINTS": json.dumps([
+        {
+            "relationship": (
+                "Use IPO_PLANNER_SCENARIO_RUNS directly for scenario run summaries. Join to IPO_DEMO_SCENARIO_ASSIGNMENTS "
+                "only when the user asks for PO-level assignment details within a scenario."
+            )
+        }
+    ]),
+    "ANNOTATIONS": json.dumps({
+        "preferred_for": [
+            "planner-led scenario run summary",
+            "scenarios I created",
+            "execution history",
+            "compare scenarios",
+            "snapshot name",
+            "POS / PO count by scenario",
+        ],
+        "avoid_tables_for_this_intent": [
+            "IPO_DEMO_SCENARIOS alone",
+            "IPO_DEMO_SCENARIO_ASSIGNMENTS alone",
+        ],
+    }),
+    "NL2SQL_PROMPT": (
+        "For questions about scenarios I created, planner-led scenarios, user-initiated runs, execution history, "
+        "compare scenarios, snapshot names, POS counts, changes, costs, or scenario run status, use "
+        "IPO_PLANNER_SCENARIO_RUNS as the primary table. Do not use IPO_DEMO_SCENARIOS unless the user asks for "
+        "scenario definitions/configuration, and do not use IPO_DEMO_SCENARIO_ASSIGNMENTS unless PO-level assignment "
+        "details are requested. Filter RUN_ID to (SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS) for current data."
+    ),
+}
+
+
+PLANNER_SCENARIO_RUN_COLUMNS: list[dict[str, Any]] = [
+    {"COLUMN_NAME": "RUN_ID", "BUSINESS_NAME": "Run ID", "DESCRIPTION": "Migration run identifier; filter to the latest run for current data.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "lineage", "IS_IDENTIFIER": 1},
+    {"COLUMN_NAME": "SCENARIO_RUN_ID", "BUSINESS_NAME": "Scenario Run ID", "DESCRIPTION": "Unique identifier for the scenario run row.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "identifier", "IS_IDENTIFIER": 1},
+    {"COLUMN_NAME": "SCENARIO_ID", "BUSINESS_NAME": "Scenario ID", "DESCRIPTION": "Scenario definition identifier when available.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "identifier", "IS_IDENTIFIER": 1},
+    {"COLUMN_NAME": "SCENARIO_NAME", "BUSINESS_NAME": "Scenario Name", "DESCRIPTION": "Business-facing scenario name shown in planner execution history.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1, "SYNONYMS": ["scenario", "scenario created", "planner scenario"]},
+    {"COLUMN_NAME": "SNAPSHOT_NAME", "BUSINESS_NAME": "Snapshot Name", "DESCRIPTION": "Snapshot label shown in the scenario run table.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1, "SYNONYMS": ["snapshot", "data snapshot"]},
+    {"COLUMN_NAME": "MONTH_LABEL", "BUSINESS_NAME": "Month", "DESCRIPTION": "Planning month label for the scenario run.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "period", "IS_TIME": 1, "IS_DIMENSION": 1, "SYNONYMS": ["month", "planning month"]},
+    {"COLUMN_NAME": "BU_NAME", "BUSINESS_NAME": "BU Name", "DESCRIPTION": "Business unit or chain represented by the scenario run; All means multiple or all BUs.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1, "SYNONYMS": ["BU", "business unit", "chain"]},
+    {"COLUMN_NAME": "CREATED_BY", "BUSINESS_NAME": "Created By", "DESCRIPTION": "Planner, user, scheduler, or service account that created or executed the run.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "person", "IS_DIMENSION": 1, "SYNONYMS": ["creator", "created by", "executed by"]},
+    {"COLUMN_NAME": "CREATION_DATE", "BUSINESS_NAME": "Creation Date", "DESCRIPTION": "Creation or execution timestamp for the scenario run.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "datetime", "IS_TIME": 1, "SYNONYMS": ["created date", "execution date", "run time"]},
+    {"COLUMN_NAME": "PO_COUNT", "BUSINESS_NAME": "POs", "DESCRIPTION": "Number of purchase orders in the scenario run. This corresponds to the POS column in the UI.", "ORACLE_DATA_TYPE": "NUMBER", "SEMANTIC_TYPE": "measure", "IS_MEASURE": 1, "DEFAULT_AGGREGATION": "SUM", "UNIT": "purchase orders", "SYNONYMS": ["POS", "POs", "purchase orders", "orders selected"]},
+    {"COLUMN_NAME": "STATUS", "BUSINESS_NAME": "Status", "DESCRIPTION": "Scenario run status.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "status", "IS_DIMENSION": 1, "SYNONYMS": ["run status", "scenario status"]},
+    {"COLUMN_NAME": "RUN_TYPE", "BUSINESS_NAME": "Run Type", "DESCRIPTION": "Run classification such as Planner Created, User-Initiated, or System Scheduled.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1, "SYNONYMS": ["planner-led", "user-initiated", "system scheduled"]},
+    {"COLUMN_NAME": "SOURCE_TABLE", "BUSINESS_NAME": "Source Table", "DESCRIPTION": "Underlying source table used for the view row.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "lineage", "IS_DIMENSION": 1},
+    {"COLUMN_NAME": "SCHEDULE_NAME", "BUSINESS_NAME": "Schedule Name", "DESCRIPTION": "Recurring schedule name for scheduled execution rows.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1},
+    {"COLUMN_NAME": "SCHEDULE_ID", "BUSINESS_NAME": "Schedule ID", "DESCRIPTION": "Recurring schedule identifier when available.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "identifier", "IS_IDENTIFIER": 1},
+    {"COLUMN_NAME": "NET_COST", "BUSINESS_NAME": "Net Cost", "DESCRIPTION": "Scenario net cost from simulation output when available.", "ORACLE_DATA_TYPE": "NUMBER", "SEMANTIC_TYPE": "measure", "IS_MEASURE": 1, "DEFAULT_AGGREGATION": "SUM", "UNIT": "USD", "SYNONYMS": ["cost", "net cost"]},
+    {"COLUMN_NAME": "CHANGE_COUNT", "BUSINESS_NAME": "Changes", "DESCRIPTION": "Number of PO assignment changes or impacted POs reported by the scenario run.", "ORACLE_DATA_TYPE": "NUMBER", "SEMANTIC_TYPE": "measure", "IS_MEASURE": 1, "DEFAULT_AGGREGATION": "SUM", "UNIT": "changes", "SYNONYMS": ["changes", "PO changes", "impacted POs"]},
+    {"COLUMN_NAME": "TOTAL_TRANSPORT_COST", "BUSINESS_NAME": "Total Transport Cost", "DESCRIPTION": "Total transport cost aggregated from scenario assignments when available.", "ORACLE_DATA_TYPE": "NUMBER", "SEMANTIC_TYPE": "measure", "IS_MEASURE": 1, "DEFAULT_AGGREGATION": "SUM", "UNIT": "USD"},
+    {"COLUMN_NAME": "TOTAL_PRODUCTION_COST", "BUSINESS_NAME": "Total Production Cost", "DESCRIPTION": "Total production cost aggregated from scenario assignments when available.", "ORACLE_DATA_TYPE": "NUMBER", "SEMANTIC_TYPE": "measure", "IS_MEASURE": 1, "DEFAULT_AGGREGATION": "SUM", "UNIT": "USD"},
+    {"COLUMN_NAME": "TOP_BREACH", "BUSINESS_NAME": "Top Breach", "DESCRIPTION": "Top constraint or validation breach reported by simulation output.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1},
+    {"COLUMN_NAME": "TOP_COST_DRIVER", "BUSINESS_NAME": "Top Cost Driver", "DESCRIPTION": "Largest cost driver reported by simulation output.", "ORACLE_DATA_TYPE": "VARCHAR2", "SEMANTIC_TYPE": "category", "IS_DIMENSION": 1},
+]
+
+
 def load_environment() -> None:
     load_dotenv(PROJECT_ROOT / ".env")
     load_dotenv(PROJECT_ROOT / ".env.nl2sql", override=True)
@@ -418,17 +676,198 @@ def apply_schema_comment_patches(cur: oracledb.Cursor) -> None:
         )
 
 
+def ensure_planner_scenario_runs_view(cur: oracledb.Cursor) -> None:
+    cur.execute(PLANNER_SCENARIO_RUN_VIEW_SQL)
+
+
 def _fetch_latest_run_id(cur: oracledb.Cursor) -> str | None:
     cur.execute("SELECT MAX(run_id) FROM IPO_MIGRATION_RUNS")
     row = cur.fetchone()
     return str(row[0]) if row and row[0] else None
 
 
-def apply_semantic_catalog_patches(cur: oracledb.Cursor) -> None:
+def ensure_planner_scenario_runs_metadata(cur: oracledb.Cursor, run_id: str) -> None:
+    cur.execute(
+        """
+        SELECT COUNT(*)
+        FROM IPO_PLANNER_SCENARIO_RUNS
+        WHERE run_id = :run_id
+        """,
+        run_id=run_id,
+    )
+    row_count = int(cur.fetchone()[0] or 0)
+
+    object_values = dict(PLANNER_SCENARIO_RUN_OBJECT)
+    object_values["RUN_ID"] = run_id
+    object_values["ROW_COUNT"] = row_count
+
+    cur.execute(
+        """
+        MERGE INTO IPO_NL2SQL_OBJECTS target
+        USING (
+            SELECT
+                :RUN_ID AS run_id,
+                :TABLE_NAME AS table_name,
+                :DATASET_NAME AS dataset_name,
+                :BUSINESS_NAME AS business_name,
+                :SUBJECT_AREA AS subject_area,
+                :GRAIN AS grain,
+                :DESCRIPTION AS description,
+                :PRIMARY_KEY_FIELD AS primary_key_field,
+                :ROW_COUNT AS row_count,
+                :SOURCE_KIND AS source_kind,
+                :SOURCE_PATH AS source_path,
+                :SYNONYMS AS synonyms,
+                :COMMON_QUESTIONS AS common_questions,
+                :JOIN_HINTS AS join_hints,
+                :ANNOTATIONS AS annotations,
+                :NL2SQL_PROMPT AS nl2sql_prompt
+            FROM dual
+        ) src
+        ON (target.run_id = src.run_id AND target.table_name = src.table_name)
+        WHEN MATCHED THEN UPDATE SET
+            target.dataset_name = src.dataset_name,
+            target.business_name = src.business_name,
+            target.subject_area = src.subject_area,
+            target.grain = src.grain,
+            target.description = src.description,
+            target.primary_key_field = src.primary_key_field,
+            target.row_count = src.row_count,
+            target.source_kind = src.source_kind,
+            target.source_path = src.source_path,
+            target.synonyms = src.synonyms,
+            target.common_questions = src.common_questions,
+            target.join_hints = src.join_hints,
+            target.annotations = src.annotations,
+            target.nl2sql_prompt = src.nl2sql_prompt
+        WHEN NOT MATCHED THEN INSERT (
+            run_id,
+            table_name,
+            dataset_name,
+            business_name,
+            subject_area,
+            grain,
+            description,
+            primary_key_field,
+            row_count,
+            source_kind,
+            source_path,
+            synonyms,
+            common_questions,
+            join_hints,
+            annotations,
+            nl2sql_prompt
+        ) VALUES (
+            src.run_id,
+            src.table_name,
+            src.dataset_name,
+            src.business_name,
+            src.subject_area,
+            src.grain,
+            src.description,
+            src.primary_key_field,
+            src.row_count,
+            src.source_kind,
+            src.source_path,
+            src.synonyms,
+            src.common_questions,
+            src.join_hints,
+            src.annotations,
+            src.nl2sql_prompt
+        )
+        """,
+        object_values,
+    )
+
+    cur.execute(
+        """
+        DELETE FROM IPO_NL2SQL_COLUMNS
+        WHERE run_id = :run_id
+          AND table_name = :table_name
+        """,
+        run_id=run_id,
+        table_name=PLANNER_SCENARIO_RUN_OBJECT["TABLE_NAME"],
+    )
+    column_rows = []
+    for column in PLANNER_SCENARIO_RUN_COLUMNS:
+        synonyms = column.get("SYNONYMS")
+        examples = column.get("EXAMPLES")
+        column_rows.append(
+            {
+                "RUN_ID": run_id,
+                "TABLE_NAME": PLANNER_SCENARIO_RUN_OBJECT["TABLE_NAME"],
+                "COLUMN_NAME": column["COLUMN_NAME"],
+                "DATASET_NAME": PLANNER_SCENARIO_RUN_OBJECT["DATASET_NAME"],
+                "JSON_PATH": None,
+                "BUSINESS_NAME": column.get("BUSINESS_NAME"),
+                "DESCRIPTION": column.get("DESCRIPTION"),
+                "ORACLE_DATA_TYPE": column.get("ORACLE_DATA_TYPE"),
+                "SEMANTIC_TYPE": column.get("SEMANTIC_TYPE"),
+                "IS_MEASURE": int(column.get("IS_MEASURE", 0)),
+                "IS_DIMENSION": int(column.get("IS_DIMENSION", 0)),
+                "IS_IDENTIFIER": int(column.get("IS_IDENTIFIER", 0)),
+                "IS_TIME": int(column.get("IS_TIME", 0)),
+                "DEFAULT_AGGREGATION": column.get("DEFAULT_AGGREGATION"),
+                "UNIT": column.get("UNIT"),
+                "SYNONYMS": json.dumps(synonyms) if isinstance(synonyms, list) else synonyms,
+                "EXAMPLES": json.dumps(examples) if isinstance(examples, list) else examples,
+                "ANNOTATIONS": column.get("ANNOTATIONS"),
+            }
+        )
+    cur.executemany(
+        """
+        INSERT INTO IPO_NL2SQL_COLUMNS (
+            run_id,
+            table_name,
+            column_name,
+            dataset_name,
+            json_path,
+            business_name,
+            description,
+            oracle_data_type,
+            semantic_type,
+            is_measure,
+            is_dimension,
+            is_identifier,
+            is_time,
+            default_aggregation,
+            unit,
+            synonyms,
+            examples,
+            annotations
+        ) VALUES (
+            :RUN_ID,
+            :TABLE_NAME,
+            :COLUMN_NAME,
+            :DATASET_NAME,
+            :JSON_PATH,
+            :BUSINESS_NAME,
+            :DESCRIPTION,
+            :ORACLE_DATA_TYPE,
+            :SEMANTIC_TYPE,
+            :IS_MEASURE,
+            :IS_DIMENSION,
+            :IS_IDENTIFIER,
+            :IS_TIME,
+            :DEFAULT_AGGREGATION,
+            :UNIT,
+            :SYNONYMS,
+            :EXAMPLES,
+            :ANNOTATIONS
+        )
+        """,
+        column_rows,
+    )
+
+
+def apply_semantic_catalog_patches(cur: oracledb.Cursor, include_planner_view_metadata: bool = True) -> None:
     run_id = _fetch_latest_run_id(cur)
     if not run_id:
         print("WARNING no IPO_MIGRATION_RUNS rows found; skipped semantic catalog patches")
         return
+
+    if include_planner_view_metadata:
+        ensure_planner_scenario_runs_metadata(cur, run_id)
 
     for table_name, fields in SEMANTIC_OBJECT_PATCHES.items():
         bind_values: dict[str, Any] = {"run_id": run_id, "table_name": table_name}
@@ -471,6 +910,9 @@ def seed_subject_area(conn: oracledb.Connection, dry_run: bool) -> None:
     signals = build_signals()
 
     with conn.cursor() as cur:
+        if not dry_run:
+            ensure_planner_scenario_runs_view(cur)
+
         cur.execute(
             "DELETE FROM NL2_SUBJECT_AREA_SIGNAL_LIB WHERE SUBJECT_AREA_NAME = :subject_area_name",
             subject_area_name=SUBJECT_AREA_NAME,
@@ -555,7 +997,7 @@ def seed_subject_area(conn: oracledb.Connection, dry_run: bool) -> None:
             signal_rows,
         )
 
-        apply_semantic_catalog_patches(cur)
+        apply_semantic_catalog_patches(cur, include_planner_view_metadata=not dry_run)
 
         cur.execute(
             """
