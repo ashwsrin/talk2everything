@@ -13,6 +13,7 @@ const THEME_OPTIONS = [
   { id: 'redwood-teal-light' as const, label: 'Redwood Light (Cool Gray + Teal Accent)' },
   { id: 'redwood-dark' as const, label: 'Redwood Dark (Charcoal + Redwood Red)' },
   { id: 'redwood-plum-dark' as const, label: 'Redwood Dark (Deep Plum + Teal)' },
+  { id: 'worley' as const, label: 'Worley' },
 ] as const;
 
 export default function Header() {
@@ -85,7 +86,7 @@ export default function Header() {
   }, [dashboardsEnabled]);
 
   return (
-    <header className="w-full h-14 bg-app-surface border-b border-app-border flex items-center justify-between px-6 z-50">
+    <header className="app-header w-full h-14 bg-app-surface border-b border-app-border flex items-center justify-between px-6 z-50">
       {/* Logo Section */}
       <div className="flex items-center gap-2">
         <img

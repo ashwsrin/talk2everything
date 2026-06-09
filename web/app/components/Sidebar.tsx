@@ -217,7 +217,7 @@ export default function Sidebar({
   };
 
   return (
-    <div className="h-full w-full bg-app-sidebar-bg border-r border-app-border p-4">
+    <div className="conversation-pane h-full w-full border-r border-app-border p-4">
       <div className="flex flex-col h-full">
         {/* Header with New Chat icon and collapse button */}
         <div className="flex items-center justify-between mb-4">
@@ -289,7 +289,7 @@ export default function Sidebar({
         )}
 
         {/* Conversation list */}
-        <div className="flex-1 overflow-y-auto mb-4">
+        <div className="conversation-list-scroll flex-1 overflow-y-auto mb-4">
           {loading ? (
             <div className="space-y-2">
               {Array.from({ length: 5 }).map((_, i) => (

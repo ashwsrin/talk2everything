@@ -30,7 +30,7 @@ export default function RootLayout({
   const themeScript = `
 (function() {
   var t = localStorage.getItem('theme');
-  if (['light','dark','redwood-light','redwood-teal-light','redwood-dark','redwood-plum-dark'].indexOf(t) === -1) t = 'redwood-teal-light';
+  if (['light','dark','redwood-light','redwood-teal-light','redwood-dark','redwood-plum-dark','worley'].indexOf(t) === -1) t = 'redwood-teal-light';
   document.documentElement.setAttribute('data-theme', t);
   if (t === 'dark' || t === 'redwood-dark' || t === 'redwood-plum-dark') document.documentElement.classList.add('dark');
   else document.documentElement.classList.remove('dark');

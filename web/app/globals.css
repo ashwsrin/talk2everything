@@ -257,6 +257,58 @@ html[data-theme="redwood-plum-dark"] ::-webkit-scrollbar-thumb:hover {
   background: #524760;
 }
 
+/* Worley (Deep Teal + Aqua) */
+html[data-theme="worley"] {
+  --background: #F8F6EC;
+  --foreground: #003846;
+  --app-bg: #F8F6EC;
+  --app-surface: #FFFFFF;
+  --app-sidebar-bg: #EEF8F7;
+  --app-border: #C9E2DF;
+  --app-text: #003846;
+  --app-text-muted: #547078;
+  --app-accent: #26C6BE;
+  --app-message-bg: #FFFFFF;
+  --app-message-text: #003846;
+  --app-message-icon-bg: #26C6BE;
+  --app-user-bubble-bg: #003846;
+  --app-user-bubble-text: #FFFFFF;
+  --app-sidebar-item-bg: transparent;
+  --app-sidebar-item-hover: #DDF2EF;
+  --app-sidebar-item-text: #174E59;
+  --app-selected-bg: #D4F3F0;
+  --app-selected-border: #26C6BE;
+  --app-message-shadow: 0 10px 30px rgba(0, 56, 70, 0.08);
+  --app-message-border: #D9E8E6;
+  --app-user-message-shadow: 0 8px 22px rgba(0, 56, 70, 0.16);
+  --app-user-message-border: transparent;
+}
+
+html[data-theme="worley"] .app-header {
+  background: #003846;
+  border-bottom-color: #0A5560;
+}
+
+html[data-theme="worley"] .app-header > div:first-child h1,
+html[data-theme="worley"] .app-header > div:last-child > div > button > span {
+  color: #FFFFFF;
+}
+
+html[data-theme="worley"] .app-header > div:last-child > button,
+html[data-theme="worley"] .app-header > div:last-child > div > button {
+  color: rgba(255, 255, 255, 0.82);
+}
+
+html[data-theme="worley"] .app-header > div:last-child > button:hover,
+html[data-theme="worley"] .app-header > div:last-child > div > button:hover {
+  background: rgba(38, 198, 190, 0.16);
+  color: #FFFFFF;
+}
+
+html[data-theme="worley"] .app-header > div:last-child > div > button .bg-app-accent {
+  background: #78D900;
+}
+
 /* Force user message bubble to match assistant in Redwood Dark (avoids variable resolution issues) */
 html[data-theme="redwood-dark"] [data-message-role="user"] {
   background-color: #2A3336 !important;
@@ -296,6 +348,47 @@ body {
   color: var(--foreground);
   font-family: var(--font-geist-sans), system-ui, sans-serif;
   line-height: 1.6;
+}
+
+.conversation-pane {
+  --app-sidebar-item-hover: color-mix(in srgb, var(--app-accent) 11%, transparent);
+  --app-selected-bg: color-mix(in srgb, var(--app-accent) 15%, var(--app-sidebar-bg));
+  --app-selected-border: var(--app-accent);
+  background: var(--app-sidebar-bg);
+}
+
+.conversation-pane h2 {
+  color: var(--app-accent);
+}
+
+.conversation-pane h3 {
+  color: color-mix(in srgb, var(--app-accent) 72%, var(--app-text-muted));
+}
+
+.conversation-pane > div > div:first-child button {
+  color: color-mix(in srgb, var(--app-accent) 82%, var(--app-text-muted));
+}
+
+.conversation-pane .conversation-list-scroll {
+  scrollbar-color: color-mix(in srgb, var(--app-accent) 56%, transparent) transparent;
+  scrollbar-width: thin;
+}
+
+.conversation-pane .conversation-list-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.conversation-pane .conversation-list-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.conversation-pane .conversation-list-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--app-accent) 48%, transparent);
+  border-radius: 999px;
+}
+
+.conversation-pane .conversation-list-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--app-accent) 68%, transparent);
 }
 
 /* Improve readability for chat message content */
