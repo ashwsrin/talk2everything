@@ -1017,6 +1017,8 @@ def get_sample_data(table_name: str, limit: int = 3) -> dict[str, Any]:
 
 # --- Tool 5: execute_read_only_sql ---
 
+SQL_RESULT_ROW_LIMIT = 100
+
 _READ_ONLY_FORBIDDEN = re.compile(
     r"(?i)\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|EXECUTE)\b"
 )
@@ -1041,6 +1043,8 @@ def execute_read_only_sql(sql_query: str) -> dict[str, Any]:
     """
     Safely executes read-only SQL and returns results. Only SELECT and WITH
     queries are allowed; results are automatically capped at 100 rows by the tool.
+    When more rows exist, the response includes truncated=true, row_limit=100,
+    and a user-facing message stating that only the first 100 rows were returned.
     DO NOT add FETCH FIRST, ROWNUM, or LIMIT clauses to restrict rows — the tool
     handles the cap. Returns a JSON result set or a structured error message for
     LLM self-correction.
@@ -1067,14 +1071,28 @@ def execute_read_only_sql(sql_query: str) -> dict[str, Any]:
         try:
             cur = conn.cursor()
             cur.execute(sql)
-            rows = cur.fetchmany(100)
+            rows = cur.fetchmany(SQL_RESULT_ROW_LIMIT + 1)
             col_names = [d[0] for d in cur.description] if cur.description else []
             cur.close()
+            truncated = len(rows) > SQL_RESULT_ROW_LIMIT
+            returned_rows = rows[:SQL_RESULT_ROW_LIMIT]
             data = [
                 {col_names[i]: _serialize_cell(val) for i, val in enumerate(row)}
-                for row in rows
+                for row in returned_rows
             ]
-            return {"status": "ok", "columns": col_names, "data": data}
+            result: dict[str, Any] = {
+                "status": "ok",
+                "columns": col_names,
+                "data": data,
+                "row_count": len(data),
+                "row_limit": SQL_RESULT_ROW_LIMIT,
+                "truncated": truncated,
+            }
+            if truncated:
+                result["message"] = (
+                    f"More records exist. Results were capped to the first {SQL_RESULT_ROW_LIMIT} rows."
+                )
+            return result
         finally:
             conn.close()
     except oracledb.Error as e:

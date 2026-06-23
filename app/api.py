@@ -1,10 +1,10 @@
-from typing import List, Dict, Any, Optional, Tuple, Literal
+from typing import List, Dict, Any, Optional, Tuple, Literal, Iterator
 from queue import Queue
 import asyncio
 from fastapi import APIRouter, Depends, HTTPException, Response, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, field_validator, model_validator
-from sqlalchemy import select, delete, desc, func
+from sqlalchemy import select, delete, desc, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage, ToolMessage
 
@@ -12,6 +12,10 @@ import json
 import base64
 import logging
 import re
+import uuid
+from urllib.parse import quote
+import tempfile
+import zipfile
 
 from app.config import settings
 from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization
@@ -47,6 +51,8 @@ from app.a2a_fusion import (
     search_fusion_agents,
 )
 from datetime import datetime, timedelta
+
+ASSISTANT_CONTENT_MAX_CHARS = 100000
 
 
 def _safe_json_default(obj: Any) -> Any:
@@ -210,6 +216,340 @@ def _resolve_resumed_assistant_response_text(full_response: str, last_state: Opt
     return ""
 
 
+def _nl2sql_result_cap_notice(artifacts: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(artifacts, dict) or artifacts.get("result_truncated") is not True:
+        return ""
+    raw_message = str(artifacts.get("message") or "").strip()
+    if raw_message:
+        message = raw_message
+    else:
+        row_limit = artifacts.get("row_limit")
+        try:
+            row_limit = int(row_limit) if row_limit is not None else 100
+        except Exception:
+            row_limit = 100
+        message = f"More records exist. Results were capped to the first {row_limit} rows."
+    return f"> **Result limit:** {message}"
+
+
+def _ensure_nl2sql_result_cap_notice(text: str, artifacts: Optional[Dict[str, Any]]) -> str:
+    notice = _nl2sql_result_cap_notice(artifacts)
+    if not notice:
+        return text
+    normalized = (text or "").lower()
+    if "more records exist" in normalized and ("capped" in normalized or "first 100 rows" in normalized):
+        return text
+    return f"{(text or '').rstrip()}\n\n{notice}".strip()
+
+
+def _is_vega_lite_spec(value: Any) -> bool:
+    return isinstance(value, dict) and "vega-lite" in str(value.get("$schema") or "").lower()
+
+
+def _has_visualization_intent(text: str, user_question: str = "") -> bool:
+    combined = f"{user_question or ''}\n{text or ''}".lower()
+    return any(
+        token in combined
+        for token in (
+            "visualization",
+            "visualisation",
+            "chart",
+            "graph",
+            "plot",
+            "vega",
+            "the visualization",
+        )
+    )
+
+
+def _strip_vega_blocks_and_partial_visualization(text: str) -> str:
+    raw = text or ""
+
+    def _replace_fenced_block(match: re.Match[str]) -> str:
+        block = match.group(0)
+        body = match.group(2) or ""
+        if "vega-lite" in body.lower() or '"$schema"' in body:
+            return ""
+        return block
+
+    cleaned = re.sub(
+        r"```([A-Za-z0-9_-]+)?\s*\n([\s\S]*?)```",
+        _replace_fenced_block,
+        raw,
+    )
+
+    lower = cleaned.lower()
+    fence_idx = lower.rfind("```")
+    if fence_idx >= 0:
+        tail = cleaned[fence_idx:]
+        if "vega-lite" in tail.lower() or '"$schema"' in tail:
+            heading_match = None
+            for match in re.finditer(r"(?im)^#{1,3}\s+the visualization\s*$", cleaned[:fence_idx]):
+                heading_match = match
+            cut_idx = heading_match.start() if heading_match else fence_idx
+            cleaned = cleaned[:cut_idx]
+
+    cleaned = re.sub(
+        r"(?ims)^#{1,3}\s+the visualization\s*\n\s*$",
+        "",
+        cleaned,
+    )
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _pick_preferred_numeric_field(numeric_fields: List[str]) -> Optional[str]:
+    for field in numeric_fields:
+        if str(field).upper() not in {"YEAR", "MONTH", "QUARTER", "PERIOD"}:
+            return field
+    return numeric_fields[0] if numeric_fields else None
+
+
+def _artifact_rows(artifacts: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    rows = artifacts.get("result_rows")
+    if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+        return rows
+    return None
+
+
+def _find_row_field(rows: List[Dict[str, Any]], preferred: Optional[Any], *fallback_tokens: str) -> Optional[str]:
+    if not rows:
+        return None
+    keys = [str(key) for key in rows[0].keys()]
+    by_upper = {key.upper(): key for key in keys}
+    if preferred:
+        matched = by_upper.get(str(preferred).upper())
+        if matched:
+            return matched
+    for token in fallback_tokens:
+        token_upper = token.upper()
+        exact = by_upper.get(token_upper)
+        if exact:
+            return exact
+        for key in keys:
+            if token_upper in key.upper():
+                return key
+    return None
+
+
+def _spec_references_field(value: Any, field: Optional[str]) -> bool:
+    if not field:
+        return False
+    target = str(field).lower()
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key).lower() == "field" and str(child).lower() == target:
+                return True
+            if _spec_references_field(child, field):
+                return True
+    elif isinstance(value, list):
+        return any(_spec_references_field(item, field) for item in value)
+    return False
+
+
+def _entity_month_metric_vega_spec_from_artifacts(
+    artifacts: Dict[str, Any],
+    *,
+    title: str = "Entity by Month",
+) -> Optional[Dict[str, Any]]:
+    rows = _artifact_rows(artifacts)
+    if not rows:
+        return None
+
+    fields_by_type = _collect_fields_by_type(rows)
+    numeric_fields = fields_by_type.get("numeric", [])
+    entity_field = _find_row_field(rows, artifacts.get("entity_field"), "ENTITY_NAME", "ENTITY")
+    value_field = _find_row_field(rows, artifacts.get("value_field"))
+    if not value_field or _infer_field_type(rows, value_field) != "quantitative":
+        value_field = _pick_preferred_numeric_field(numeric_fields)
+    if not entity_field or not value_field:
+        return None
+
+    year_field = _find_row_field(rows, None, "YEAR")
+    month_field = _find_row_field(rows, None, "MONTH")
+    value_title = str(value_field).replace("_", " ").title()
+
+    if year_field and month_field:
+        return {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "title": title,
+            "data": {"values": rows},
+            "transform": [
+                {
+                    "calculate": f"datum['{year_field}'] + '-' + (datum['{month_field}'] < 10 ? '0' : '') + datum['{month_field}']",
+                    "as": "YEAR_MONTH",
+                }
+            ],
+            "mark": {"type": "rect", "tooltip": True},
+            "width": "container",
+            "height": {"step": 22},
+            "encoding": {
+                "x": {"field": "YEAR_MONTH", "type": "ordinal", "title": "Month", "sort": None},
+                "y": {
+                    "field": entity_field,
+                    "type": "nominal",
+                    "title": "Entity",
+                    "sort": {"field": value_field, "op": "sum", "order": "descending"},
+                },
+                "color": {
+                    "field": value_field,
+                    "type": "quantitative",
+                    "aggregate": "sum",
+                    "title": value_title,
+                    "scale": {"scheme": "blues"},
+                },
+                "tooltip": [
+                    {"field": entity_field, "type": "nominal", "title": "Entity"},
+                    {"field": year_field, "type": "ordinal", "title": "Year"},
+                    {"field": month_field, "type": "ordinal", "title": "Month"},
+                    {"field": value_field, "type": "quantitative", "aggregate": "sum", "title": value_title, "format": ",.2f"},
+                ],
+            },
+        }
+
+    return {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "title": title,
+        "data": {"values": rows},
+        "mark": {"type": "bar", "tooltip": True},
+        "width": "container",
+        "height": {"step": 22},
+        "encoding": {
+            "y": {
+                "field": entity_field,
+                "type": "nominal",
+                "title": "Entity",
+                "sort": {"field": value_field, "op": "sum", "order": "descending"},
+            },
+            "x": {"field": value_field, "type": "quantitative", "aggregate": "sum", "title": value_title},
+            "tooltip": [
+                {"field": entity_field, "type": "nominal", "title": "Entity"},
+                {"field": value_field, "type": "quantitative", "aggregate": "sum", "title": value_title, "format": ",.2f"},
+            ],
+        },
+    }
+
+
+def _repair_entity_aware_vega_spec(
+    artifacts: Dict[str, Any],
+    spec: Optional[Dict[str, Any]],
+    *,
+    title: str = "Visualization",
+) -> Optional[Dict[str, Any]]:
+    rows = _artifact_rows(artifacts)
+    if not rows:
+        return spec
+    entity_field = _find_row_field(rows, artifacts.get("entity_field"), "ENTITY_NAME", "ENTITY")
+    value_field = _find_row_field(rows, artifacts.get("value_field"))
+    if not value_field or _infer_field_type(rows, value_field) != "quantitative":
+        value_field = _pick_preferred_numeric_field(_collect_fields_by_type(rows).get("numeric", []))
+    year_field = _find_row_field(rows, None, "YEAR")
+    month_field = _find_row_field(rows, None, "MONTH")
+    if not entity_field or not value_field:
+        return spec
+    if year_field and month_field and _is_vega_lite_spec(spec) and _spec_references_field(spec, entity_field):
+        return spec
+    if year_field and month_field and _is_vega_lite_spec(spec) and not _spec_references_field(spec, entity_field):
+        return _entity_month_metric_vega_spec_from_artifacts(artifacts, title=title) or spec
+    if not _is_vega_lite_spec(spec):
+        return _entity_month_metric_vega_spec_from_artifacts(artifacts, title=title)
+    return spec
+
+
+def _fallback_vega_spec_from_nl2sql_artifacts(
+    artifacts: Dict[str, Any],
+    *,
+    title: str = "Visualization",
+) -> Optional[Dict[str, Any]]:
+    entity_spec = _entity_month_metric_vega_spec_from_artifacts(artifacts, title=title)
+    if _is_vega_lite_spec(entity_spec):
+        return entity_spec
+
+    rows = _artifact_rows(artifacts)
+    if not rows:
+        return None
+
+    fields_by_type = _collect_fields_by_type(rows)
+    numeric_fields = fields_by_type.get("numeric", [])
+    categorical_fields = fields_by_type.get("categorical", [])
+    temporal_fields = fields_by_type.get("temporal", [])
+    if not numeric_fields:
+        return None
+
+    y_field = _pick_preferred_numeric_field(numeric_fields)
+    if not y_field:
+        return None
+
+    upper_fields = {str(field).upper(): field for field in rows[0].keys()}
+    month_field = upper_fields.get("MONTH")
+    year_field = upper_fields.get("YEAR")
+    category_field = categorical_fields[0] if categorical_fields else None
+
+    if temporal_fields:
+        x_field = temporal_fields[0]
+        chart_type = "line"
+    elif month_field and category_field:
+        x_field = str(month_field)
+        chart_type = "line"
+    elif categorical_fields:
+        x_field = categorical_fields[0]
+        chart_type = "bar"
+        if len(categorical_fields) >= 2:
+            category_field = categorical_fields[1]
+            chart_type = "grouped_bar"
+    elif len(numeric_fields) >= 2:
+        x_field = numeric_fields[0]
+        y_field = numeric_fields[1]
+        chart_type = "scatter"
+    else:
+        return None
+
+    spec = _build_vega_spec(
+        rows,
+        title,
+        chart_type,
+        x_field,
+        y_field,
+        category_field,
+    )
+    if month_field and year_field:
+        spec.setdefault("transform", [])
+        if isinstance(spec["transform"], list):
+            spec["transform"].insert(
+                0,
+                {
+                    "calculate": f"datum['{year_field}'] + '-' + (datum['{month_field}'] < 10 ? '0' : '') + datum['{month_field}']",
+                    "as": "YEAR_MONTH",
+                },
+            )
+        encoding = spec.get("encoding")
+        if isinstance(encoding, dict):
+            encoding["x"] = {"field": "YEAR_MONTH", "type": "ordinal", "sort": None}
+    return spec if _is_vega_lite_spec(spec) else None
+
+
+def _ensure_complete_visualization_block(
+    text: str,
+    artifacts: Optional[Dict[str, Any]],
+    *,
+    user_question: str = "",
+) -> str:
+    if not isinstance(artifacts, dict):
+        return text
+
+    spec = artifacts.get("vega_spec")
+    if not _is_vega_lite_spec(spec):
+        if not _has_visualization_intent(text, user_question):
+            return text
+        spec = _fallback_vega_spec_from_nl2sql_artifacts(artifacts)
+    spec = _repair_entity_aware_vega_spec(artifacts, spec)
+    if not _is_vega_lite_spec(spec):
+        return text
+    artifacts["vega_spec"] = spec
+
+    cleaned = _strip_vega_blocks_and_partial_visualization(text)
+    return f"{cleaned.rstrip()}\n\n## The Visualization\n\n_Visualization generated below._".strip()
+
+
 def _build_assistant_execution_metadata(
     prompt_messages: List[Dict[str, Any]],
     model_id: str,
@@ -345,7 +685,7 @@ async def _save_or_update_assistant_message(
         if assistant_msg is None:
             assistant_msg = ChatMessage(
                 role="assistant",
-                content=content[:10000],
+                content=content[:ASSISTANT_CONTENT_MAX_CHARS],
                 created_at=created_at or datetime.utcnow(),
                 conversation_id=conversation_id,
                 execution_metadata=json.dumps(execution_metadata, default=_safe_json_default),
@@ -353,7 +693,7 @@ async def _save_or_update_assistant_message(
             db.add(assistant_msg)
             await db.flush()
         else:
-            assistant_msg.content = content[:10000]
+            assistant_msg.content = content[:ASSISTANT_CONTENT_MAX_CHARS]
             assistant_msg.execution_metadata = json.dumps(execution_metadata, default=_safe_json_default)
 
         conv_result = await db.execute(select(Conversation).where(Conversation.id == conversation_id))
@@ -2482,6 +2822,38 @@ class MessageResponse(BaseModel):
         from_attributes = True
 
 
+class SqlExportCreate(BaseModel):
+    sql_query: str
+    user_question: Optional[str] = None
+    source_type: Literal["nl2sql", "sandbox"] = "nl2sql"
+    conversation_id: Optional[int] = None
+    message_id: Optional[str] = None
+    submitted_by: Optional[str] = "John Doe"
+
+
+class SqlExportJobResponse(BaseModel):
+    job_id: str
+    source_type: str
+    conversation_id: Optional[int] = None
+    message_id: Optional[str] = None
+    user_question: Optional[str] = None
+    submitted_by: Optional[str] = None
+    status: str
+    object_name: str
+    file_name: str
+    retention_days: int
+    error_message: Optional[str] = None
+    created_at: Optional[str] = None
+    started_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    expires_at: Optional[str] = None
+    deleted_at: Optional[str] = None
+
+
+class SqlExportListResponse(BaseModel):
+    jobs: List[SqlExportJobResponse]
+
+
 @router.get("/servers", response_model=List[ServerResponse])
 async def get_servers(db: AsyncSession = Depends(get_db)):
     """Get all MCP servers."""
@@ -3437,6 +3809,15 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         )
                         if llm_suggestions:
                             capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                        final_text = _ensure_complete_visualization_block(
+                            final_text,
+                            capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
+                            user_question=question_for_suggestions,
+                        )
+                        final_text = _ensure_nl2sql_result_cap_notice(
+                            final_text,
+                            capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
+                        )
                     pending_interrupt_type = _interrupt_type(pending_interrupt) if pending_interrupt else None
                     if pending_interrupt and pending_interrupt_type == "clarification":
                         final_text = str(pending_interrupt.get("question") or "").strip() or final_text
@@ -3467,6 +3848,13 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         execution_metadata=execution_meta,
                     )
                     persisted_response = final_text
+                    streamed_text = str(persistence_state.get("full_response") or "").strip()
+                    if streamed_text and final_text.startswith(streamed_text):
+                        appended_text = final_text[len(streamed_text):]
+                        if appended_text.strip():
+                            full_response = final_text
+                            persistence_state["full_response"] = final_text
+                            yield appended_text
                 except Exception as e:
                     import traceback
 
@@ -3480,14 +3868,14 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                     await _save_or_update_assistant_message(
                         int(conversation_id),
                         assistant_message_id=assistant_message_id,
-                        content=fallback_content[:10000],
+                        content=fallback_content[:ASSISTANT_CONTENT_MAX_CHARS],
                         execution_metadata={
                             "error": error_msg[:10000],
                             "error_type": type(e).__name__,
                             "model_id": model_id,
                         },
                     )
-                    persisted_response = fallback_content[:10000]
+                    persisted_response = fallback_content[:ASSISTANT_CONTENT_MAX_CHARS]
                     persisted_error = error_msg
 
                 if ended_with_pending_interrupt:
@@ -3523,7 +3911,7 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                         await _save_or_update_assistant_message(
                             int(conversation_id),
                             assistant_message_id=locals().get("assistant_message_id"),
-                            content=fallback_content[:10000],
+                            content=fallback_content[:ASSISTANT_CONTENT_MAX_CHARS],
                             execution_metadata={
                                 "error": error_msg[:10000],
                                 "error_type": type(e).__name__,
@@ -3754,6 +4142,15 @@ async def chat_resume_endpoint(request: dict):
                         )
                         if llm_suggestions:
                             execution_capture["nl2sql_artifacts"]["suggestions"] = llm_suggestions
+                        final_text = _ensure_complete_visualization_block(
+                            final_text,
+                            execution_capture.get("nl2sql_artifacts") if isinstance(execution_capture.get("nl2sql_artifacts"), dict) else None,
+                            user_question=primary_user_question,
+                        )
+                        final_text = _ensure_nl2sql_result_cap_notice(
+                            final_text,
+                            execution_capture.get("nl2sql_artifacts") if isinstance(execution_capture.get("nl2sql_artifacts"), dict) else None,
+                        )
                     resume_meta_obj = _build_assistant_execution_metadata(
                         [],
                         model_id,
@@ -3771,7 +4168,7 @@ async def chat_resume_endpoint(request: dict):
                     resume_meta = json.dumps(resume_meta_obj, default=_safe_json_default)
                     assistant_msg = ChatMessage(
                         role="assistant",
-                        content=final_text[:10000],
+                        content=final_text[:ASSISTANT_CONTENT_MAX_CHARS],
                         created_at=datetime.utcnow(),
                         conversation_id=conversation_id,
                         execution_metadata=resume_meta,
@@ -3784,6 +4181,12 @@ async def chat_resume_endpoint(request: dict):
                     if conv:
                         conv.updated_at = datetime.utcnow()
                     await db.commit()
+                    streamed_text = (full_response or "").strip()
+                    if streamed_text and final_text.startswith(streamed_text):
+                        appended_text = final_text[len(streamed_text):]
+                        if appended_text.strip():
+                            full_response = final_text
+                            yield appended_text
                 except Exception:
                     logger.exception(
                         "Failed to persist resumed assistant message for conversation=%s thread_id=%s",
@@ -3802,6 +4205,423 @@ async def chat_resume_endpoint(request: dict):
 
 
 # ---------------------------------------------------------------------------
+# SQL full-result exports and SQL Sandbox direct execution
+
+def _sql_export_enabled() -> bool:
+    return bool(getattr(settings, "nl2sql_export_enabled", True))
+
+
+def _sql_export_package_prefix() -> str:
+    owner = (getattr(settings, "nl2sql_export_package_owner", "NL2SQL") or "NL2SQL").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9_#$]{0,127}", owner):
+        raise HTTPException(status_code=500, detail="Invalid NL2SQL export package owner configuration")
+    return f"{owner}.NL2SQL_EXPORT_PKG"
+
+
+def _sql_export_retention_days() -> int:
+    try:
+        days = int(getattr(settings, "nl2sql_export_retention_days", 7) or 7)
+    except Exception:
+        days = 7
+    return max(1, days)
+
+
+def _normalize_export_job(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "job_id": str(raw.get("job_id") or ""),
+        "source_type": str(raw.get("source_type") or "nl2sql"),
+        "conversation_id": raw.get("conversation_id"),
+        "message_id": None if raw.get("message_id") is None else str(raw.get("message_id")),
+        "user_question": None if raw.get("user_question") is None else str(raw.get("user_question")),
+        "submitted_by": None if raw.get("submitted_by") is None else str(raw.get("submitted_by")),
+        "status": str(raw.get("status") or "UNKNOWN"),
+        "object_name": str(raw.get("object_name") or ""),
+        "file_name": str(raw.get("file_name") or ""),
+        "retention_days": int(raw.get("retention_days") or _sql_export_retention_days()),
+        "error_message": None if raw.get("error_message") is None else str(raw.get("error_message")),
+        "created_at": raw.get("created_at"),
+        "started_at": raw.get("started_at"),
+        "completed_at": raw.get("completed_at"),
+        "expires_at": raw.get("expires_at"),
+        "deleted_at": raw.get("deleted_at"),
+        "_object_uri": raw.get("object_uri"),
+    }
+
+
+async def _call_sql_export_function(db: AsyncSession, function_name: str, params: Dict[str, Any]) -> Any:
+    package = _sql_export_package_prefix()
+    if function_name == "submit_export_job":
+        stmt = text(f"""
+            DECLARE
+                l_payload CLOB;
+            BEGIN
+                l_payload := {package}.submit_export_job(
+                    p_job_id => :job_id,
+                    p_sql_query => :sql_query,
+                    p_user_question => :user_question,
+                    p_source_type => :source_type,
+                    p_conversation_id => :conversation_id,
+                    p_message_id => :message_id,
+                    p_submitted_by => :submitted_by,
+                    p_object_uri => :object_uri,
+                    p_object_name => :object_name,
+                    p_file_name => :file_name,
+                    p_retention_days => :retention_days,
+                    p_credential_name => :credential_name
+                );
+            END;
+        """)
+        legacy_stmt = text(f"""
+            DECLARE
+                l_payload CLOB;
+            BEGIN
+                l_payload := {package}.submit_export_job(
+                    p_job_id => :job_id,
+                    p_sql_query => :sql_query,
+                    p_source_type => :source_type,
+                    p_conversation_id => :conversation_id,
+                    p_message_id => :message_id,
+                    p_submitted_by => :submitted_by,
+                    p_object_uri => :object_uri,
+                    p_object_name => :object_name,
+                    p_file_name => :file_name,
+                    p_retention_days => :retention_days,
+                    p_credential_name => :credential_name
+                );
+            END;
+        """)
+    elif function_name == "get_export_job":
+        stmt = text(f"SELECT {package}.get_export_job(p_job_id => :job_id) AS payload FROM dual")
+        legacy_stmt = None
+    elif function_name == "list_export_jobs":
+        stmt = text(f"SELECT {package}.list_export_jobs(p_limit => :limit) AS payload FROM dual")
+        legacy_stmt = None
+    elif function_name == "mark_export_deleted":
+        stmt = text(f"""
+            DECLARE
+                l_payload CLOB;
+            BEGIN
+                l_payload := {package}.mark_export_deleted(p_job_id => :job_id);
+            END;
+        """)
+        legacy_stmt = None
+    else:
+        raise HTTPException(status_code=500, detail="Invalid SQL export function")
+
+    try:
+        try:
+            result = await db.execute(stmt, params)
+        except Exception as e:
+            if function_name != "submit_export_job" or legacy_stmt is None or "PLS-00306" not in str(e):
+                raise
+            await db.rollback()
+            result = await db.execute(legacy_stmt, params)
+        if function_name in {"submit_export_job", "mark_export_deleted"}:
+            await db.commit()
+            result = await db.execute(
+                text(f"SELECT {package}.get_export_job(p_job_id => :job_id) AS payload FROM dual"),
+                {"job_id": params.get("job_id")},
+            )
+        payload = result.scalar_one()
+        if hasattr(payload, "read"):
+            payload = payload.read()
+        return payload
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"SQL export package call failed: {str(e)}")
+
+
+def _get_object_storage_client_and_namespace() -> Tuple[Any, str]:
+    try:
+        import oci
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"OCI Python SDK is not installed: {str(e)}")
+
+    region = (getattr(settings, "nl2sql_export_region", "") or getattr(settings, "region", "") or "ap-hyderabad-1").strip()
+    configured_namespace = (getattr(settings, "nl2sql_export_namespace", "") or "").strip()
+    try:
+        config = oci.config.from_file(settings.oci_config_file, settings.oci_profile)
+        if region:
+            config["region"] = region
+        client = oci.object_storage.ObjectStorageClient(config)
+        namespace = configured_namespace or client.get_namespace().data
+        if not namespace:
+            raise RuntimeError("Object Storage namespace could not be resolved")
+        return client, namespace
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to initialize Object Storage client: {str(e)}")
+
+
+def _build_sql_export_object_target(job_id: str, source_type: str, conversation_id: Optional[int]) -> Tuple[str, str, str]:
+    client, namespace = _get_object_storage_client_and_namespace()
+    # Keep the client initialization here to fail fast before scheduling the DB job.
+    del client
+    region = (getattr(settings, "nl2sql_export_region", "") or getattr(settings, "region", "") or "ap-hyderabad-1").strip()
+    bucket = (getattr(settings, "nl2sql_export_bucket", "") or "talk2everything").strip()
+    prefix = (getattr(settings, "nl2sql_export_object_prefix", "") or "nl2sql-exports").strip().strip("/")
+    date_path = datetime.utcnow().strftime("%Y/%m/%d")
+    object_name = f"{prefix}/{date_path}/{job_id}.csv.gz" if prefix else f"{date_path}/{job_id}.csv.gz"
+    file_prefix = "sandbox" if source_type == "sandbox" else "nl2sql"
+    del file_prefix, conversation_id
+    file_name = f"{job_id}.csv.gz"
+    object_uri = (
+        f"https://objectstorage.{region}.oraclecloud.com/n/{namespace}/b/{bucket}/o/"
+        f"{quote(object_name, safe='/')}"
+    )
+    return object_uri, object_name, file_name
+
+
+async def _get_sql_export_job_or_404(db: AsyncSession, job_id: str) -> Dict[str, Any]:
+    payload = await _call_sql_export_function(db, "get_export_job", {"job_id": job_id})
+    job = _normalize_export_job(payload)
+    if not job.get("job_id"):
+        raise HTTPException(status_code=404, detail="Export job not found")
+    await _hydrate_sql_export_job_question(db, job)
+    return job
+
+
+async def _resolve_sql_export_question(db: AsyncSession, job: Dict[str, Any]) -> str:
+    conversation_id = job.get("conversation_id")
+    if conversation_id is None:
+        return ""
+    try:
+        conversation_id_int = int(conversation_id)
+    except Exception:
+        return ""
+
+    result = await db.execute(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation_id_int)
+        .order_by(ChatMessage.created_at, ChatMessage.id)
+    )
+    messages = result.scalars().all()
+    if not messages:
+        return ""
+
+    message_id = str(job.get("message_id") or "").strip()
+    if message_id:
+        match = re.search(r"(\d+)$", message_id)
+        if match:
+            target_id = int(match.group(1))
+            for index, msg in enumerate(messages):
+                if int(getattr(msg, "id", 0) or 0) == target_id:
+                    return _extract_latest_primary_user_question(messages[:index])
+
+    return _extract_latest_primary_user_question(messages)
+
+
+async def _hydrate_sql_export_job_question(db: AsyncSession, job: Dict[str, Any]) -> Dict[str, Any]:
+    if str(job.get("user_question") or "").strip():
+        return job
+    question = await _resolve_sql_export_question(db, job)
+    if question:
+        job["user_question"] = question
+    return job
+
+
+def _sql_export_object_stem(object_name: str) -> str:
+    return object_name[:-7] if object_name.endswith(".csv.gz") else object_name
+
+
+def _list_sql_export_object_names(client: Any, namespace: str, bucket: str, object_name: str) -> List[str]:
+    stem = _sql_export_object_stem(object_name)
+    names: List[str] = []
+    start: Optional[str] = None
+    while True:
+        response = client.list_objects(namespace, bucket, prefix=stem, start=start)
+        for obj in response.data.objects or []:
+            name = str(getattr(obj, "name", "") or "")
+            if name == object_name or name.startswith(f"{stem}_"):
+                names.append(name)
+        start = getattr(response.data, "next_start_with", None)
+        if not start:
+            break
+    return sorted(set(names))
+
+
+@router.post("/sql/exports", response_model=SqlExportJobResponse)
+async def create_sql_export_job(body: SqlExportCreate, db: AsyncSession = Depends(get_db)):
+    if not _sql_export_enabled():
+        raise HTTPException(status_code=403, detail="SQL exports are disabled")
+    from app.sql_validator import validate_read_only_sql, normalize_read_only_sql
+
+    sql = normalize_read_only_sql((body.sql_query or "").strip())
+    if not sql:
+        raise HTTPException(status_code=400, detail="sql_query is required")
+    rejection = validate_read_only_sql(sql)
+    if rejection is not None:
+        raise HTTPException(status_code=400, detail=f"Read-only violation: {rejection}")
+
+    job_id = uuid.uuid4().hex
+    object_uri, object_name, file_name = _build_sql_export_object_target(job_id, body.source_type, body.conversation_id)
+    payload = await _call_sql_export_function(
+        db,
+        "submit_export_job",
+        {
+            "job_id": job_id,
+            "sql_query": sql,
+            "user_question": (body.user_question or "").strip() or None,
+            "source_type": body.source_type,
+            "conversation_id": body.conversation_id,
+            "message_id": body.message_id,
+            "submitted_by": (body.submitted_by or "John Doe").strip() or "John Doe",
+            "object_uri": object_uri,
+            "object_name": object_name,
+            "file_name": file_name,
+            "retention_days": _sql_export_retention_days(),
+            "credential_name": getattr(settings, "nl2sql_export_credential_name", "OCI$RESOURCE_PRINCIPAL"),
+        },
+    )
+    job = _normalize_export_job(payload)
+    if not str(job.get("user_question") or "").strip() and body.user_question:
+        job["user_question"] = body.user_question.strip()
+    await _hydrate_sql_export_job_question(db, job)
+    return job
+
+
+@router.get("/sql/exports", response_model=SqlExportListResponse)
+async def list_sql_export_jobs(limit: int = 50, submitted_by: Optional[str] = None, db: AsyncSession = Depends(get_db)):
+    if not _sql_export_enabled():
+        raise HTTPException(status_code=403, detail="SQL exports are disabled")
+    limit = max(1, min(int(limit or 50), 200))
+    payload = await _call_sql_export_function(db, "list_export_jobs", {"limit": limit})
+    try:
+        raw_jobs = json.loads(payload) if isinstance(payload, str) else payload
+    except Exception:
+        raw_jobs = []
+    jobs = [_normalize_export_job(item) for item in raw_jobs] if isinstance(raw_jobs, list) else []
+    if submitted_by:
+        submitted_by_norm = submitted_by.strip().lower()
+        jobs = [
+            job for job in jobs
+            if str(job.get("submitted_by") or "").strip().lower() == submitted_by_norm
+        ]
+    for job in jobs:
+        await _hydrate_sql_export_job_question(db, job)
+    return {"jobs": jobs}
+
+
+@router.get("/sql/exports/{job_id}", response_model=SqlExportJobResponse)
+async def get_sql_export_job(job_id: str, db: AsyncSession = Depends(get_db)):
+    if not _sql_export_enabled():
+        raise HTTPException(status_code=403, detail="SQL exports are disabled")
+    return await _get_sql_export_job_or_404(db, job_id)
+
+
+@router.get("/sql/exports/{job_id}/download")
+async def download_sql_export_job(job_id: str, db: AsyncSession = Depends(get_db)):
+    if not _sql_export_enabled():
+        raise HTTPException(status_code=403, detail="SQL exports are disabled")
+    job = await _get_sql_export_job_or_404(db, job_id)
+    if str(job.get("status") or "").upper() != "SUCCEEDED":
+        raise HTTPException(status_code=409, detail="Export is not ready for download")
+    object_name = str(job.get("object_name") or "")
+    file_name = str(job.get("file_name") or f"{job_id}.csv.gz")
+    if not object_name:
+        raise HTTPException(status_code=404, detail="Export object is missing")
+
+    client, namespace = _get_object_storage_client_and_namespace()
+    bucket = (getattr(settings, "nl2sql_export_bucket", "") or "talk2everything").strip()
+    try:
+        object_names = _list_sql_export_object_names(client, namespace, bucket, object_name)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Export object could not be listed: {str(e)}")
+    if not object_names:
+        raise HTTPException(status_code=404, detail="Export object could not be found")
+
+    if len(object_names) > 1:
+        zip_file_name = file_name[:-7] + ".zip" if file_name.endswith(".csv.gz") else f"{file_name}.zip"
+
+        def iter_zip() -> Iterator[bytes]:
+            spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+            try:
+                with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for generated_name in object_names:
+                        response = client.get_object(namespace, bucket, generated_name)
+                        archive_name = generated_name.rsplit("/", 1)[-1]
+                        try:
+                            with archive.open(archive_name, "w") as dest:
+                                for chunk in response.data.raw.stream(1024 * 1024, decode_content=False):
+                                    if chunk:
+                                        dest.write(chunk)
+                        finally:
+                            try:
+                                response.data.raw.close()
+                            except Exception:
+                                pass
+                spool.seek(0)
+                while True:
+                    chunk = spool.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                spool.close()
+
+        return StreamingResponse(
+            iter_zip(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{zip_file_name}"'},
+        )
+
+    try:
+        response = client.get_object(namespace, bucket, object_names[0])
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Export object could not be read: {str(e)}")
+
+    def iter_object() -> Iterator[bytes]:
+        try:
+            for chunk in response.data.raw.stream(1024 * 1024, decode_content=False):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                response.data.raw.close()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        iter_object(),
+        media_type="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
+    )
+
+
+@router.delete("/sql/exports/{job_id}", response_model=SqlExportJobResponse)
+async def delete_sql_export_job(job_id: str, db: AsyncSession = Depends(get_db)):
+    if not _sql_export_enabled():
+        raise HTTPException(status_code=403, detail="SQL exports are disabled")
+    job = await _get_sql_export_job_or_404(db, job_id)
+    status = str(job.get("status") or "").upper()
+    if status == "RUNNING":
+        raise HTTPException(status_code=409, detail="Cannot delete an export while it is running")
+
+    object_name = str(job.get("object_name") or "")
+    if object_name and status == "SUCCEEDED":
+        client, namespace = _get_object_storage_client_and_namespace()
+        bucket = (getattr(settings, "nl2sql_export_bucket", "") or "talk2everything").strip()
+        try:
+            for generated_name in _list_sql_export_object_names(client, namespace, bucket, object_name):
+                client.delete_object(namespace, bucket, generated_name)
+        except Exception as e:
+            status_code = getattr(e, "status", None)
+            if status_code != 404:
+                raise HTTPException(status_code=500, detail=f"Failed to delete export object: {str(e)}")
+
+    payload = await _call_sql_export_function(db, "mark_export_deleted", {"job_id": job_id})
+    return _normalize_export_job(payload)
+
+
 # SQL Sandbox: direct SQL execution & LLM re-analysis
 # ---------------------------------------------------------------------------
 
@@ -3814,7 +4634,8 @@ Edited SQL query:
 ```sql
 {sql}
 ```
-Query results (JSON, max 100 rows):
+Query results JSON. If it includes `truncated: true`, more records exist and only
+the first `row_limit` rows were returned:
 ```json
 {results}
 ```
@@ -3822,7 +4643,9 @@ Query results (JSON, max 100 rows):
 Instructions:
 1. Briefly explain what this query returns.
 2. Highlight key insights from the data.
-3. If the data is suitable for visualization, generate an appropriate Vega-Lite \
+3. If `truncated` is true, clearly state that the visible results are capped and
+that more records exist. Do not claim an exact total unless it is present in the JSON.
+4. If the data is suitable for visualization, generate an appropriate Vega-Lite \
 chart specification as a fenced JSON code block (```json ... ```).
 """
 
@@ -3946,11 +4769,26 @@ async def sql_sandbox_reanalyze(request: dict, background_tasks: BackgroundTasks
             # Build the same JSON-marker preamble the frontend uses for PaginatedTable
             cols = (results or {}).get("columns", [])
             rows_data = (results or {}).get("data", [])
+            result_truncated = bool((results or {}).get("truncated") is True)
+            row_limit = (results or {}).get("row_limit")
+            try:
+                row_limit = int(row_limit) if row_limit is not None else 100
+            except Exception:
+                row_limit = 100
+            result_message = str((results or {}).get("message") or "").strip()
+            if not result_message and result_truncated:
+                result_message = f"More records exist. Results were capped to the first {row_limit} rows."
             table_json = json.dumps({"_sandboxTable": True, "columns": cols, "data": rows_data}, default=_safe_json_default)
+            result_heading = (
+                f"### Results ({len(rows_data)} rows, capped)"
+                if result_truncated
+                else f"### Results ({len(rows_data)} rows)"
+            )
+            capped_note = f"\n\n> **Result limit:** {result_message}" if result_truncated else ""
             preamble = (
                 f"## \U0001f4dd SQL Sandbox \u2014 Edited Query\n\n"
                 f"```sql\n{sql}\n```\n\n"
-                f"### Results ({len(rows_data)} rows)\n\n"
+                f"{result_heading}{capped_note}\n\n"
                 f"```json\n{table_json}\n```\n\n"
                 f"### Analysis\n\n"
             )

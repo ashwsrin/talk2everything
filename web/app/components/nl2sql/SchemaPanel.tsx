@@ -149,7 +149,7 @@ function buildLineageStages(state: NL2SQLState): LineageStage[] {
     || state.lineage.some((entry) => entry.kind === 'insight_analysis');
   const executionEntry = [...state.lineage].reverse().find((entry) => entry.kind === 'sql_execution');
   const rowCountLabel = typeof executionEntry?.row_count === 'number'
-    ? formatPlural(executionEntry.row_count, 'row')
+    ? `${formatPlural(executionEntry.row_count, 'row')}${executionEntry.truncated ? ' (capped)' : ''}`
     : 'Rows pending';
 
   const stages: LineageStage[] = [];
@@ -818,6 +818,12 @@ export default function SchemaPanel({
                     </div>
                   )}
                 </div>
+              </section>
+            )}
+
+            {state.resultTruncated && (
+              <section className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                {state.message || `More records exist. Results were capped to the first ${state.rowLimit || 100} rows.`}
               </section>
             )}
 

@@ -16,6 +16,7 @@ langchain-oci = "*"
 langgraph = "*"
 
 oci-openai = "*"
+oci = "*"
 mcp = "*"
 fastmcp = "^2.0.0"
 sqlalchemy = "^2.0.0"

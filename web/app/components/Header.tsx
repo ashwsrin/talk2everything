@@ -26,12 +26,14 @@ export default function Header() {
   const dashDropdownRef = useRef<HTMLDivElement>(null);
   const userName = 'John Doe'; // Default user name for now
   const { theme, setTheme } = useTheme();
-  const { navigateToSettings, navigateToChat, navigateToDashboard } = useNavigation();
+  const { navigateToSettings, navigateToExports, navigateToChat, navigateToDashboard } = useNavigation();
   const { apiBaseUrl, appSettings } = useApiConfig();
   const pathname = usePathname();
   const isDashboardView = pathname?.startsWith('/dashboard/');
+  const isExportsView = pathname?.startsWith('/exports');
   const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   const currentThemeLabel = THEME_OPTIONS.find((o) => o.id === theme)?.label ?? theme;
+  const headerIconClass = 'p-2 rounded-full transition-colors text-[var(--app-header-muted,var(--app-text-muted))] hover:bg-[var(--app-header-hover,var(--app-sidebar-item-hover))] hover:text-[var(--app-header-text,var(--app-text))]';
 
   const fetchDashboards = useCallback(async () => {
     try {
@@ -86,25 +88,33 @@ export default function Header() {
   }, [dashboardsEnabled]);
 
   return (
-    <header className="app-header w-full h-14 bg-app-surface border-b border-app-border flex items-center justify-between px-6 z-50">
+    <header
+      className="app-header w-full h-14 border-b flex items-center justify-between px-6 z-50 border-[var(--app-header-border,var(--app-border))] bg-[var(--app-header-bg,var(--app-surface))]"
+    >
       {/* Logo Section */}
-      <div className="flex items-center gap-2">
+      <button
+        type="button"
+        onClick={() => navigateToChat()}
+        className="flex items-center gap-2 rounded-md transition-opacity hover:opacity-85 focus:outline-none focus:ring-2 focus:ring-app-accent focus:ring-offset-2 focus:ring-offset-[var(--app-header-bg,var(--app-surface))]"
+        title="Home"
+        aria-label="Go to home page"
+      >
         <img
           src="/logo.png"
           alt="Talk2Everything"
           className="h-9 w-9 object-contain"
         />
-        <h1 className="text-2xl font-bold text-app-text">
+        <h1 className="text-2xl font-bold text-[var(--app-header-text,var(--app-text))]">
           Talk2Everything
         </h1>
-      </div>
+      </button>
 
       {/* Actions Section */}
       <div className="flex items-center gap-3">
-        {isDashboardView && (
+        {(isDashboardView || isExportsView) && (
           <button
             onClick={() => navigateToChat()}
-            className="p-2 rounded-full hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted hover:text-app-text"
+            className={headerIconClass}
             title="Home"
             aria-label="Home"
           >
@@ -114,12 +124,24 @@ export default function Header() {
           </button>
         )}
 
+        <button
+          onClick={() => navigateToExports()}
+          className={headerIconClass}
+          title="Export jobs"
+          aria-label="Export jobs"
+        >
+          <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 7h10M7 11h10M7 15h6" />
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2z" />
+          </svg>
+        </button>
+
         {/* Dashboards Dropdown */}
         {dashboardsEnabled && (
           <div className="relative" ref={dashDropdownRef}>
             <button
               onClick={() => setIsDashDropdownOpen((v) => !v)}
-              className="p-2 rounded-full hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted hover:text-app-text"
+              className={headerIconClass}
               title="Dashboards"
               aria-label="Dashboards"
             >
@@ -151,6 +173,17 @@ export default function Header() {
                     {d.name}
                   </button>
                 ))}
+                <div className="border-t border-app-border" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsDashDropdownOpen(false);
+                    navigateToExports();
+                  }}
+                  className="w-full text-left px-3 py-2 text-sm text-app-text hover:bg-app-sidebar-item-hover"
+                >
+                  Export jobs
+                </button>
               </div>
             )}
           </div>
@@ -159,7 +192,7 @@ export default function Header() {
         {/* Settings Icon */}
         <button
           onClick={() => navigateToSettings()}
-          className="p-2 rounded-full hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted hover:text-app-text"
+          className={headerIconClass}
           title="Settings"
           aria-label="Settings"
         >
@@ -173,11 +206,11 @@ export default function Header() {
         <div className="relative" ref={dropdownRef}>
           <button
             onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-            className="flex items-center space-x-3 px-4 py-2 rounded-lg hover:opacity-90 transition-colors"
+            className="flex items-center space-x-3 px-4 py-2 rounded-lg transition-colors text-[var(--app-header-text,var(--app-text))] hover:bg-[var(--app-header-hover,transparent)] hover:opacity-90"
             aria-label="User menu"
           >
             {/* User Icon */}
-            <div className="w-10 h-10 rounded-full bg-app-accent flex items-center justify-center">
+            <div className="w-10 h-10 rounded-full flex items-center justify-center bg-[var(--app-avatar-bg,var(--app-accent))]">
               <svg
                 className="w-6 h-6 text-white"
                 fill="none"
@@ -194,13 +227,13 @@ export default function Header() {
             </div>
 
             {/* User Name */}
-            <span className="text-sm font-medium text-app-text hidden sm:block">
+            <span className="text-sm font-medium hidden sm:block text-[var(--app-header-text,var(--app-text))]">
               {userName}
             </span>
 
             {/* Dropdown Arrow */}
             <svg
-              className={`w-4 h-4 text-app-text-muted transition-transform ${isDropdownOpen ? 'rotate-180' : ''
+              className={`w-4 h-4 text-[var(--app-header-muted,var(--app-text-muted))] transition-transform ${isDropdownOpen ? 'rotate-180' : ''
                 }`}
               fill="none"
               stroke="currentColor"

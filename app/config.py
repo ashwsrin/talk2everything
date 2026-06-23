@@ -19,6 +19,16 @@ class Settings(BaseSettings):
     oracle_wallet_path: str = ""
     oracle_wallet_password: str | None = None
 
+    # NL2SQL full-result export settings
+    nl2sql_export_enabled: bool = True
+    nl2sql_export_region: str = "ap-hyderabad-1"
+    nl2sql_export_bucket: str = "talk2everything"
+    nl2sql_export_namespace: str = ""
+    nl2sql_export_object_prefix: str = "nl2sql-exports"
+    nl2sql_export_retention_days: int = 7
+    nl2sql_export_package_owner: str = "NL2SQL"
+    nl2sql_export_credential_name: str = "OCI$RESOURCE_PRINCIPAL"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

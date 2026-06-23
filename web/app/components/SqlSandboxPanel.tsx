@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
+import SqlExportActions from './SqlExportActions';
 
 // ---------------------------------------------------------------------------
 // Validation (Layer 1 — client-side)
@@ -38,6 +39,8 @@ interface SqlSandboxPanelProps {
 export default function SqlSandboxPanel({
     originalSql,
     apiBaseUrl,
+    conversationId,
+    messageId,
     userQuestion,
     disableEdit = false,
     dashboardsEnabled = true,
@@ -318,6 +321,17 @@ export default function SqlSandboxPanel({
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7h18M7 3v4m10-4v4M8 13h8M12 9v8m9 4H3a2 2 0 01-2-2V7a2 2 0 012-2h18a2 2 0 012 2v12a2 2 0 01-2 2z" />
                             </svg>
                         </button>
+                    )}
+                    {!isEditing && (
+                        <SqlExportActions
+                            apiBaseUrl={apiBaseUrl}
+                            sqlQuery={originalSql}
+                            userQuestion={userQuestion}
+                            sourceType="sandbox"
+                            conversationId={conversationId}
+                            messageId={messageId}
+                            compact
+                        />
                     )}
                     {!isEditing && !disableEdit && (
                         <button type="button" onClick={startEditing}

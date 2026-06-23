@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import ArtifactRenderer from './ArtifactRenderer';
 import VegaLiteEmbed from './VegaLiteEmbed';
 import SqlSandboxPanel from './SqlSandboxPanel';
+import SqlExportActions from './SqlExportActions';
 import PaginatedTable from './PaginatedTable';
 import CompactNL2SQLPanel from './nl2sql/CompactNL2SQLPanel';
 import SchemaPanel from './nl2sql/SchemaPanel';
@@ -95,6 +96,10 @@ function buildNL2SQLStateFromArtifacts(
       : null,
     suggestions: Array.isArray(artifacts.suggestions) ? artifacts.suggestions as string[] : [],
     lineage: Array.isArray(artifacts.lineage) ? artifacts.lineage as NL2SQLState['lineage'] : [],
+    rowCount: typeof artifacts.row_count === 'number' ? artifacts.row_count : null,
+    rowLimit: typeof artifacts.row_limit === 'number' ? artifacts.row_limit : null,
+    resultTruncated: artifacts.result_truncated === true,
+    message: typeof artifacts.message === 'string' ? artifacts.message : null,
     activeTab: prevState.activeTab,
     schemaOptions: prevState.tableName === nextTableName ? prevState.schemaOptions : null,
     intentTokens: prevState.originalQuery === originalQuery ? prevState.intentTokens : [],
@@ -114,6 +119,184 @@ const normalizeAssistantMarkdown = (raw: unknown): string => {
 
 const codeBlockCopyKey = (codeString: string) =>
   `code-${codeString.slice(0, 40)}`;
+
+const hideIncompleteVegaLiteBlock = (raw: string): string => {
+  const content = raw || '';
+  const fenceMatches = content.match(/```/g) || [];
+  if (fenceMatches.length % 2 === 0) return content;
+  const fenceIndex = content.lastIndexOf('```');
+  if (fenceIndex < 0) return content;
+  const tail = content.slice(fenceIndex).toLowerCase();
+  if (!tail.includes('vega-lite') && !tail.includes('"$schema"')) return content;
+  const beforeFence = content.slice(0, fenceIndex);
+  const headingMatch = [...beforeFence.matchAll(/^#{1,3}\s+the visualization\s*$/gim)].pop();
+  const cutIndex = headingMatch?.index ?? fenceIndex;
+  return `${content.slice(0, cutIndex).trimEnd()}\n\n_Generating visualization..._`;
+};
+
+const hasRenderableVegaLiteBlock = (raw: string): boolean => {
+  const content = raw || '';
+  const blockPattern = /```([A-Za-z0-9_-]+)?\s*\n([\s\S]*?)```/g;
+  for (const match of content.matchAll(blockPattern)) {
+    try {
+      const parsed = JSON.parse(String(match[2] || '').trim());
+      const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
+      if (schema.includes('vega-lite')) return true;
+    } catch {
+      // Ignore non-JSON or incomplete blocks.
+    }
+  }
+  return false;
+};
+
+const artifactRows = (artifacts: Record<string, unknown> | null): Record<string, unknown>[] | null => {
+  const rows = artifacts?.result_rows;
+  return Array.isArray(rows) && rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null
+    ? rows as Record<string, unknown>[]
+    : null;
+};
+
+const findRowField = (
+  rows: Record<string, unknown>[],
+  preferred?: unknown,
+  fallbackTokens: string[] = [],
+): string | null => {
+  const keys = Object.keys(rows[0] || {});
+  const byUpper = new Map(keys.map((key) => [key.toUpperCase(), key]));
+  if (typeof preferred === 'string' && preferred.trim()) {
+    const match = byUpper.get(preferred.trim().toUpperCase());
+    if (match) return match;
+  }
+  for (const token of fallbackTokens) {
+    const upperToken = token.toUpperCase();
+    const exact = byUpper.get(upperToken);
+    if (exact) return exact;
+    const partial = keys.find((key) => key.toUpperCase().includes(upperToken));
+    if (partial) return partial;
+  }
+  return null;
+};
+
+const specReferencesField = (value: unknown, field: string | null): boolean => {
+  if (!field) return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => specReferencesField(item, field));
+  }
+  if (value && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>).some(([key, child]) => (
+      (key.toLowerCase() === 'field' && String(child).toLowerCase() === field.toLowerCase())
+      || specReferencesField(child, field)
+    ));
+  }
+  return false;
+};
+
+const isQuantitativeField = (rows: Record<string, unknown>[], field: string | null): boolean => {
+  if (!field) return false;
+  return rows.some((row) => {
+    const value = row[field];
+    return typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)));
+  });
+};
+
+const pickMetricField = (rows: Record<string, unknown>[], preferred?: unknown): string | null => {
+  const preferredField = findRowField(rows, preferred);
+  if (isQuantitativeField(rows, preferredField)) return preferredField;
+  const numericFields = Object.keys(rows[0] || {}).filter((field) => isQuantitativeField(rows, field));
+  return numericFields.find((field) => !['YEAR', 'MONTH', 'QUARTER', 'PERIOD'].includes(field.toUpperCase()))
+    || numericFields[0]
+    || null;
+};
+
+const buildEntityAwareVegaSpec = (
+  artifacts: Record<string, unknown> | null,
+  title = 'Entity by Month',
+): Record<string, unknown> | null => {
+  const rows = artifactRows(artifacts);
+  if (!rows) return null;
+  const entityField = findRowField(rows, artifacts?.entity_field, ['ENTITY_NAME', 'ENTITY']);
+  const metricField = pickMetricField(rows, artifacts?.value_field);
+  if (!entityField || !metricField) return null;
+  const yearField = findRowField(rows, undefined, ['YEAR']);
+  const monthField = findRowField(rows, undefined, ['MONTH']);
+  const metricTitle = metricField.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase());
+
+  if (yearField && monthField) {
+    return {
+      $schema: 'https://vega.github.io/schema/vega-lite/v5.json',
+      title,
+      data: { values: rows },
+      transform: [{
+        calculate: `datum['${yearField}'] + '-' + (datum['${monthField}'] < 10 ? '0' : '') + datum['${monthField}']`,
+        as: 'YEAR_MONTH',
+      }],
+      mark: { type: 'rect', tooltip: true },
+      width: 'container',
+      height: { step: 22 },
+      encoding: {
+        x: { field: 'YEAR_MONTH', type: 'ordinal', title: 'Month', sort: null },
+        y: {
+          field: entityField,
+          type: 'nominal',
+          title: 'Entity',
+          sort: { field: metricField, op: 'sum', order: 'descending' },
+        },
+        color: {
+          field: metricField,
+          type: 'quantitative',
+          aggregate: 'sum',
+          title: metricTitle,
+          scale: { scheme: 'blues' },
+        },
+        tooltip: [
+          { field: entityField, type: 'nominal', title: 'Entity' },
+          { field: yearField, type: 'ordinal', title: 'Year' },
+          { field: monthField, type: 'ordinal', title: 'Month' },
+          { field: metricField, type: 'quantitative', aggregate: 'sum', title: metricTitle, format: ',.2f' },
+        ],
+      },
+    };
+  }
+
+  return {
+    $schema: 'https://vega.github.io/schema/vega-lite/v5.json',
+    title,
+    data: { values: rows },
+    mark: { type: 'bar', tooltip: true },
+    width: 'container',
+    height: { step: 22 },
+    encoding: {
+      y: {
+        field: entityField,
+        type: 'nominal',
+        title: 'Entity',
+        sort: { field: metricField, op: 'sum', order: 'descending' },
+      },
+      x: { field: metricField, type: 'quantitative', aggregate: 'sum', title: metricTitle },
+      tooltip: [
+        { field: entityField, type: 'nominal', title: 'Entity' },
+        { field: metricField, type: 'quantitative', aggregate: 'sum', title: metricTitle, format: ',.2f' },
+      ],
+    },
+  };
+};
+
+const repairEntityAwareVegaSpec = (
+  artifacts: Record<string, unknown> | null,
+  spec: Record<string, unknown> | null,
+): Record<string, unknown> | null => {
+  if (!spec || typeof spec.$schema !== 'string' || !spec.$schema.includes('vega-lite')) return spec;
+  const rows = artifactRows(artifacts);
+  if (!rows) return spec;
+  const entityField = findRowField(rows, artifacts?.entity_field, ['ENTITY_NAME', 'ENTITY']);
+  const metricField = pickMetricField(rows, artifacts?.value_field);
+  const yearField = findRowField(rows, undefined, ['YEAR']);
+  const monthField = findRowField(rows, undefined, ['MONTH']);
+  if (!entityField || !metricField || !yearField || !monthField) return spec;
+  return specReferencesField(spec, entityField)
+    ? spec
+    : (buildEntityAwareVegaSpec(artifacts, typeof spec.title === 'string' ? spec.title : 'Entity by Month') || spec);
+};
 
 const hasPendingInterruptFrame = (chunk: string) =>
   chunk.includes('"type":"pending_approval"') ||
@@ -193,6 +376,7 @@ type AssistantMessageContentProps = {
   messageId: string;
   onCopyCodeBlock: (codeString: string) => void;
   onSandboxRun: (editedSql: string) => void;
+  nl2sqlArtifacts?: Record<string, unknown> | null;
   sqlSandboxEnabled: boolean;
   userQuestion?: string;
 };
@@ -207,6 +391,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
   messageId,
   onCopyCodeBlock,
   onSandboxRun,
+  nl2sqlArtifacts = null,
   sqlSandboxEnabled,
   userQuestion,
 }: AssistantMessageContentProps) {
@@ -274,6 +459,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
           const schema = typeof parsed?.$schema === 'string' ? parsed.$schema : '';
           if (schema.includes('vega-lite')) {
             const key = codeBlockCopyKey(codeString);
+            const repairedSpec = repairEntityAwareVegaSpec(nl2sqlArtifacts, parsed) || parsed;
             return (
               <div className="relative my-2">
                 <div className="absolute top-2 right-2 z-10">
@@ -287,7 +473,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
                     {copiedCodeBlockKey === key ? <span className="text-xs">Copied!</span> : clipboardSvg}
                   </button>
                 </div>
-                <VegaLiteEmbed spec={parsed} />
+                <VegaLiteEmbed spec={repairedSpec} />
               </div>
             );
           }
@@ -402,6 +588,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
     dashboardsEnabled,
     disableSandboxEdit,
     messageId,
+    nl2sqlArtifacts,
     onCopyCodeBlock,
     onSandboxRun,
     sqlSandboxEnabled,
@@ -425,6 +612,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
   prevProps.dashboardsEnabled === nextProps.dashboardsEnabled &&
   prevProps.disableSandboxEdit === nextProps.disableSandboxEdit &&
   prevProps.messageId === nextProps.messageId &&
+  prevProps.nl2sqlArtifacts === nextProps.nl2sqlArtifacts &&
   prevProps.onCopyCodeBlock === nextProps.onCopyCodeBlock &&
   prevProps.onSandboxRun === nextProps.onSandboxRun &&
   prevProps.sqlSandboxEnabled === nextProps.sqlSandboxEnabled &&
@@ -967,13 +1155,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   }, []);
 
   const setAssistantMessageContent = useCallback((messageId: string, content: string, extra: Record<string, unknown> = {}) => {
+    const displayContent = hideIncompleteVegaLiteBlock(content);
     setMessages((prev: any[]) => {
       const assistantIndex = prev.findIndex((msg: any) => msg.id === messageId);
       if (assistantIndex < 0) return prev;
       const updated = [...prev];
       updated[assistantIndex] = {
         ...updated[assistantIndex],
-        content,
+        content: displayContent,
         ...extra,
       };
       return updated;
@@ -1605,7 +1794,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     if (!currentConversationId) return;
 
     // Step 1: Execute the edited SQL
-    let results: { columns: string[]; data: Record<string, unknown>[] };
+    let results: {
+      columns: string[];
+      data: Record<string, unknown>[];
+      row_count: number;
+      row_limit: number | null;
+      truncated: boolean;
+      message: string | null;
+    };
     try {
       const execResp = await fetch(`${apiBaseUrl}/api/sql/execute`, {
         method: 'POST',
@@ -1633,7 +1829,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         }]);
         return;
       }
-      results = { columns: result.columns || [], data: result.data || [] };
+      results = {
+        columns: result.columns || [],
+        data: result.data || [],
+        row_count: typeof result.row_count === 'number' ? result.row_count : (Array.isArray(result.data) ? result.data.length : 0),
+        row_limit: typeof result.row_limit === 'number' ? result.row_limit : null,
+        truncated: result.truncated === true,
+        message: typeof result.message === 'string' ? result.message : null,
+      };
     } catch (e: any) {
       setMessages(prev => [...prev, {
         id: `sandbox-err-${Date.now()}`,
@@ -1647,7 +1850,14 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     // Step 2: Build the message content with a JSON marker for the paginated table
     const tableJson = JSON.stringify({ _sandboxTable: true, columns: results.columns, data: results.data });
 
-    const preamble = `## 📝 SQL Sandbox — Edited Query\n\n\`\`\`sql\n${editedSql}\n\`\`\`\n\n### Results (${results.data.length} rows)\n\n\`\`\`json\n${tableJson}\n\`\`\`\n\n### Analysis\n\n`;
+    const cappedNote = results.truncated
+      ? `\n\n${results.message || `More records exist; the result below is capped to the first ${results.row_limit || 100} rows.`}`
+      : '';
+    const resultHeading = results.truncated
+      ? `### Results (${results.data.length} rows, capped)`
+      : `### Results (${results.data.length} rows)`;
+
+    const preamble = `## 📝 SQL Sandbox — Edited Query\n\n\`\`\`sql\n${editedSql}\n\`\`\`\n\n${resultHeading}${cappedNote}\n\n\`\`\`json\n${tableJson}\n\`\`\`\n\n### Analysis\n\n`;
 
     // Step 3: Create the new assistant message
     const sandboxMsgId = `sandbox-${Date.now()}`;
@@ -2235,20 +2445,21 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
         let didSetPendingInterrupt = false;
         const applyAssistantText = (text: string) => {
+          const displayText = hideIncompleteVegaLiteBlock(text);
           setMessages((prev: any[]) => {
             const assistantIndex = prev.findIndex((msg: any) => msg.id === assistantMessageId);
             if (assistantIndex >= 0) {
               const updated = [...prev];
               updated[assistantIndex] = {
                 ...updated[assistantIndex],
-                content: text,
+                content: displayText,
               };
               return updated;
             }
             return [...prev, {
               id: assistantMessageId,
               role: 'assistant' as const,
-              content: text,
+              content: displayText,
               createdAt: new Date(),
               model_id: selectedModelId,
             }];
@@ -2767,6 +2978,29 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             && (message as any).nl2sql_artifacts
             && typeof (message as any).nl2sql_artifacts === 'object'
           );
+          const nl2sqlArtifacts = hasNL2SQLArtifacts ? (message as any).nl2sql_artifacts as Record<string, unknown> : null;
+          const nl2sqlCapMessage = (() => {
+            if (!nl2sqlArtifacts || nl2sqlArtifacts.result_truncated !== true) return null;
+            const existingContent = String(message.content || '').toLowerCase();
+            if (existingContent.includes('more records exist') && existingContent.includes('capped')) return null;
+            const rawMessage = typeof nl2sqlArtifacts.message === 'string' ? nl2sqlArtifacts.message.trim() : '';
+            if (rawMessage) return rawMessage;
+            const rowLimit = typeof nl2sqlArtifacts.row_limit === 'number' ? nl2sqlArtifacts.row_limit : 100;
+            return `More records exist. Results were capped to the first ${rowLimit} rows.`;
+          })();
+          const nl2sqlExportSql = (
+            nl2sqlArtifacts
+            && nl2sqlArtifacts.result_truncated === true
+            && typeof nl2sqlArtifacts.sql === 'string'
+            && nl2sqlArtifacts.sql.trim()
+          ) ? nl2sqlArtifacts.sql.trim() : null;
+          const nl2sqlVegaSpec = (() => {
+            if (!nl2sqlArtifacts || typeof nl2sqlArtifacts.vega_spec !== 'object' || nl2sqlArtifacts.vega_spec === null) return null;
+            if (hasRenderableVegaLiteBlock(String(message.content || ''))) return null;
+            const spec = nl2sqlArtifacts.vega_spec as Record<string, unknown>;
+            if (typeof spec.$schema !== 'string' || !spec.$schema.includes('vega-lite')) return null;
+            return repairEntityAwareVegaSpec(nl2sqlArtifacts, spec);
+          })();
           const messageId = String(message.id ?? `msg-${index}`);
           const clarification = (
             (message as any).clarification
@@ -2849,18 +3083,41 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                             </span>
                           </div>
                         )}
+                        {(nl2sqlCapMessage || nl2sqlExportSql) && (
+                          <div className="mb-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span>{nl2sqlCapMessage || 'Full result export is available for this capped query.'}</span>
+                              {nl2sqlExportSql && (
+                                <SqlExportActions
+                                  apiBaseUrl={apiBaseUrl}
+                                  sqlQuery={nl2sqlExportSql}
+                                  userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
+                                  sourceType="nl2sql"
+                                  conversationId={currentConversationId}
+                                  messageId={messageId}
+                                />
+                              )}
+                            </div>
+                          </div>
+                        )}
                         <AssistantMessageContent
                           apiBaseUrl={apiBaseUrl}
-                          content={message.content || ''}
+                          content={hideIncompleteVegaLiteBlock(message.content || '')}
                           copiedCodeBlockKey={copiedCodeBlockKey}
                           currentConversationId={currentConversationId}
                           dashboardsEnabled={dashboardsEnabled}
                           messageId={String(message?.id ?? '')}
+                          nl2sqlArtifacts={nl2sqlArtifacts}
                           onCopyCodeBlock={copyCodeBlock}
                           onSandboxRun={handleSandboxRun}
                           sqlSandboxEnabled={sqlSandboxEnabled}
                           userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
                         />
+                        {nl2sqlVegaSpec && (
+                          <div className="mt-3">
+                            <VegaLiteEmbed spec={nl2sqlVegaSpec} />
+                          </div>
+                        )}
                         {isClarificationRequest && clarificationStatus === 'pending' && clarificationOptions.length > 0 && (
                           <div className="mt-3 flex flex-wrap gap-2">
                             {clarificationOptions.map((option) => (

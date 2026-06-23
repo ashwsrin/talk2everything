@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 
 const NavigationContext = createContext<{
   navigateToSettings: () => void;
+  navigateToExports: () => void;
   navigateToChat: () => void;
   navigateToDashboard: (dashboardId: number) => void;
 } | undefined>(undefined);
@@ -15,6 +16,9 @@ export function NavigationProvider({ children }: { children: React.ReactNode }) 
   const navigateToSettings = () => {
     router.push('/settings');
   };
+  const navigateToExports = () => {
+    router.push('/exports');
+  };
   const navigateToChat = () => {
     router.push('/');
   };
@@ -23,7 +27,7 @@ export function NavigationProvider({ children }: { children: React.ReactNode }) 
   };
 
   return (
-    <NavigationContext.Provider value={{ navigateToSettings, navigateToChat, navigateToDashboard }}>
+    <NavigationContext.Provider value={{ navigateToSettings, navigateToExports, navigateToChat, navigateToDashboard }}>
       {children}
     </NavigationContext.Provider>
   );

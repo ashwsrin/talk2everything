@@ -764,12 +764,26 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
         rows = _normalize_rows(parsed)
         sql_query = str(args.get("sql_query") or "").strip()
         sql_tables = _extract_table_names_from_sql(sql_query)
+        result_meta = parsed if isinstance(parsed, dict) else {}
+        row_limit = result_meta.get("row_limit")
+        try:
+            row_limit = int(row_limit) if row_limit is not None else None
+        except Exception:
+            row_limit = None
+        result_truncated = bool(result_meta.get("truncated") is True)
+        result_message = str(result_meta.get("message") or "").strip() or None
+        returned_row_count = len(rows)
         payload: Dict[str, Any] = {
             "tool_name": name,
             "sql": sql_query,
             "table_name": sql_tables[0] if sql_tables else None,
             "working_tables": _build_working_tables(sql_tables, sql_used=True),
             "run_status": "completed",
+            "row_count": returned_row_count,
+            "row_limit": row_limit,
+            "result_truncated": result_truncated,
+            "result_rows": rows,
+            "message": result_message,
         }
         if not rows:
             payload["metrics"] = []
@@ -848,7 +862,7 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
                 "metrics": metrics,
                 "chart_data": chart_data[:12],
                 "anomalies": anomalies,
-                "row_count": len(rows),
+                "row_count": returned_row_count,
                 "entity_field": entity_field,
                 "value_field": numeric_field,
                 "table_name": sql_tables[0] if sql_tables else None,
@@ -857,7 +871,9 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
                     "tool_name": name,
                     "label": "SQL execution",
                     "sql": sql_query,
-                    "row_count": len(rows),
+                    "row_count": returned_row_count,
+                    "row_limit": row_limit,
+                    "truncated": result_truncated,
                     "timestamp": _iso_utc_now(),
                 },
             }
@@ -933,6 +949,24 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             },
         }
 
+    if normalized_name.endswith("generate_vega_spec"):
+        spec = _parse_json_maybe(parsed)
+        if not isinstance(spec, dict):
+            return None
+        schema = str(spec.get("$schema") or "")
+        if "vega-lite" not in schema:
+            return None
+        return {
+            "tool_name": name,
+            "vega_spec": spec,
+            "lineage_entry": {
+                "kind": "visualization",
+                "tool_name": name,
+                "label": "Visualization",
+                "timestamp": _iso_utc_now(),
+            },
+        }
+
     return None
 
 
@@ -980,6 +1014,11 @@ def merge_nl2sql_artifacts(
         "analysis_insights": "analysis_insights",
         "suggestions": "suggestions",
         "row_count": "row_count",
+        "row_limit": "row_limit",
+        "result_truncated": "result_truncated",
+        "result_rows": "result_rows",
+        "vega_spec": "vega_spec",
+        "message": "message",
         "entity_field": "entity_field",
         "value_field": "value_field",
         "run_status": "run_status",

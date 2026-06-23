@@ -99,6 +99,8 @@ export type NL2SQLLineageEntry = {
   tool_name: string;
   sql?: string;
   row_count?: number;
+  row_limit?: number | null;
+  truncated?: boolean;
   timestamp?: string;
 }
 
@@ -123,6 +125,10 @@ export type NL2SQLState = {
   suggestions: string[];
   intentTokens: IntentToken[];
   lineage: NL2SQLLineageEntry[];
+  rowCount: number | null;
+  rowLimit: number | null;
+  resultTruncated: boolean;
+  message: string | null;
   activeTab: 'overview' | 'schema' | 'lineage' | 'suggest';
 }
 
@@ -361,6 +367,10 @@ export function createEmptyNL2SQLState(): NL2SQLState {
     suggestions: [],
     intentTokens: [],
     lineage: [],
+    rowCount: null,
+    rowLimit: null,
+    resultTruncated: false,
+    message: null,
     activeTab: 'overview',
   }
 }
@@ -382,6 +392,10 @@ type SnapshotPayload = Partial<{
   suggestions: string[];
   run_status: NL2SQLState['runStatus'];
   lineage_entry: NL2SQLLineageEntry;
+  row_count: number;
+  row_limit: number | null;
+  result_truncated: boolean;
+  message: string | null;
 }>
 
 export function mergeNL2SQLSnapshot(
@@ -428,5 +442,11 @@ export function mergeNL2SQLSnapshot(
     analysisInsights: snapshot.analysis_insights || state.analysisInsights,
     suggestions: snapshot.suggestions || state.suggestions,
     lineage: nextLineage,
+    rowCount: typeof snapshot.row_count === 'number' ? snapshot.row_count : state.rowCount,
+    rowLimit: typeof snapshot.row_limit === 'number' ? snapshot.row_limit : state.rowLimit,
+    resultTruncated: typeof snapshot.result_truncated === 'boolean'
+      ? snapshot.result_truncated
+      : state.resultTruncated,
+    message: typeof snapshot.message === 'string' ? snapshot.message : state.message,
   }
 }

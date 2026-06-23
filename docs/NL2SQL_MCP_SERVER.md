@@ -21,12 +21,13 @@ post-processing helpers.
 | `search_schema_objects` | Find candidate tables for a user query | `query: str` | `list[dict]` (`table_name`, `similarity_score`, `reasoning`) |
 | `get_table_metadata` | Rich table metadata (columns, comments, PK/FK, annotations when available) | `table_names: str` (comma-separated table names) | markdown text |
 | `get_sample_data` | Sample rows for value validation and SQL drafting | `table_name: str`, `limit: int = 3` | `dict` with `data`, `guidance`, optional `error` |
-| `execute_read_only_sql` | Execute safe read-only SQL | `sql_query: str` | `dict` (`status`, `columns`, `data`) or structured error |
+| `execute_read_only_sql` | Execute safe read-only SQL | `sql_query: str` | `dict` (`status`, `columns`, `data`, `row_count`, `row_limit`, `truncated`, optional `message`) or structured error |
 
 ## Important Runtime Limits and Guardrails
 
 1. **Sample data row limit:** clamped to `1..100`.
-2. **SQL result row cap:** `execute_read_only_sql` returns up to `100` rows.
+2. **SQL result row cap:** `execute_read_only_sql` probes for one extra row, returns up to `100` rows, and sets `truncated: true` with a user-facing `message` when more records exist.
+3. **Full-result export:** capped NL2SQL and SQL Sandbox queries can be exported to `.csv.gz` through the application API. The app schedules an ADB job in the `NL2SQL` schema and streams completed files through the backend.
 3. **Read-only SQL checks:**
    - must start with `SELECT` or `WITH`,
    - semicolons are blocked,
@@ -114,6 +115,37 @@ Recommended agent flow:
 4. `get_table_metadata`
 5. `get_sample_data`
 6. `execute_read_only_sql`
+
+## Full-result CSV exports
+
+Run `scripts/adb_nl2sql_export_jobs.sql` as the `NL2SQL` schema owner to install:
+
+- `NL2SQL_EXPORT_JOBS`
+- `NL2SQL_EXPORT_PKG`
+- one-time `DBMS_SCHEDULER` export jobs
+
+The package uses `DBMS_CLOUD.EXPORT_DATA` with the schema-local credential
+`OCI$RESOURCE_PRINCIPAL`. Create that credential in the `NL2SQL` schema before
+using exports. The backend submits validated read-only SQL plus a full Object
+Storage URI; the database job executes the SQL in `NL2SQL` and writes gzip CSV
+to the configured bucket.
+
+Default backend export settings:
+
+| Setting | Default |
+| --- | --- |
+| `NL2SQL_EXPORT_ENABLED` | `true` |
+| `NL2SQL_EXPORT_REGION` | `ap-hyderabad-1` |
+| `NL2SQL_EXPORT_BUCKET` | `talk2everything` |
+| `NL2SQL_EXPORT_OBJECT_PREFIX` | `nl2sql-exports` |
+| `NL2SQL_EXPORT_RETENTION_DAYS` | `7` |
+| `NL2SQL_EXPORT_PACKAGE_OWNER` | `NL2SQL` |
+| `NL2SQL_EXPORT_CREDENTIAL_NAME` | `OCI$RESOURCE_PRINCIPAL` |
+| `NL2SQL_EXPORT_NAMESPACE` | empty, resolved by backend OCI SDK |
+
+Downloads are backend-authenticated streams from Object Storage; no
+pre-authenticated URL is exposed to the browser. The backend identity also needs
+Object Storage read/delete permission for the configured bucket.
 7. `analyze_data_insights` from Agentic Tools MCP, when interpretation is needed
 8. `generate_vega_spec` from Agentic Tools MCP, when a chart is requested
 

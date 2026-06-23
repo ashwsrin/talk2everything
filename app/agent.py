@@ -305,6 +305,9 @@ When presenting query results or data tables to the user:
 2. Format results as a complete markdown table with all rows.
 3. If the result set is large, still include every row — the UI handles pagination.
 4. The SQL Sandbox provides an interactive paginated table, so you must include all data for it to work correctly.
+5. If a SQL execution result includes `truncated: true`, clearly tell the user that more records exist and that the tool returned only the first `row_limit` rows. Do not claim the exact total unless a separate count was actually computed.
+6. For charts, use the visualization tool when it supports the requested chart type. Do not stream hand-written Vega-Lite JSON for common charts; only fall back to LLM-authored Vega-Lite for unsupported complex visualizations.
+7. When the result is grouped by entity and month, the chart must visibly encode the entity field. Prefer an entity-by-month heatmap for dense results; otherwise use an entity-colored line/grouped bar with entity in tooltip and legend.
 
 ---
 

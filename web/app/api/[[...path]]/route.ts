@@ -29,15 +29,18 @@ async function handleProxy(req: NextRequest, { params }: { params: Promise<{ pat
         }
 
         const res = await fetch(targetUrl, fetchOptions);
+        const responseHeaders = new Headers({
+            'Content-Type': res.headers.get('content-type') || 'text/plain',
+            'Cache-Control': 'no-cache, no-transform',
+            'X-Content-Type-Options': 'nosniff',
+        });
+        const contentDisposition = res.headers.get('content-disposition');
+        if (contentDisposition) responseHeaders.set('Content-Disposition', contentDisposition);
 
         // Return the readable stream from the backend natively
         return new Response(res.body, {
             status: res.status,
-            headers: {
-                'Content-Type': res.headers.get('content-type') || 'text/plain',
-                'Cache-Control': 'no-cache, no-transform',
-                'X-Content-Type-Options': 'nosniff',
-            },
+            headers: responseHeaders,
         });
     } catch (error) {
         console.error(`Error proxying ${req.method} to backend:`, error);
