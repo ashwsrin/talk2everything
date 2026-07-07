@@ -42,6 +42,9 @@ from app.a2a_fusion import (
     resolve_agent_endpoint,
     search_fusion_agents,
 )
+from app.workflows.predicates import should_visualize
+from app.workflows.schemas import WorkflowDefinitionConfig
+from app.workflows.validator import validate_workflow_config
 
 logger = logging.getLogger(__name__)
 
@@ -454,6 +457,9 @@ _openai_client: OciOpenAI = create_llm(
     #is_stream=True
 )
 
+# Cache OpenAI-compatible clients by endpoint family.
+_openai_compatible_client_cache: Dict[str, OciOpenAI] = {"openai": _openai_client}
+
 # Cache ChatOCIGenAI clients by model_id (native OCI GenAI: Cohere, Gemini, etc.)
 _genai_client_cache: Dict[str, ChatOCIGenAI] = {}
 
@@ -461,6 +467,31 @@ _genai_client_cache: Dict[str, ChatOCIGenAI] = {}
 def _get_requested_model_id() -> str:
     """Return the per-request model_id (fallback to OPENAI_MODEL_ID)."""
     return (_model_id_var.get() or OPENAI_MODEL_ID).strip() or OPENAI_MODEL_ID
+
+
+def _get_openai_compatible_client(model_id: str) -> OciOpenAI:
+    """
+    Return the OCI OpenAI-compatible client for the requested model family.
+
+    OpenAI models use OCI's /openai/v1 base path. For the xAI experiment, Grok
+    models use the same inference host but the /v1 base path.
+    """
+    mid = (model_id or "").strip()
+    family = "xai" if mid.startswith("xai.") else "openai"
+    cached = _openai_compatible_client_cache.get(family)
+    if cached is not None:
+        return cached
+    if family == "xai":
+        base_url = f"https://inference.generativeai.{settings.region}.oci.oraclecloud.com/v1"
+        client = OciOpenAI(
+            base_url=base_url,
+            auth=OciUserPrincipalAuth(config_file=settings.oci_config_file, profile_name=settings.oci_profile),
+            compartment_id=settings.compartment_id,
+        )
+    else:
+        client = _openai_client
+    _openai_compatible_client_cache[family] = client
+    return client
 
 
 def _get_genai_client(model_id: str) -> ChatOCIGenAI:
@@ -1005,13 +1036,14 @@ def oci_response_to_aimessage(response: Any) -> AIMessage:
 
 
 def _retry_openai_response_without_stream(
+    client: OciOpenAI,
     create_kwargs: Dict[str, Any],
     full_text_so_far: str,
     stream_queue: Optional[Queue],
 ) -> tuple[Any, str]:
     retry_kwargs = dict(create_kwargs)
     retry_kwargs["stream"] = False
-    response = _openai_client.responses.create(**retry_kwargs)
+    response = client.responses.create(**retry_kwargs)
     output_text = getattr(response, "output_text", None)
     if callable(output_text):
         output_text = output_text()
@@ -1180,6 +1212,7 @@ def chatbot(state: AgentState, tools_override: list | None = None) -> AgentState
 
     # OpenAI-compatible path (OCI OpenAI Responses API): only for openai.* and xai.* models
     if model_for_request.startswith("openai.") or model_for_request.startswith("xai."):
+        client = _get_openai_compatible_client(model_for_request)
         # Ensure every tool call has an output so OCI does not return 400 (e.g. after interrupted run / restored checkpoint)
         messages_for_input = _ensure_tool_outputs_for_all_calls(state["messages"])
         input_list = messages_to_oci_input(messages_for_input, tools=tools)
@@ -1203,7 +1236,7 @@ def chatbot(state: AgentState, tools_override: list | None = None) -> AgentState
             capture["full_prompt"] = create_kwargs
 
         # Stream the response and collect chunks
-        stream = _openai_client.responses.create(**create_kwargs)
+        stream = client.responses.create(**create_kwargs)
         full_text = ""
         tool_call_chunks_acc: Dict[int, Dict[str, str]] = {}
         final_response = None
@@ -1263,7 +1296,7 @@ def chatbot(state: AgentState, tools_override: list | None = None) -> AgentState
                     final_response = getattr(event, "response", None)
         except json.JSONDecodeError as e:
             logger.warning("OpenAI-compatible stream decode failed in chatbot; retrying without streaming: %s", e)
-            final_response, full_text = _retry_openai_response_without_stream(create_kwargs, full_text, stream_queue)
+            final_response, full_text = _retry_openai_response_without_stream(client, create_kwargs, full_text, stream_queue)
 
         tool_calls_data = list(tool_call_chunks_acc.values())
         
@@ -1708,6 +1741,592 @@ def _create_react_graph():
     )
     graph.add_edge("tools", "chatbot")
     return graph.compile(checkpointer=_checkpointer)
+
+
+def _latest_user_text(messages: Sequence[BaseMessage]) -> str:
+    for msg in reversed(list(messages or [])):
+        if isinstance(msg, HumanMessage):
+            return str(msg.content or "")
+    return ""
+
+
+def _record_workflow_step(
+    step_id: str,
+    step_type: str,
+    status: str,
+    *,
+    detail: str = "",
+    tool_name: str | None = None,
+    duration_ms: int | None = None,
+) -> None:
+    capture = _execution_capture_var.get()
+    if not isinstance(capture, dict):
+        return
+    capture["mode"] = "workflow"
+    steps = capture.get("workflow_steps")
+    if not isinstance(steps, list):
+        steps = []
+        capture["workflow_steps"] = steps
+    item: dict[str, Any] = {
+        "id": step_id,
+        "type": step_type,
+        "status": status,
+    }
+    if detail:
+        item["detail"] = detail
+    if tool_name:
+        item["tool_name"] = tool_name
+    if duration_ms is not None:
+        item["duration_ms"] = duration_ms
+    steps.append(item)
+
+
+def _workflow_config_error_node(errors: list[str]):
+    def node(state: AgentState) -> AgentState:
+        detail = "Workflow mode is not fully configured: " + "; ".join(errors)
+        _record_workflow_step("validate_workflow", "validation", "error", detail=detail)
+        return {"messages": [AIMessage(content=detail)]}
+    return node
+
+
+def _workflow_parse_json_maybe(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    try:
+        return json.loads(text)
+    except Exception:
+        return value
+
+
+def _workflow_step_outputs(messages: Sequence[BaseMessage], step_id: str) -> list[Any]:
+    outputs: list[Any] = []
+    for msg in messages or []:
+        if not isinstance(msg, ToolMessage):
+            continue
+        additional = getattr(msg, "additional_kwargs", {}) or {}
+        if additional.get("workflow_step_id") != step_id:
+            continue
+        outputs.append(_workflow_parse_json_maybe(getattr(msg, "content", "") or ""))
+    return outputs
+
+
+def _workflow_extract_values_from_obj(obj: Any, path: str) -> list[Any]:
+    clean_path = (path or "").strip()
+    if clean_path.startswith("$[*]."):
+        clean_path = clean_path[5:]
+    elif clean_path.startswith("$."):
+        clean_path = clean_path[2:]
+    elif clean_path == "$[*]":
+        clean_path = ""
+
+    if isinstance(obj, dict):
+        for container_key in ("data", "rows", "result", "results", "items", "tables", "candidates"):
+            nested = obj.get(container_key)
+            if isinstance(nested, list):
+                return _workflow_extract_values_from_obj(nested, clean_path)
+        if clean_path:
+            current: Any = obj
+            for part in clean_path.split("."):
+                if isinstance(current, dict):
+                    current = current.get(part)
+                else:
+                    current = None
+                    break
+            if current is None:
+                return []
+            if isinstance(current, list):
+                return current
+            return [current]
+        return [obj]
+
+    if isinstance(obj, list):
+        values: list[Any] = []
+        for item in obj:
+            if clean_path and isinstance(item, dict):
+                got = _workflow_extract_values_from_obj(item, clean_path)
+                values.extend(got)
+            elif clean_path:
+                continue
+            else:
+                values.append(item)
+        return values
+
+    if isinstance(obj, str):
+        text = obj.strip()
+        if not text:
+            return []
+        parsed = _workflow_parse_json_maybe(text)
+        if parsed is not obj:
+            return _workflow_extract_values_from_obj(parsed, clean_path)
+        if "," in text:
+            return [part.strip() for part in text.split(",") if part.strip()]
+        return [text]
+    return [obj] if obj is not None else []
+
+
+def _workflow_extract_foreach_items(messages: Sequence[BaseMessage], source_step_id: str, source_path: str, max_items: int) -> list[Any]:
+    outputs = _workflow_step_outputs(messages, source_step_id)
+    values: list[Any] = []
+    for output in outputs:
+        values.extend(_workflow_extract_values_from_obj(output, source_path))
+    deduped: list[Any] = []
+    seen: set[str] = set()
+    for value in values:
+        if isinstance(value, dict):
+            marker = json.dumps(value, sort_keys=True, default=str)
+        else:
+            marker = str(value)
+        if not marker or marker in seen:
+            continue
+        seen.add(marker)
+        deduped.append(value)
+        if len(deduped) >= max_items:
+            break
+    return deduped
+
+
+def _workflow_tool_output_error(content: str) -> tuple[bool, str]:
+    text = (content or "").strip()
+    if not text:
+        return False, ""
+    parsed = _workflow_parse_json_maybe(text)
+    if isinstance(parsed, dict):
+        status = str(parsed.get("status", "")).strip().lower()
+        if status in {"error", "failed", "failure"}:
+            return True, str(parsed.get("message") or parsed.get("error") or text)
+        for key in ("success", "ok", "valid"):
+            if parsed.get(key) is False:
+                return True, str(parsed.get("message") or parsed.get("error") or text)
+        if parsed.get("error"):
+            return True, str(parsed.get("error"))
+    lowered = text.lower()
+    if lowered.startswith("error:") or lowered.startswith("failed:"):
+        return True, text
+    if '"status":"error"' in lowered or '"status": "error"' in lowered:
+        return True, text
+    return False, ""
+
+
+def _workflow_repair_tool_args(
+    state_messages: Sequence[BaseMessage],
+    tool: Any,
+    tool_name: str,
+    failed_args: dict[str, Any],
+    failed_output: str,
+    reason: str,
+    attempt_number: int,
+) -> dict[str, Any] | None:
+    prompt = (
+        "A deterministic workflow tool call failed and must be retried with repaired arguments.\n"
+        f"Tool: `{tool_name}`\n"
+        f"Failed attempt: {attempt_number}\n"
+        f"Failed arguments JSON:\n{json.dumps(failed_args, default=str)}\n\n"
+        f"Failure output:\n{failed_output}\n\n"
+        f"Failure reason:\n{reason}\n\n"
+        "Call exactly the same tool once with corrected arguments. "
+        "Do not change the user's intent. Do not answer in prose."
+    )
+    local_state = {"messages": list(state_messages or []) + [HumanMessage(content=prompt)]}
+    result = chatbot(local_state, tools_override=[tool])
+    result_messages = result.get("messages") if isinstance(result, dict) else None
+    if not result_messages:
+        return None
+    last_msg = result_messages[-1]
+    tool_calls = _extract_tool_calls_from_message(last_msg)
+    if not tool_calls:
+        return None
+    first = tool_calls[0]
+    repaired_name = (first.get("name", "") if isinstance(first, dict) else getattr(first, "name", "")) or ""
+    repaired_args = first.get("args", {}) if isinstance(first, dict) else getattr(first, "args", {})
+    if repaired_name.strip() != tool_name or not isinstance(repaired_args, dict):
+        return None
+    return repaired_args
+
+
+def _make_workflow_tool_request_node(step_id: str, tool_name: str, instruction: str, label: str = ""):
+    def node(state: AgentState) -> AgentState:
+        if not tool_name:
+            detail = f"Workflow step '{step_id}' is missing a configured tool."
+            _record_workflow_step(step_id, "llm_tool_request", "error", detail=detail)
+            return {"messages": [AIMessage(content=detail)]}
+
+        tool = next((t for t in get_all_tools() if t.name == tool_name), None)
+        if tool is None:
+            detail = f"Workflow step '{step_id}' references unavailable tool '{tool_name}'."
+            _record_workflow_step(step_id, "llm_tool_request", "error", detail=detail, tool_name=tool_name)
+            return {"messages": [AIMessage(content=detail)]}
+
+        prompt = (
+            f"Workflow step: {label or step_id}\n"
+            f"Call exactly this tool once: `{tool_name}`.\n"
+            f"{instruction}\n\n"
+            "Use the user's original request and prior tool outputs as context. "
+            "Do not answer in prose for this step; return only the tool call."
+        )
+        _record_workflow_step(step_id, "llm_tool_request", "started", tool_name=tool_name)
+        local_state = {"messages": list(state.get("messages") or []) + [HumanMessage(content=prompt)]}
+        result = chatbot(local_state, tools_override=[tool])
+        _record_workflow_step(step_id, "llm_tool_request", "completed", tool_name=tool_name)
+        return result
+    return node
+
+
+def _make_workflow_foreach_request_node(step: Any):
+    def node(state: AgentState) -> AgentState:
+        step_id = step.id
+        tool_name = step.tool.strip()
+        foreach = step.execution.foreach
+        if not tool_name:
+            detail = f"Workflow step '{step_id}' is missing a configured tool."
+            _record_workflow_step(step_id, "foreach_request", "error", detail=detail)
+            return {"messages": [AIMessage(content=detail)]}
+
+        tool = next((t for t in get_all_tools() if t.name == tool_name), None)
+        if tool is None:
+            detail = f"Workflow step '{step_id}' references unavailable tool '{tool_name}'."
+            _record_workflow_step(step_id, "foreach_request", "error", detail=detail, tool_name=tool_name)
+            return {"messages": [AIMessage(content=detail)]}
+
+        items = _workflow_extract_foreach_items(
+            state.get("messages") or [],
+            foreach.source_step_id,
+            foreach.source_path,
+            foreach.max_items,
+        )
+        if not items:
+            detail = f"Workflow foreach step '{step_id}' found no items from source step '{foreach.source_step_id}'."
+            _record_workflow_step(step_id, "foreach_request", "skipped", detail=detail, tool_name=tool_name)
+            return {"messages": [AIMessage(content=detail)]}
+
+        tool_calls = []
+        for index, item in enumerate(items, start=1):
+            args = dict(foreach.static_args or {})
+            args[foreach.target_arg] = item
+            tool_calls.append({
+                "name": tool_name,
+                "args": args,
+                "id": f"workflow_{step_id}_{index}",
+            })
+        _record_workflow_step(
+            step_id,
+            "foreach_request",
+            "completed",
+            detail=f"Prepared {len(tool_calls)} calls from {foreach.source_step_id}.",
+            tool_name=tool_name,
+        )
+        return {"messages": [AIMessage(content="", tool_calls=tool_calls)]}
+    return node
+
+
+def _make_workflow_tools_node(step: Any, expected_tool_name: str, *, allow_multiple: bool = False):
+    step_id = step.id
+    retry_cfg = getattr(step, "retry", None)
+    def node(state: dict) -> dict:
+        messages = state.get("messages") or []
+        if not messages:
+            return {"messages": []}
+        last_msg = messages[-1]
+        if not isinstance(last_msg, AIMessage):
+            return {"messages": []}
+        tool_calls = _extract_tool_calls_from_message(last_msg)
+        if not tool_calls:
+            detail = f"Workflow step '{step_id}' did not produce a tool call."
+            _record_workflow_step(step_id, "tool", "error", detail=detail, tool_name=expected_tool_name)
+            return {"messages": [ToolMessage(content=detail, tool_call_id=f"workflow-{step_id}")]}
+
+        tools_by_name = {t.name: t for t in get_all_tools()}
+        new_messages = []
+        calls_to_run = tool_calls if allow_multiple else tool_calls[:1]
+        for tc in calls_to_run:
+            tc_id = tc.get("id", "") if isinstance(tc, dict) else getattr(tc, "id", "")
+            name = (tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
+            name = name.strip() if isinstance(name, str) else ""
+            args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
+            if not isinstance(args, dict):
+                args = {}
+            if name != expected_tool_name:
+                content = f"Workflow expected tool '{expected_tool_name}' but received '{name or '(empty)'}'."
+                _record_workflow_step(step_id, "tool", "error", detail=content, tool_name=expected_tool_name)
+                new_messages.append(ToolMessage(content=content, tool_call_id=tc_id or f"workflow-{step_id}"))
+                continue
+
+            if tool_requires_approval(name):
+                approval_cfg = get_tool_approval_config(name)
+                resume_value = interrupt({
+                    "interrupt_type": "approval",
+                    "tool_name": name,
+                    "tool_call_id": tc_id,
+                    "args": args,
+                    "primary_action_label": (approval_cfg or {}).get("primary_action_label") or "Approve",
+                    "secondary_action_label": (approval_cfg or {}).get("secondary_action_label") or "Reject",
+                })
+                if not (isinstance(resume_value, dict) and resume_value.get("approved") is True):
+                    new_messages.append(ToolMessage(
+                        content="User declined.",
+                        tool_call_id=tc_id,
+                        additional_kwargs={"duration_ms": 0},
+                    ))
+                    _record_workflow_step(step_id, "tool", "skipped", detail="User declined.", tool_name=name)
+                    continue
+
+            tool_obj = tools_by_name.get(name)
+            max_attempts = 1
+            retry_on = set()
+            if retry_cfg is not None and getattr(retry_cfg, "enabled", False):
+                max_attempts = max(1, min(5, int(getattr(retry_cfg, "max_attempts", 1) or 1)))
+                retry_on = set(getattr(retry_cfg, "retry_on", []) or [])
+
+            current_args = dict(args)
+            content = ""
+            raw_result: Any = None
+            status = "error"
+            duration_ms = 0
+            invoked_at = ""
+            final_attempt = 1
+            for attempt in range(1, max_attempts + 1):
+                final_attempt = attempt
+                now = datetime.now()
+                invoked_at = now.strftime("%Y-%m-%d %H:%M:%S") + f".{now.microsecond // 1000:03d}"
+                _set_stream_phase("running")
+                _emit_stream_event(
+                    "tool_started",
+                    phase="running",
+                    mode="workflow",
+                    tool_call_id=tc_id,
+                    name=name,
+                    args=current_args,
+                    attempt=attempt,
+                )
+                _emit_nl2sql_detection(name, tc_id, current_args, mode="workflow")
+                start = time.perf_counter()
+                raw_result = None
+                status = "completed"
+                reason = ""
+                if tool_obj is None:
+                    content = f"Error: Tool '{name}' not found."
+                    status = "error"
+                    reason = content
+                else:
+                    try:
+                        raw_result = tool_obj.invoke(current_args)
+                        content = raw_result if isinstance(raw_result, str) else str(raw_result)
+                        failed_by_output, reason = _workflow_tool_output_error(content)
+                        if failed_by_output:
+                            status = "error"
+                    except Exception as e:
+                        content = f"Error: {e}"
+                        reason = str(e)
+                        status = "error"
+                duration_ms = round((time.perf_counter() - start) * 1000)
+                _emit_stream_event(
+                    "tool_completed",
+                    phase="running",
+                    mode="workflow",
+                    tool_call_id=tc_id,
+                    name=name,
+                    duration_ms=duration_ms,
+                    status=status,
+                    attempt=attempt,
+                )
+                if status == "completed":
+                    _emit_nl2sql_snapshot(name, current_args, raw_result, mode="workflow")
+                    _record_workflow_step(step_id, "tool", status, tool_name=name, duration_ms=duration_ms)
+                    break
+
+                _record_workflow_step(
+                    step_id,
+                    "tool",
+                    "retrying" if attempt < max_attempts else "error",
+                    detail=f"Attempt {attempt} failed: {reason or content}",
+                    tool_name=name,
+                    duration_ms=duration_ms,
+                )
+                if attempt >= max_attempts or tool_obj is None:
+                    break
+                retry_type = "exception" if content.startswith("Error:") else "tool_error_response"
+                if retry_type not in retry_on:
+                    break
+                repaired_args = _workflow_repair_tool_args(
+                    state.get("messages") or [],
+                    tool_obj,
+                    name,
+                    current_args,
+                    content,
+                    reason or content,
+                    attempt,
+                )
+                if not repaired_args:
+                    break
+                current_args = repaired_args
+
+            new_messages.append(ToolMessage(
+                content=content,
+                tool_call_id=tc_id,
+                additional_kwargs={
+                    "invoked_at": invoked_at,
+                    "duration_ms": duration_ms,
+                    "attempt": final_attempt,
+                    "workflow_step_id": step_id,
+                    "workflow_tool_name": name,
+                },
+            ))
+        return {"messages": new_messages}
+    return node
+
+
+def _make_workflow_visualization_gate(config: WorkflowDefinitionConfig, target_node: str):
+    def route(state: AgentState) -> str:
+        capture = _execution_capture_var.get()
+        artifacts = capture.get("nl2sql_artifacts") if isinstance(capture, dict) else {}
+        artifacts = artifacts if isinstance(artifacts, dict) else {}
+        user_question = _latest_user_text(state.get("messages") or [])
+        allowed, reason = should_visualize(user_question, artifacts, config.visualization.model_dump())
+        if isinstance(capture, dict):
+            capture["workflow_visualization"] = {"enabled": allowed, "reason": reason}
+        _record_workflow_step(
+            "visualization_gate",
+            "condition",
+            "completed",
+            detail=("visualize: " if allowed else "skip: ") + reason,
+        )
+        if allowed:
+            return target_node
+        return "final_answer"
+    return route
+
+
+def _make_workflow_final_answer_node(config: WorkflowDefinitionConfig):
+    def node(state: AgentState) -> AgentState:
+        capture = _execution_capture_var.get()
+        viz = capture.get("workflow_visualization") if isinstance(capture, dict) else {}
+        viz = viz if isinstance(viz, dict) else {}
+        final_cfg = config.final_answer.model_dump()
+        artifacts = capture.get("nl2sql_artifacts") if isinstance(capture, dict) else {}
+        artifacts = artifacts if isinstance(artifacts, dict) else {}
+        if final_cfg.get("include_table") and "result_rows" not in artifacts:
+            _record_workflow_step("final_answer", "llm", "skipped", detail="No SQL execution result rows were produced.")
+            return {
+                "messages": [
+                    AIMessage(content=(
+                        "The configured workflow completed, but it did not execute a SQL query or produce result rows. "
+                        "I cannot provide a results table from this run. Add a SQL execution step after SQL generation if this workflow should answer data-result questions."
+                    ))
+                ]
+            }
+        prompt = (
+            "Workflow final response step.\n"
+            "Write the final user-facing answer from the preceding tool outputs. "
+            "Do not call tools. Lead with the answer and keep the explanation concise. "
+            "Do not invent query results, result rows, totals, or tables that are not present in tool outputs.\n\n"
+            f"Final answer options: {json.dumps(final_cfg)}\n"
+            f"Visualization decision: {json.dumps(viz)}\n"
+            "If a visualization was generated, include the exact sentence: "
+            "`Visualization generated below.` If visualization was skipped, do not add a chart section unless the user explicitly asked for one; in that case, briefly explain why it was skipped."
+        )
+        _record_workflow_step("final_answer", "llm", "started")
+        local_state = {"messages": list(state.get("messages") or []) + [HumanMessage(content=prompt)]}
+        result = chatbot(local_state, tools_override=[])
+        _record_workflow_step("final_answer", "llm", "completed")
+        return result
+    return node
+
+
+def _create_workflow_graph(workflow_definition: dict | WorkflowDefinitionConfig | None):
+    """Create the v1 Workflow graph from an admin-configured ordered step list."""
+    if isinstance(workflow_definition, WorkflowDefinitionConfig):
+        config = workflow_definition
+    else:
+        try:
+            config = WorkflowDefinitionConfig.model_validate(workflow_definition or {})
+        except Exception as e:
+            config = None
+            validation_errors = [f"Invalid workflow definition: {e}"]
+    if config is not None:
+        validation = validate_workflow_config(config, {t.name for t in get_all_tools()})
+        validation_errors = list(validation.get("errors") or [])
+
+    graph = StateGraph(AgentState)
+    graph.add_node("clarification", clarification_gate)
+    if validation_errors:
+        graph.add_node("workflow_config_error", _workflow_config_error_node(validation_errors))
+        graph.set_entry_point("clarification")
+        graph.add_edge("clarification", "workflow_config_error")
+        graph.add_edge("workflow_config_error", END)
+        return graph.compile(checkpointer=_checkpointer)
+
+    assert config is not None
+    graph.add_node("final_answer", _make_workflow_final_answer_node(config))
+
+    configured_steps = [step for step in config.steps if step.tool.strip()]
+    request_nodes: list[tuple[str, str, Any]] = []
+    for index, step in enumerate(configured_steps, start=1):
+        safe_id = re.sub(r"[^a-zA-Z0-9_]+", "_", (step.id or f"step_{index}")).strip("_") or f"step_{index}"
+        request_node = f"workflow_{index}_{safe_id}_request"
+        tool_node = f"workflow_{index}_{safe_id}_tool"
+        is_foreach = getattr(step.execution, "mode", "single") == "foreach"
+        if is_foreach:
+            graph.add_node(request_node, _make_workflow_foreach_request_node(step))
+        else:
+            graph.add_node(request_node, _make_workflow_tool_request_node(
+                step.id,
+                step.tool.strip(),
+                step.instruction or f"Run the workflow step '{step.label}'.",
+                step.label,
+            ))
+        graph.add_node(tool_node, _make_workflow_tools_node(step, step.tool.strip(), allow_multiple=is_foreach))
+        request_nodes.append((request_node, tool_node, step))
+
+    graph.set_entry_point("clarification")
+    if not request_nodes:
+        graph.add_edge("clarification", "final_answer")
+        graph.add_edge("final_answer", END)
+        return graph.compile(checkpointer=_checkpointer)
+
+    source_node = "clarification"
+    for request_node, tool_node, step in request_nodes:
+        if step.run_if_chartable:
+            graph.add_conditional_edges(
+                source_node,
+                _make_workflow_visualization_gate(config, request_node),
+                {
+                    request_node: request_node,
+                    "final_answer": "final_answer",
+                },
+            )
+        else:
+            graph.add_edge(source_node, request_node)
+        graph.add_edge(request_node, tool_node)
+        source_node = tool_node
+    graph.add_edge(source_node, "final_answer")
+    graph.add_edge("final_answer", END)
+    return graph.compile(checkpointer=_checkpointer)
+
+
+async def _load_active_workflow() -> dict | None:
+    """Load the active workflow definition from DB."""
+    from sqlalchemy import select as sa_select
+    from app.app_settings import _settings_cache
+    from app.database import AsyncSessionLocal, WorkflowDefinition
+
+    slug = (_settings_cache.get("active_workflow_slug") or "nl2sql_optional_visualization").strip()
+    async with AsyncSessionLocal() as session:
+        row = (await session.execute(
+            sa_select(WorkflowDefinition).where(
+                WorkflowDefinition.slug == slug,
+                WorkflowDefinition.is_enabled == True,  # noqa: E712
+            )
+        )).scalar_one_or_none()
+        if row is None:
+            print(f"[GRAPH] Active workflow not found or disabled: {slug}")
+            return None
+        try:
+            return json.loads(row.definition_json or "{}")
+        except Exception as e:
+            print(f"[GRAPH] Invalid workflow JSON for {slug}: {e}")
+            return None
 
 
 async def _load_active_workers() -> list[dict]:
@@ -2593,6 +3212,7 @@ def _create_supervisor_graph(workers: list[dict]):
 
         try:
             if model_for_request.startswith("openai.") or model_for_request.startswith("xai."):
+                client = _get_openai_compatible_client(model_for_request)
                 messages_for_input = _ensure_tool_outputs_for_all_calls(state["messages"])
                 input_list = messages_to_oci_input(messages_for_input, tools=all_tools)
                 input_list = [{"role": "system", "content": supervisor_prompt}] + input_list
@@ -2613,7 +3233,7 @@ def _create_supervisor_graph(workers: list[dict]):
                 if isinstance(capture, dict):
                     capture["full_prompt"] = create_kwargs
 
-                stream = _openai_client.responses.create(**create_kwargs)
+                stream = client.responses.create(**create_kwargs)
                 full_text = ""
                 tool_calls_data = []
                 final_response = None
@@ -2639,7 +3259,7 @@ def _create_supervisor_graph(workers: list[dict]):
                             final_response = getattr(event, "response", None)
                 except json.JSONDecodeError as e:
                     logger.warning("OpenAI-compatible stream decode failed in supervisor; retrying without streaming: %s", e)
-                    final_response, full_text = _retry_openai_response_without_stream(create_kwargs, full_text, stream_queue)
+                    final_response, full_text = _retry_openai_response_without_stream(client, create_kwargs, full_text, stream_queue)
 
                 if stream_queue is not None:
                     stream_queue.put(None)
@@ -2991,12 +3611,13 @@ def _create_supervisor_graph(workers: list[dict]):
     return graph.compile(checkpointer=_checkpointer)
 
 
-def create_graph(workers: list[dict] | None = None):
+def create_graph(workers: list[dict] | None = None, workflow_definition: dict | None = None):
     """Create and compile the graph with current tools.
 
     Reads agent_mode from app settings:
     - 'react' (default): Simple ReAct loop with all tools
     - 'supervisor': Supervisor-Worker pattern with worker sub-graphs
+    - 'workflow': Deterministic workflow graph with configured tool slots
     Falls back to ReAct if supervisor mode has <1 valid workers.
 
     Args:
@@ -3017,6 +3638,12 @@ def create_graph(workers: list[dict] | None = None):
             return _create_supervisor_graph(workers)
         else:
             print("[GRAPH] Supervisor mode requested but no workers provided/available — falling back to ReAct")
+
+    if mode == "workflow":
+        if workflow_definition:
+            print("[GRAPH] Building Workflow graph")
+            return _create_workflow_graph(workflow_definition)
+        print("[GRAPH] Workflow mode requested but no workflow definition was loaded — falling back to ReAct")
 
     return _create_react_graph()
 
@@ -3055,12 +3682,18 @@ async def ensure_graph_uses_current_tools() -> None:
         mode = "react"
 
     workers = None
+    workflow_definition = None
     if mode == "supervisor":
         try:
             workers = await _load_active_workers()
         except Exception as e:
             print(f"[GRAPH] Error loading workers for supervisor graph: {e}")
-    app = create_graph(workers=workers)
+    elif mode == "workflow":
+        try:
+            workflow_definition = await _load_active_workflow()
+        except Exception as e:
+            print(f"[GRAPH] Error loading workflow graph: {e}")
+    app = create_graph(workers=workers, workflow_definition=workflow_definition)
 
 
 def run_graph_streaming(

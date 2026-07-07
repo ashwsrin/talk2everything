@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import ReactMarkdown from 'react-markdown';
 import { useApiConfig } from '../contexts/ApiConfigContext';
@@ -41,6 +41,74 @@ interface Tool {
   require_approval?: boolean;
   primary_action_label?: string;
   secondary_action_label?: string;
+}
+
+type AgentMode = 'react' | 'supervisor' | 'workflow';
+
+interface WorkflowDefinition {
+  id: number;
+  slug: string;
+  name: string;
+  description: string;
+  is_builtin: boolean;
+  is_enabled: boolean;
+  is_active: boolean;
+  definition: {
+    kind: string;
+    version: number;
+    tools?: {
+      connect: string;
+      generate_sql: string;
+      execute_sql: string;
+      visualize: string;
+    };
+    steps: WorkflowStep[];
+    visualization: {
+      enabled: boolean;
+      auto_when_chartable: boolean;
+      respect_user_no_chart: boolean;
+      require_explicit_chart_request: boolean;
+    };
+    final_answer: {
+      include_sql: boolean;
+      include_table: boolean;
+      include_visualization_note: boolean;
+    };
+    limits: {
+      max_tool_calls: number;
+      timeout_seconds: number;
+    };
+  };
+}
+
+interface WorkflowStep {
+  id: string;
+  label: string;
+  tool: string;
+  instruction: string;
+  run_if_chartable?: boolean;
+  execution?: {
+    mode: 'single' | 'foreach';
+    foreach: {
+      source_step_id: string;
+      source_path: string;
+      target_arg: string;
+      max_items: number;
+      static_args: Record<string, unknown>;
+    };
+  };
+  retry?: {
+    enabled: boolean;
+    max_attempts: number;
+    strategy: 'llm_repair';
+    retry_on: Array<'exception' | 'tool_error_response'>;
+  };
+}
+
+interface WorkflowValidation {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
 }
 
 type SettingsTab = 'application' | 'mcp-servers' | 'mcp-tools' | 'admin' | 'agent';
@@ -288,8 +356,17 @@ export default function SettingsPage() {
   const [workersLoading, setWorkersLoading] = useState(false);
   const [workersError, setWorkersError] = useState<string | null>(null);
   const [workersSuccess, setWorkersSuccess] = useState<string | null>(null);
-  const [agentMode, setAgentMode] = useState<'react' | 'supervisor'>('react');
+  const [agentMode, setAgentMode] = useState<AgentMode>('react');
   const [agentModeSaving, setAgentModeSaving] = useState(false);
+  const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [activeWorkflowSlug, setActiveWorkflowSlug] = useState('nl2sql_optional_visualization');
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowSaving, setWorkflowSaving] = useState(false);
+  const [workflowValidation, setWorkflowValidation] = useState<WorkflowValidation | null>(null);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
+  const [workflowSuccess, setWorkflowSuccess] = useState<string | null>(null);
+  const [workflowTools, setWorkflowTools] = useState<{ name: string; description: string }[]>([]);
+  const [workflowDraftSteps, setWorkflowDraftSteps] = useState<WorkflowStep[]>([]);
   const [editingWorkerId, setEditingWorkerId] = useState<number | null>(null);
   const [workerFormData, setWorkerFormData] = useState({
     name: '',
@@ -327,7 +404,7 @@ export default function SettingsPage() {
   // Fetch workers when Workers tab is active
   useEffect(() => {
     if (activeTab === 'agent') {
-      Promise.allSettled([fetchWorkers(), fetchAgentMode(), fetchServerTools(), loadSupervisorPrompt()]);
+      Promise.allSettled([fetchWorkers(), fetchAgentMode(), fetchWorkflowTools(), fetchWorkflows(), loadSupervisorPrompt()]);
     }
   }, [activeTab, apiBaseUrl]);
 
@@ -351,13 +428,61 @@ export default function SettingsPage() {
       const res = await fetch(`${apiBaseUrl}/api/agent-mode`);
       if (res.ok) {
         const data = await res.json();
-        setAgentMode(data.mode || 'react');
+        setAgentMode((data.mode || 'react') as AgentMode);
+        if (data.active_workflow_slug) setActiveWorkflowSlug(data.active_workflow_slug);
       }
     } catch { /* ignore */ }
   }, [apiBaseUrl]);
 
-  const handleToggleAgentMode = async () => {
-    const newMode = agentMode === 'react' ? 'supervisor' : 'react';
+  const fetchWorkflows = useCallback(async () => {
+    setWorkflowLoading(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workflows`);
+      if (!res.ok) throw new Error('Failed to load workflows');
+      const data = await res.json();
+      setWorkflows(Array.isArray(data.workflows) ? data.workflows : []);
+      if (data.active_workflow_slug) setActiveWorkflowSlug(data.active_workflow_slug);
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : 'Failed to load workflows');
+    } finally {
+      setWorkflowLoading(false);
+    }
+  }, [apiBaseUrl]);
+
+  const activeWorkflow = useMemo(
+    () => workflows.find((workflow) => workflow.slug === activeWorkflowSlug) || workflows[0] || null,
+    [workflows, activeWorkflowSlug],
+  );
+
+  useEffect(() => {
+    setWorkflowDraftSteps(activeWorkflow?.definition.steps || []);
+  }, [activeWorkflow?.id, activeWorkflow?.definition.steps]);
+
+  const workflowToolOptions = useMemo(
+    () => workflowTools
+      .map((tool) => ({
+        name: tool.name,
+        label: tool.name,
+        description: tool.description || '',
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label)),
+    [workflowTools],
+  );
+
+  const fetchWorkflowTools = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workflows/tools`);
+      if (!res.ok) throw new Error('Failed to load workflow tools');
+      const data = await res.json();
+      setWorkflowTools(Array.isArray(data.tools) ? data.tools : []);
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : 'Failed to load workflow tools');
+    }
+  }, [apiBaseUrl]);
+
+  const handleSetAgentMode = async (newMode: AgentMode) => {
+    if (newMode === agentMode || agentModeSaving) return;
     setAgentModeSaving(true);
     try {
       const res = await fetch(`${apiBaseUrl}/api/agent-mode`, {
@@ -366,14 +491,167 @@ export default function SettingsPage() {
         body: JSON.stringify({ mode: newMode }),
       });
       if (!res.ok) throw new Error('Failed to set agent mode');
-      setAgentMode(newMode);
-      setWorkersSuccess(`Agent mode changed to ${newMode === 'supervisor' ? 'Supervisor-Worker' : 'ReAct (Single Agent)'}`);
+      const data = await res.json();
+      setAgentMode((data.mode || newMode) as AgentMode);
+      setWorkersSuccess(`Agent mode changed to ${newMode === 'workflow' ? 'Workflow' : newMode === 'supervisor' ? 'Supervisor-Worker' : 'ReAct (Single Agent)'}`);
       setTimeout(() => setWorkersSuccess(null), 3000);
     } catch (err) {
       setWorkersError(err instanceof Error ? err.message : 'Failed to change mode');
     } finally {
       setAgentModeSaving(false);
     }
+  };
+
+  const handleSetActiveWorkflow = async (slug: string) => {
+    setWorkflowSaving(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workflows/active/${encodeURIComponent(slug)}`, {
+        method: 'PUT',
+      });
+      if (!res.ok) throw new Error('Failed to set active workflow');
+      setActiveWorkflowSlug(slug);
+      setWorkflowSuccess('Active workflow updated.');
+      setTimeout(() => setWorkflowSuccess(null), 3000);
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : 'Failed to set active workflow');
+    } finally {
+      setWorkflowSaving(false);
+    }
+  };
+
+  const updateActiveWorkflowDefinition = async (patch: Partial<WorkflowDefinition['definition']>) => {
+    if (!activeWorkflow) return;
+    setWorkflowSaving(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workflows/${activeWorkflow.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ definition: patch }),
+      });
+      if (!res.ok) throw new Error('Failed to update workflow');
+      const updated = await res.json();
+      setWorkflows((prev) => prev.map((item) => item.id === updated.id ? updated : item));
+      setWorkflowValidation(null);
+      setWorkflowSuccess('Workflow updated.');
+      setTimeout(() => setWorkflowSuccess(null), 3000);
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : 'Failed to update workflow');
+    } finally {
+      setWorkflowSaving(false);
+    }
+  };
+
+  const validateActiveWorkflow = async () => {
+    if (!activeWorkflow) return;
+    setWorkflowSaving(true);
+    setWorkflowError(null);
+    try {
+      const res = await fetch(`${apiBaseUrl}/api/workflows/${activeWorkflow.id}/validate`, {
+        method: 'POST',
+      });
+      if (!res.ok) throw new Error('Failed to validate workflow');
+      setWorkflowValidation(await res.json());
+    } catch (err) {
+      setWorkflowError(err instanceof Error ? err.message : 'Failed to validate workflow');
+    } finally {
+      setWorkflowSaving(false);
+    }
+  };
+
+  const defaultStepExecution = (): NonNullable<WorkflowStep['execution']> => ({
+    mode: 'single',
+    foreach: {
+      source_step_id: '',
+      source_path: 'table_name',
+      target_arg: '',
+      max_items: 10,
+      static_args: {},
+    },
+  });
+
+  const normalizedStepExecution = (step: WorkflowStep): NonNullable<WorkflowStep['execution']> => ({
+    ...defaultStepExecution(),
+    ...(step.execution || {}),
+    foreach: {
+      ...defaultStepExecution().foreach,
+      ...(step.execution?.foreach || {}),
+    },
+  });
+
+  const defaultStepRetry = (): NonNullable<WorkflowStep['retry']> => ({
+    enabled: true,
+    max_attempts: 2,
+    strategy: 'llm_repair',
+    retry_on: ['exception', 'tool_error_response'],
+  });
+
+  const normalizedStepRetry = (step: WorkflowStep): NonNullable<WorkflowStep['retry']> => ({
+    ...defaultStepRetry(),
+    ...(step.retry || {}),
+    retry_on: Array.isArray(step.retry?.retry_on) && step.retry.retry_on.length > 0
+      ? step.retry.retry_on
+      : defaultStepRetry().retry_on,
+  });
+
+  const parseStaticArgs = (raw: string): Record<string, unknown> | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const saveWorkflowSteps = (steps: WorkflowStep[]) => {
+    setWorkflowDraftSteps(steps);
+    updateActiveWorkflowDefinition({ steps });
+  };
+
+  const updateWorkflowStepDraft = (index: number, patch: Partial<WorkflowStep>): WorkflowStep[] => {
+    const steps = [...workflowDraftSteps];
+    if (!steps[index]) return steps;
+    steps[index] = { ...steps[index], ...patch };
+    setWorkflowDraftSteps(steps);
+    return steps;
+  };
+
+  const updateWorkflowStep = (index: number, patch: Partial<WorkflowStep>) => {
+    if (!activeWorkflow) return;
+    const steps = updateWorkflowStepDraft(index, patch);
+    saveWorkflowSteps(steps);
+  };
+
+  const addWorkflowStep = () => {
+    if (!activeWorkflow) return;
+    const nextNumber = workflowDraftSteps.length + 1;
+    const step: WorkflowStep = {
+      id: `step_${Date.now()}`,
+      label: `Step ${nextNumber}`,
+      tool: '',
+      instruction: 'Run this workflow step using the user request and prior workflow outputs as context.',
+      run_if_chartable: false,
+      execution: defaultStepExecution(),
+      retry: defaultStepRetry(),
+    };
+    saveWorkflowSteps([...workflowDraftSteps, step]);
+  };
+
+  const removeWorkflowStep = (index: number) => {
+    if (!activeWorkflow) return;
+    saveWorkflowSteps(workflowDraftSteps.filter((_, i) => i !== index));
+  };
+
+  const moveWorkflowStep = (index: number, direction: -1 | 1) => {
+    if (!activeWorkflow) return;
+    const steps = [...workflowDraftSteps];
+    const target = index + direction;
+    if (target < 0 || target >= steps.length) return;
+    [steps[index], steps[target]] = [steps[target], steps[index]];
+    saveWorkflowSteps(steps);
   };
 
   const handleCreateWorker = async (e: React.FormEvent) => {
@@ -565,7 +843,7 @@ export default function SettingsPage() {
         web_search_enabled: data.web_search_enabled !== false,
       });
     } catch (err) {
-      setAppSettingsError(isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')
+      setAppSettingsError(isNetworkError(err) || isAbortError(err)
         ? `Cannot connect to backend. Make sure the backend is running.`
         : (err instanceof Error ? err.message : 'Failed to load settings'));
     } finally {
@@ -1067,6 +1345,14 @@ export default function SettingsPage() {
     return false;
   };
 
+  const isAbortError = (error: unknown): boolean => {
+    return error instanceof Error && (
+      error.name === 'AbortError' ||
+      error.message.toLowerCase().includes('aborted') ||
+      error.message.toLowerCase().includes('abort')
+    );
+  };
+
   const fetchServers = async () => {
     try {
       setLoading(true);
@@ -1086,7 +1372,7 @@ export default function SettingsPage() {
       setServers(data);
       setError(null); // Clear any previous errors on success
     } catch (err) {
-      if (isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')) {
+      if (isNetworkError(err) || isAbortError(err)) {
         setError(`Cannot connect to backend at ${apiBaseUrl}. Make sure the backend is running (e.g. uvicorn app.main:app --reload --port 8000).`);
       } else {
         const errorMessage = err instanceof Error
@@ -1094,8 +1380,7 @@ export default function SettingsPage() {
           : 'Failed to fetch servers';
         setError(errorMessage);
       }
-      // Only log to console, don't throw
-      if (err instanceof Error) {
+      if (err instanceof Error && !isAbortError(err)) {
         console.error('Error fetching servers:', err.message);
       }
     } finally {
@@ -1189,7 +1474,7 @@ export default function SettingsPage() {
       setSuccess('Server deleted successfully!');
       await fetchServers();
     } catch (err) {
-      if (isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')) {
+      if (isNetworkError(err) || isAbortError(err)) {
         setError(`Cannot connect to backend at ${apiBaseUrl}. Make sure the backend is running.`);
       } else {
         const errorMessage = err instanceof Error
@@ -1197,7 +1482,7 @@ export default function SettingsPage() {
           : 'Failed to delete server';
         setError(errorMessage);
       }
-      if (err instanceof Error) {
+      if (err instanceof Error && !isAbortError(err)) {
         console.error('Error deleting server:', err.message);
       }
     }
@@ -1350,7 +1635,7 @@ export default function SettingsPage() {
       // Refresh the server list to ensure consistency
       await fetchServers();
     } catch (err) {
-      if (isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')) {
+      if (isNetworkError(err) || isAbortError(err)) {
         setError(`Cannot connect to backend at ${apiBaseUrl}. Make sure the backend is running.`);
       } else {
         const errorMessage = err instanceof Error
@@ -1358,8 +1643,7 @@ export default function SettingsPage() {
           : editingId ? 'Failed to update server' : 'Failed to add server';
         setError(errorMessage);
       }
-      // Only log to console, don't throw
-      if (err instanceof Error) {
+      if (err instanceof Error && !isAbortError(err)) {
         console.error('Error saving server:', err.message);
       }
     } finally {
@@ -1604,7 +1888,7 @@ export default function SettingsPage() {
       // Refresh tools display
       await fetchServerTools();
     } catch (err) {
-      if (isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')) {
+      if (isNetworkError(err) || isAbortError(err)) {
         setError(`Cannot connect to backend at ${apiBaseUrl}. Make sure the backend is running.`);
       } else {
         const errorMessage = err instanceof Error
@@ -1612,8 +1896,7 @@ export default function SettingsPage() {
           : 'Failed to refresh tools';
         setError(errorMessage);
       }
-      // Only log to console, don't throw
-      if (err instanceof Error) {
+      if (err instanceof Error && !isAbortError(err)) {
         console.error('Error refreshing tools:', err.message);
       }
     } finally {
@@ -3007,7 +3290,61 @@ export default function SettingsPage() {
               </div>
             )}
 
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+              <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                <div>
+                  <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Agent Mode</h2>
+                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                    Choose how the assistant plans and calls tools.
+                  </p>
+                </div>
+                {agentModeSaving && (
+                  <span className="text-xs text-gray-500 dark:text-gray-400">Saving...</span>
+                )}
+              </div>
+              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+                {([
+                  ['react', 'ReAct', 'LLM chooses tools dynamically for each request.'],
+                  ['workflow', 'Workflow', 'Runs the configured tool sequence in order.'],
+                  ['supervisor', 'Supervisor', 'Routes tasks to configured worker agents.'],
+                ] as const).map(([mode, label, description]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => handleSetAgentMode(mode)}
+                    disabled={agentModeSaving}
+                    className={`min-h-[92px] rounded-lg border p-3 text-left transition-colors disabled:opacity-50 ${agentMode === mode
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-950 dark:border-indigo-400 dark:bg-indigo-950/40 dark:text-indigo-100'
+                      : 'border-gray-200 bg-white text-gray-800 hover:border-gray-300 hover:bg-gray-50 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:hover:border-gray-600 dark:hover:bg-gray-800'
+                      }`}
+                  >
+                    <span className="flex items-center justify-between gap-3">
+                      <span className="text-sm font-semibold">{label}</span>
+                      <span className={`h-3 w-3 rounded-full border ${agentMode === mode ? 'border-indigo-600 bg-indigo-600 dark:border-indigo-300 dark:bg-indigo-300' : 'border-gray-300 dark:border-gray-600'}`} />
+                    </span>
+                    <span className="mt-2 block text-xs leading-5 text-gray-500 dark:text-gray-400">{description}</span>
+                  </button>
+                ))}
+              </div>
+              {agentMode === 'react' && (
+                <div className="mt-4 rounded border border-gray-200 bg-gray-50 p-3 text-sm text-gray-700 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-300">
+                  ReAct mode is active. The model can decide which enabled tools to call at runtime.
+                </div>
+              )}
+              {agentMode === 'supervisor' && workers.filter(w => w.is_active && w.tools.length > 0).length < 1 && (
+                <div className="mt-4 rounded border border-yellow-300 bg-yellow-50 p-3 text-sm text-yellow-800 dark:border-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-200">
+                  Supervisor mode requires at least 1 active worker with tools assigned. The system will fall back to ReAct until workers are configured.
+                </div>
+              )}
+              {agentMode === 'workflow' && activeWorkflow && workflowValidation?.valid === false && (
+                <div className="mt-4 rounded border border-red-300 bg-red-50 p-3 text-sm text-red-800 dark:border-red-700 dark:bg-red-900/30 dark:text-red-200">
+                  Workflow validation failed. Fix the tool mappings before using Workflow mode.
+                </div>
+              )}
+            </div>
+
             {/* Supervisor Prompt Editor */}
+            {agentMode === 'supervisor' && (
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
               <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
                 <div>
@@ -3080,38 +3417,452 @@ export default function SettingsPage() {
                 )}
               </div>
             </div>
+            )}
 
-            {/* Agent Mode Toggle */}
-            <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Agent Mode</h2>
-                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
-                    {agentMode === 'react'
-                      ? 'ReAct (Single Agent) — one LLM with direct access to all tools'
-                      : 'Supervisor-Worker — supervisor delegates tasks to specialized workers'}
-                  </p>
+            {agentMode === 'workflow' && (
+              <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-4">
+                <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Workflow Configuration</h2>
+                    <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                      Configure the built-in ordered workflow. The runtime controls step order; LLM calls only fill tool arguments and final wording.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={validateActiveWorkflow}
+                    disabled={workflowSaving || !activeWorkflow}
+                    className="px-3 py-2 rounded bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-sm text-gray-800 dark:text-gray-100 border border-gray-300 dark:border-gray-600 disabled:opacity-50"
+                  >
+                    Validate Workflow
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleToggleAgentMode}
-                  disabled={agentModeSaving}
-                  className={`relative inline-flex h-8 w-48 items-center rounded-full transition-colors focus:outline-none ${agentMode === 'supervisor' ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-gray-600'
-                    }`}
-                >
-                  <span className={`inline-block h-6 w-[5.5rem] transform rounded-full bg-white shadow transition-transform text-xs font-semibold flex items-center justify-center ${agentMode === 'supervisor' ? 'translate-x-[5.5rem]' : 'translate-x-1'
-                    }`}>
-                    {agentModeSaving ? '...' : agentMode === 'supervisor' ? 'Supervisor' : 'ReAct'}
-                  </span>
-                </button>
+
+                {workflowLoading ? (
+                  <div className="py-6 text-sm text-app-text-muted">Loading workflows...</div>
+                ) : !activeWorkflow ? (
+                  <div className="mt-4 p-3 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-300 dark:border-yellow-700 rounded text-sm text-yellow-800 dark:text-yellow-200">
+                    No workflow definitions are available. Restart the backend to seed built-in workflows.
+                  </div>
+                ) : (
+                  <div className="mt-4 space-y-5">
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Active Workflow</label>
+                      <select
+                        value={activeWorkflowSlug}
+                        onChange={(e) => handleSetActiveWorkflow(e.target.value)}
+                        disabled={workflowSaving}
+                        className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                      >
+                        {workflows.map((workflow) => (
+                          <option key={workflow.slug} value={workflow.slug}>{workflow.name}</option>
+                        ))}
+                      </select>
+                      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">{activeWorkflow.description}</p>
+                    </div>
+
+                    <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+                      <div className="mb-3 flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Tool Sequence</h3>
+                          <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                            Steps run top to bottom. Mark a step as chartable-only when it should run conditionally, such as a visualization step.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={addWorkflowStep}
+                          disabled={workflowSaving}
+                          className="px-3 py-2 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-sm disabled:opacity-50"
+                        >
+                          Add Step
+                        </button>
+                      </div>
+                      <div className="space-y-3">
+                        {workflowDraftSteps.map((step, index) => {
+                          const execution = normalizedStepExecution(step);
+                          const retry = normalizedStepRetry(step);
+                          const previousSteps = workflowDraftSteps.slice(0, index);
+                          return (
+                          <div key={step.id || index} className="rounded border border-gray-200 dark:border-gray-700 p-3 bg-gray-50 dark:bg-gray-900">
+                            <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
+                              <div className="flex items-center gap-2 lg:w-28">
+                                <span className="inline-flex h-7 w-7 items-center justify-center rounded bg-gray-200 dark:bg-gray-700 text-xs font-semibold text-gray-700 dark:text-gray-200">
+                                  {index + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => moveWorkflowStep(index, -1)}
+                                  disabled={workflowSaving || index === 0}
+                                  className="px-2 py-1 rounded border border-gray-300 dark:border-gray-600 text-xs text-gray-700 dark:text-gray-200 disabled:opacity-40"
+                                  title="Move step up"
+                                >
+                                  Up
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => moveWorkflowStep(index, 1)}
+                                  disabled={workflowSaving || index === workflowDraftSteps.length - 1}
+                                  className="px-2 py-1 rounded border border-gray-300 dark:border-gray-600 text-xs text-gray-700 dark:text-gray-200 disabled:opacity-40"
+                                  title="Move step down"
+                                >
+                                  Down
+                                </button>
+                              </div>
+                              <div className="grid min-w-0 flex-1 grid-cols-1 gap-3">
+                                <div>
+                                  <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Label</label>
+                                  <input
+                                    type="text"
+                                    value={step.label}
+                                    onChange={(e) => updateWorkflowStepDraft(index, { label: e.target.value })}
+                                    onBlur={(e) => updateWorkflowStep(index, { label: e.target.value })}
+                                    disabled={workflowSaving}
+                                    className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Tool</label>
+                                  <select
+                                    value={step.tool || ''}
+                                    onChange={(e) => updateWorkflowStep(index, { tool: e.target.value })}
+                                    disabled={workflowSaving}
+                                    className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                  >
+                                    <option value="">Not selected</option>
+                                    {workflowToolOptions.map((tool) => (
+                                      <option key={`${step.id}-${tool.name}`} value={tool.name}>{tool.label}</option>
+                                    ))}
+                                  </select>
+                                  {workflowToolOptions.length === 0 && (
+                                    <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
+                                      No workflow tools are loaded. Refresh MCP tools or check server/tool visibility.
+                                    </p>
+                                  )}
+                                </div>
+                                <details className="rounded border border-gray-200 bg-white p-3 dark:border-gray-700 dark:bg-gray-800">
+                                  <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-medium text-gray-800 dark:text-gray-100">
+                                    <span>Step options</span>
+                                    <span className="rounded bg-gray-100 px-2 py-0.5 text-xs font-normal text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+                                      {execution.mode === 'foreach' ? 'For each item' : 'Single call'}
+                                    </span>
+                                  </summary>
+                                  <div className="mt-3 grid grid-cols-1 gap-3">
+                                <div>
+                                  <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Execution Mode</label>
+                                  <select
+                                    value={execution.mode}
+                                    onChange={(e) => updateWorkflowStep(index, {
+                                      execution: {
+                                        ...execution,
+                                        mode: e.target.value as 'single' | 'foreach',
+                                      },
+                                    })}
+                                    disabled={workflowSaving}
+                                    className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                  >
+                                    <option value="single">Single call</option>
+                                    <option value="foreach">For each item from earlier step</option>
+                                  </select>
+                                </div>
+                                {execution.mode === 'foreach' && (
+                                  <div className="rounded border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-gray-800 p-3 space-y-3">
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Source step</label>
+                                        <select
+                                          value={execution.foreach.source_step_id}
+                                          onChange={(e) => updateWorkflowStep(index, {
+                                            execution: {
+                                              ...execution,
+                                              foreach: { ...execution.foreach, source_step_id: e.target.value },
+                                            },
+                                          })}
+                                          disabled={workflowSaving}
+                                          className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                        >
+                                          <option value="">Select earlier step</option>
+                                          {previousSteps.map((candidate) => (
+                                            <option key={candidate.id} value={candidate.id}>{candidate.label || candidate.id}</option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Extract field/path</label>
+                                        <input
+                                          type="text"
+                                          value={execution.foreach.source_path}
+                                          onChange={(e) => updateWorkflowStepDraft(index, {
+                                            execution: {
+                                              ...execution,
+                                              foreach: { ...execution.foreach, source_path: e.target.value },
+                                            },
+                                          })}
+                                          onBlur={(e) => updateWorkflowStep(index, {
+                                            execution: {
+                                              ...normalizedStepExecution(workflowDraftSteps[index]),
+                                              foreach: { ...normalizedStepExecution(workflowDraftSteps[index]).foreach, source_path: e.target.value },
+                                            },
+                                          })}
+                                          disabled={workflowSaving}
+                                          className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                          placeholder="table_name or $[*].table_name"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Tool argument</label>
+                                        <input
+                                          type="text"
+                                          value={execution.foreach.target_arg}
+                                          onChange={(e) => updateWorkflowStepDraft(index, {
+                                            execution: {
+                                              ...execution,
+                                              foreach: { ...execution.foreach, target_arg: e.target.value },
+                                            },
+                                          })}
+                                          onBlur={(e) => updateWorkflowStep(index, {
+                                            execution: {
+                                              ...normalizedStepExecution(workflowDraftSteps[index]),
+                                              foreach: { ...normalizedStepExecution(workflowDraftSteps[index]).foreach, target_arg: e.target.value },
+                                            },
+                                          })}
+                                          disabled={workflowSaving}
+                                          className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                          placeholder="table_name"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Max items</label>
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          max={50}
+                                          value={execution.foreach.max_items}
+                                          onChange={(e) => updateWorkflowStep(index, {
+                                            execution: {
+                                              ...execution,
+                                              foreach: { ...execution.foreach, max_items: Math.max(1, Math.min(50, Number(e.target.value) || 1)) },
+                                            },
+                                          })}
+                                          disabled={workflowSaving}
+                                          className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                                        />
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Static arguments JSON</label>
+                                      <textarea
+                                        defaultValue={JSON.stringify(execution.foreach.static_args || {}, null, 2)}
+                                        onBlur={(e) => {
+                                          const parsed = parseStaticArgs(e.target.value);
+                                          if (parsed === null) {
+                                            setWorkflowError('Static arguments must be a JSON object.');
+                                            return;
+                                          }
+                                          setWorkflowError(null);
+                                          updateWorkflowStep(index, {
+                                            execution: {
+                                              ...normalizedStepExecution(workflowDraftSteps[index]),
+                                              foreach: { ...normalizedStepExecution(workflowDraftSteps[index]).foreach, static_args: parsed },
+                                            },
+                                          });
+                                        }}
+                                        disabled={workflowSaving}
+                                        rows={2}
+                                        className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm font-mono"
+                                        placeholder={'{"limit": 5}'}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                                <div>
+                                  <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Instruction for argument generation</label>
+                                  <textarea
+                                    value={step.instruction || ''}
+                                    onChange={(e) => updateWorkflowStepDraft(index, { instruction: e.target.value })}
+                                    onBlur={(e) => updateWorkflowStep(index, { instruction: e.target.value })}
+                                    disabled={workflowSaving}
+                                    rows={2}
+                                    className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 text-sm"
+                                  />
+                                </div>
+                                <div className="grid grid-cols-1 gap-3 rounded border border-gray-200 bg-gray-50 p-3 dark:border-gray-700 dark:bg-gray-900 md:grid-cols-[minmax(0,1fr)_160px]">
+                                  <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(retry.enabled)}
+                                      onChange={(e) => updateWorkflowStep(index, {
+                                        retry: { ...retry, enabled: e.target.checked },
+                                      })}
+                                      disabled={workflowSaving}
+                                      className="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
+                                    />
+                                    <span>Retry failed tool calls</span>
+                                  </label>
+                                  <div>
+                                    <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">Max attempts</label>
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={5}
+                                      value={retry.max_attempts}
+                                      onChange={(e) => updateWorkflowStep(index, {
+                                        retry: {
+                                          ...retry,
+                                          max_attempts: Math.max(1, Math.min(5, Number(e.target.value) || 1)),
+                                        },
+                                      })}
+                                      disabled={workflowSaving || !retry.enabled}
+                                      className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 disabled:opacity-60"
+                                    />
+                                  </div>
+                                </div>
+                                <div className="flex items-center justify-between gap-3">
+                                  <label className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                                    <input
+                                      type="checkbox"
+                                      checked={Boolean(step.run_if_chartable)}
+                                      onChange={(e) => updateWorkflowStep(index, { run_if_chartable: e.target.checked })}
+                                      disabled={workflowSaving}
+                                      className="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
+                                    />
+                                    <span>Run only when chartable</span>
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeWorkflowStep(index)}
+                                    disabled={workflowSaving}
+                                    className="px-3 py-1.5 rounded border border-red-300 dark:border-red-700 text-sm text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-900/20 disabled:opacity-50"
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
+                                  </div>
+                                </details>
+                              </div>
+                            </div>
+                          </div>
+                          );
+                        })}
+                        {workflowDraftSteps.length === 0 && (
+                          <div className="rounded border border-dashed border-gray-300 dark:border-gray-600 p-4 text-sm text-gray-500 dark:text-gray-400">
+                            No steps configured. Add at least one tool step.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-3">Visualization Rules</h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {([
+                          ['enabled', 'Enable visualization step'],
+                          ['auto_when_chartable', 'Generate when result is chartable'],
+                          ['respect_user_no_chart', 'Respect text-only requests'],
+                          ['require_explicit_chart_request', 'Require explicit chart request'],
+                        ] as const).map(([key, label]) => (
+                          <label key={key} className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(activeWorkflow.definition.visualization[key])}
+                              onChange={(e) => updateActiveWorkflowDefinition({
+                                visualization: { ...activeWorkflow.definition.visualization, [key]: e.target.checked },
+                              })}
+                              disabled={workflowSaving}
+                              className="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>{label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-3">Final Answer</h3>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {([
+                          ['include_sql', 'Include SQL'],
+                          ['include_table', 'Include result table'],
+                          ['include_visualization_note', 'Include visualization note'],
+                        ] as const).map(([key, label]) => (
+                          <label key={key} className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(activeWorkflow.definition.final_answer[key])}
+                              onChange={(e) => updateActiveWorkflowDefinition({
+                                final_answer: { ...activeWorkflow.definition.final_answer, [key]: e.target.checked },
+                              })}
+                              disabled={workflowSaving}
+                              className="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>{label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-gray-200 dark:border-gray-700 pt-4">
+                      <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-3">Limits</h3>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Max tool calls</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={25}
+                            value={activeWorkflow.definition.limits.max_tool_calls}
+                            onChange={(e) => updateActiveWorkflowDefinition({
+                              limits: { ...activeWorkflow.definition.limits, max_tool_calls: Number(e.target.value) || 1 },
+                            })}
+                            disabled={workflowSaving}
+                            className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Timeout seconds</label>
+                          <input
+                            type="number"
+                            min={10}
+                            max={600}
+                            value={activeWorkflow.definition.limits.timeout_seconds}
+                            onChange={(e) => updateActiveWorkflowDefinition({
+                              limits: { ...activeWorkflow.definition.limits, timeout_seconds: Number(e.target.value) || 120 },
+                            })}
+                            disabled={workflowSaving}
+                            className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {(workflowError || workflowSuccess || workflowValidation) && (
+                      <div className="border-t border-gray-200 dark:border-gray-700 pt-4 space-y-2">
+                        {workflowError && <div className="text-sm text-red-600 dark:text-red-400">{workflowError}</div>}
+                        {workflowSuccess && <div className="text-sm text-green-600 dark:text-green-400">{workflowSuccess}</div>}
+                        {workflowValidation && (
+                          <div className={`p-3 rounded border text-sm ${workflowValidation.valid ? 'bg-green-50 dark:bg-green-900/30 border-green-300 dark:border-green-700 text-green-800 dark:text-green-200' : 'bg-red-50 dark:bg-red-900/30 border-red-300 dark:border-red-700 text-red-800 dark:text-red-200'}`}>
+                            <div className="font-medium">{workflowValidation.valid ? 'Workflow is valid.' : 'Workflow has errors.'}</div>
+                            {workflowValidation.errors.length > 0 && (
+                              <ul className="mt-2 list-disc pl-5">
+                                {workflowValidation.errors.map((item) => <li key={item}>{item}</li>)}
+                              </ul>
+                            )}
+                            {workflowValidation.warnings.length > 0 && (
+                              <ul className="mt-2 list-disc pl-5">
+                                {workflowValidation.warnings.map((item) => <li key={item}>{item}</li>)}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              {agentMode === 'supervisor' && workers.filter(w => w.is_active && w.tools.length > 0).length < 1 && (
-                <div className="mt-3 p-3 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-300 dark:border-yellow-700 rounded text-sm text-yellow-800 dark:text-yellow-200">
-                  ⚠️ Supervisor mode requires at least 1 active worker with tools assigned. The system will fall back to ReAct until workers are configured.
-                </div>
-              )}
-            </div>
+            )}
 
+            {agentMode === 'supervisor' && (
+            <>
             {/* Add Worker Form */}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow">
               <button
@@ -3680,6 +4431,8 @@ export default function SettingsPage() {
                   );
                 })}
               </div>
+            )}
+            </>
             )}
           </div>
         )

@@ -5,6 +5,7 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime
 import os
+import json
 
 from app.config import settings
 
@@ -197,6 +198,20 @@ class AppSetting(Base):
     value = Column(Text, nullable=True)
 
 
+class WorkflowDefinition(Base):
+    __tablename__ = "workflow_definitions"
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    slug = Column(String(255), nullable=False, unique=True, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    is_builtin = Column(Boolean, default=False, nullable=False)
+    is_enabled = Column(Boolean, default=True, nullable=False)
+    definition_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
 # Admin: model configs for dropdown selection (model_id, enabled, text_input, image_input, pdf_input, web_search)
 class ModelConfig(Base):
     __tablename__ = "model_configs"
@@ -319,6 +334,7 @@ ORACLE_SEQUENCE_ID_TABLES = [
     ("chat_message_attachments", "T2E_MSG_ATTACH_ID_SEQ", "T2E_MSG_ATTACH_BI"),
     ("sql_sandbox_versions", "T2E_SQL_SB_VER_ID_SEQ", "T2E_SQL_SB_VER_BI"),
     ("model_configs", "T2E_MODEL_CONFIGS_ID_SEQ", "T2E_MODEL_CONFIGS_BI"),
+    ("workflow_definitions", "T2E_WORKFLOW_DEF_ID_SEQ", "T2E_WORKFLOW_DEF_BI"),
 ]
 
 
@@ -438,6 +454,8 @@ async def init_db():
             await migrate_mcp_tool_approval_config_table(conn)
             # Create app_settings table if it doesn't exist
             await migrate_app_settings_table(conn)
+            # Create workflow_definitions table if it doesn't exist
+            await migrate_workflow_definitions_table(conn)
             # Create model_configs table if it doesn't exist
             await migrate_model_config_table(conn)
             # Create worker_agents and worker_agent_tool_mappings tables if they don't exist
@@ -450,6 +468,8 @@ async def init_db():
         await seed_app_settings_defaults_v2()
         # Seed agent_mode default
         await seed_agent_mode_default()
+        # Seed built-in workflow definitions
+        await seed_builtin_workflows()
         print("[INIT_DB] Database initialization and migration completed")
     except Exception as e:
         print(f"[INIT_DB] Error during database initialization: {e}")
@@ -762,6 +782,24 @@ async def migrate_app_settings_table(conn):
         traceback.print_exc()
 
 
+async def migrate_workflow_definitions_table(conn):
+    """Create workflow_definitions table if it doesn't exist."""
+    try:
+        def table_exists(sync_conn):
+            inspector = inspect(sync_conn)
+            return "workflow_definitions" in [n.lower() for n in inspector.get_table_names()]
+
+        if not await conn.run_sync(table_exists):
+            await conn.run_sync(lambda sync_conn: WorkflowDefinition.__table__.create(sync_conn, checkfirst=True))
+            print("[MIGRATION] Created workflow_definitions table")
+        else:
+            print("[MIGRATION] workflow_definitions table already exists")
+    except Exception as e:
+        print(f"[MIGRATION] migrate_workflow_definitions_table: {e}")
+        import traceback
+        traceback.print_exc()
+
+
 async def migrate_model_config_table(conn):
     """Create model_configs table if it doesn't exist."""
     try:
@@ -951,6 +989,55 @@ async def seed_agent_mode_default():
         except Exception as e:
             await session.rollback()
             print(f"[INIT_DB] Warning: could not seed agent_mode: {e}")
+
+
+async def seed_builtin_workflows():
+    """Seed built-in workflow definitions used by Workflow agent mode."""
+    from sqlalchemy import select as sa_select
+    from app.workflows.builtins import BUILTIN_WORKFLOWS
+
+    async with AsyncSessionLocal() as session:
+        try:
+            for item in BUILTIN_WORKFLOWS:
+                result = await session.execute(
+                    sa_select(WorkflowDefinition).where(WorkflowDefinition.slug == item["slug"])
+                )
+                row = result.scalar_one_or_none()
+                if row is None:
+                    session.add(WorkflowDefinition(
+                        slug=item["slug"],
+                        name=item["name"],
+                        description=item.get("description") or "",
+                        is_builtin=True,
+                        is_enabled=True,
+                        definition_json=item["definition_json"],
+                    ))
+                    print(f"[INIT_DB] Seeded workflow={item['slug']}")
+                elif row.is_builtin:
+                    row.name = item["name"]
+                    row.description = item.get("description") or ""
+                    row.is_enabled = True
+                    try:
+                        existing_definition = json.loads(row.definition_json or "{}")
+                    except Exception:
+                        existing_definition = {}
+                    existing_steps = existing_definition.get("steps")
+                    existing_tools = existing_definition.get("tools") if isinstance(existing_definition.get("tools"), dict) else {}
+                    has_configured_legacy_tools = any((value or "").strip() for value in existing_tools.values())
+                    if not isinstance(existing_steps, list) and not has_configured_legacy_tools:
+                        row.definition_json = item["definition_json"]
+            existing = await session.execute(
+                sa_select(AppSetting).where(AppSetting.key == "active_workflow_slug")
+            )
+            if existing.scalar_one_or_none() is None:
+                session.add(AppSetting(
+                    key="active_workflow_slug",
+                    value="nl2sql_optional_visualization",
+                ))
+            await session.commit()
+        except Exception as e:
+            await session.rollback()
+            print(f"[INIT_DB] Warning: could not seed built-in workflows: {e}")
 
 
 async def seed_app_settings_defaults_v2():

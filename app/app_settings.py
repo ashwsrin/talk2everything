@@ -17,6 +17,7 @@ KEYS = (
     # Custom system prompt
     "system_prompt",
     "agent_mode",
+    "active_workflow_slug",
     # Supervisor prompt for Supervisor-Worker mode
     "supervisor_prompt",
     "execution_details_enabled",
@@ -30,6 +31,7 @@ KEYS = (
 DEFAULTS = {
     "system_prompt": lambda: "",
     "agent_mode": lambda: "react",  # default = ReAct single-agent mode
+    "active_workflow_slug": lambda: "nl2sql_optional_visualization",
     "supervisor_prompt": lambda: "",
     "execution_details_enabled": lambda: "true",
     "sql_sandbox_enabled": lambda: "true",

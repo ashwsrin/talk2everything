@@ -18,7 +18,7 @@ import tempfile
 import zipfile
 
 from app.config import settings
-from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization
+from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization, WorkflowDefinition
 from app.mcp_manager import mcp_manager, _sanitize_tool_name_for_oci
 from app.tool_visibility import is_tool_enabled, set_tool_visibility
 from app.tool_description import (
@@ -45,6 +45,8 @@ from app.services.title_generator import generate_and_save_conversation_title, g
 from app.services.dashboard_explainer import generate_visualization_explanation
 from app.services.nl2sql_suggestions import generate_nl2sql_suggestions
 from app.app_settings import get_app_settings, set_app_settings
+from app.workflows.schemas import WorkflowDefinitionConfig
+from app.workflows.validator import validate_workflow_config
 from app.a2a_fusion import (
     build_a2a_headers,
     resolve_a2a_auth_token,
@@ -240,6 +242,46 @@ def _ensure_nl2sql_result_cap_notice(text: str, artifacts: Optional[Dict[str, An
     if "more records exist" in normalized and ("capped" in normalized or "first 100 rows" in normalized):
         return text
     return f"{(text or '').rstrip()}\n\n{notice}".strip()
+
+
+def _nl2sql_result_table_block(artifacts: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(artifacts, dict):
+        return ""
+    rows = artifacts.get("result_rows")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return ""
+    columns = list(rows[0].keys())
+    table_json = json.dumps(
+        {"_sandboxTable": True, "columns": columns, "data": rows},
+        default=_safe_json_default,
+    )
+    return (
+        f"### Complete Results ({len(rows)} rows)\n\n"
+        "```json\n"
+        f"{table_json}\n"
+        "```"
+    )
+
+
+def _ensure_complete_nl2sql_result_table(text: str, artifacts: Optional[Dict[str, Any]]) -> str:
+    table_block = _nl2sql_result_table_block(artifacts)
+    if not table_block:
+        return text
+    if '"_sandboxTable": true' in (text or ""):
+        return text
+
+    raw = (text or "").strip()
+    table_pattern = re.compile(
+        r"(?m)(^\|.*\|\s*\n^\|[\s:|.-]+\|\s*\n(?:^\|.*\|\s*\n?)+)"
+    )
+    match = table_pattern.search(raw)
+    if match:
+        return f"{raw[:match.start()].rstrip()}\n\n{table_block}\n\n{raw[match.end():].lstrip()}".strip()
+
+    viz_heading = re.search(r"(?im)^##\s+The Visualization\s*$", raw)
+    if viz_heading:
+        return f"{raw[:viz_heading.start()].rstrip()}\n\n{table_block}\n\n{raw[viz_heading.start():].lstrip()}".strip()
+    return f"{raw.rstrip()}\n\n{table_block}".strip()
 
 
 def _is_vega_lite_spec(value: Any) -> bool:
@@ -594,6 +636,10 @@ def _build_assistant_execution_metadata(
             meta["supervisor_prompt"] = capture["supervisor_prompt"]
         if capture.get("worker_executions"):
             meta["worker_executions"] = capture["worker_executions"]
+        if capture.get("workflow_steps"):
+            meta["workflow_steps"] = capture["workflow_steps"]
+        if capture.get("workflow_visualization"):
+            meta["workflow_visualization"] = capture["workflow_visualization"]
         if isinstance(capture.get("nl2sql_artifacts"), dict):
             meta["nl2sql_artifacts"] = capture["nl2sql_artifacts"]
         if isinstance(capture.get("clarification_context_used"), list) and capture.get("clarification_context_used"):
@@ -603,12 +649,64 @@ def _build_assistant_execution_metadata(
         if capture.get("resolved_timeframe"):
             meta["resolved_timeframe"] = capture["resolved_timeframe"]
     try:
-        graph_mermaid = get_graph_mermaid()
+        graph_mermaid = ""
+        if isinstance(capture, dict) and capture.get("mode") == "workflow":
+            graph_mermaid = _workflow_steps_mermaid(capture.get("workflow_steps"))
+        if not graph_mermaid:
+            graph_mermaid = get_graph_mermaid()
         if graph_mermaid:
             meta["graph_mermaid"] = graph_mermaid
     except Exception:
         pass
     return meta
+
+
+def _workflow_steps_mermaid(workflow_steps: Any) -> str:
+    if not isinstance(workflow_steps, list):
+        return ""
+    tool_steps = [
+        step for step in workflow_steps
+        if isinstance(step, dict) and step.get("type") == "tool"
+    ]
+    final_steps = [
+        step for step in workflow_steps
+        if isinstance(step, dict) and step.get("id") == "final_answer"
+    ]
+    if not tool_steps and not final_steps:
+        return ""
+
+    lines = [
+        "---",
+        "config:",
+        "  flowchart:",
+        "    curve: linear",
+        "---",
+        "graph TD;",
+        '  __start__(["__start__"])',
+    ]
+    prev = "__start__"
+    for index, step in enumerate(tool_steps, start=1):
+        node_id = f"step_{index}"
+        label = str(step.get("id") or f"Step {index}").replace('"', "'")
+        tool_name = str(step.get("tool_name") or "").replace('"', "'")
+        status = str(step.get("status") or "").replace('"', "'")
+        display = f"{index}. {label}"
+        if tool_name:
+            display += f"<br/>{tool_name}"
+        if status:
+            display += f"<br/>{status}"
+        lines.append(f'  {node_id}["{display}"]')
+        lines.append(f"  {prev} --> {node_id};")
+        prev = node_id
+    if final_steps:
+        status = str(final_steps[-1].get("status") or "").replace('"', "'")
+        display = "Final answer" + (f"<br/>{status}" if status else "")
+        lines.append(f'  final_answer["{display}"]')
+        lines.append(f"  {prev} --> final_answer;")
+        prev = "final_answer"
+    lines.append('  __end__(["__end__"])')
+    lines.append(f"  {prev} --> __end__;")
+    return "\n".join(lines)
 
 
 def _collect_nl2sql_tool_context(
@@ -2203,24 +2301,126 @@ async def explain_dashboard_visualization(body: DashboardExplainRequest):
     return explanation
 
 
-# --- Agent Mode (react / supervisor) ---
+# --- Agent Mode (react / supervisor / workflow) ---
 
 @router.get("/agent-mode")
 async def get_agent_mode():
     """Get the current agent mode."""
     data = await get_app_settings()
-    return {"mode": data.get("agent_mode", "react")}
+    return {
+        "mode": data.get("agent_mode", "react"),
+        "active_workflow_slug": data.get("active_workflow_slug", "nl2sql_optional_visualization"),
+    }
 
 
 @router.put("/agent-mode")
 async def set_agent_mode(body: dict):
-    """Set agent mode to 'react' or 'supervisor'. Triggers graph rebuild."""
+    """Set agent mode to 'react', 'supervisor', or 'workflow'. Triggers graph rebuild."""
     mode = (body.get("mode") or "").strip().lower()
-    if mode not in ("react", "supervisor"):
-        raise HTTPException(status_code=400, detail="mode must be 'react' or 'supervisor'")
+    if mode not in ("react", "supervisor", "workflow"):
+        raise HTTPException(status_code=400, detail="mode must be 'react', 'supervisor', or 'workflow'")
     await set_app_settings({"agent_mode": mode})
     await ensure_graph_uses_current_tools()
-    return {"mode": mode}
+    return await get_agent_mode()
+
+
+def _parse_workflow_definition(row: WorkflowDefinition) -> WorkflowDefinitionConfig:
+    try:
+        raw = json.loads(row.definition_json or "{}")
+        return WorkflowDefinitionConfig.model_validate(raw)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Invalid workflow definition for {row.slug}: {e}")
+
+
+def _workflow_to_response(row: WorkflowDefinition, active_slug: str | None = None) -> Dict[str, Any]:
+    config = _parse_workflow_definition(row)
+    return {
+        "id": row.id,
+        "slug": row.slug,
+        "name": row.name,
+        "description": row.description or "",
+        "is_builtin": bool(row.is_builtin),
+        "is_enabled": bool(row.is_enabled),
+        "is_active": row.slug == active_slug,
+        "definition": config.model_dump(),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.get("/workflows")
+async def get_workflows(db: AsyncSession = Depends(get_db)):
+    data = await get_app_settings()
+    active_slug = data.get("active_workflow_slug", "nl2sql_optional_visualization")
+    result = await db.execute(select(WorkflowDefinition).order_by(WorkflowDefinition.id))
+    rows = result.scalars().all()
+    return {
+        "active_workflow_slug": active_slug,
+        "workflows": [_workflow_to_response(row, active_slug) for row in rows],
+    }
+
+
+@router.get("/workflows/tools")
+async def get_workflow_tools():
+    from app.agent import get_all_tools
+    tools = []
+    for tool in get_all_tools():
+        tools.append({
+            "name": tool.name,
+            "description": getattr(tool, "description", "") or "",
+        })
+    return {"tools": tools}
+
+
+@router.get("/workflows/{workflow_id}")
+async def get_workflow(workflow_id: int, db: AsyncSession = Depends(get_db)):
+    data = await get_app_settings()
+    row = (await db.execute(select(WorkflowDefinition).where(WorkflowDefinition.id == workflow_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    return _workflow_to_response(row, data.get("active_workflow_slug"))
+
+
+@router.put("/workflows/{workflow_id}")
+async def update_workflow(workflow_id: int, body: dict, db: AsyncSession = Depends(get_db)):
+    row = (await db.execute(select(WorkflowDefinition).where(WorkflowDefinition.id == workflow_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+
+    config = _parse_workflow_definition(row).safe_update(body.get("definition") if isinstance(body.get("definition"), dict) else body)
+    row.definition_json = json.dumps(config.model_dump(), default=_safe_json_default)
+    row.updated_at = datetime.utcnow()
+    if isinstance(body.get("is_enabled"), bool):
+        row.is_enabled = bool(body["is_enabled"])
+    await db.commit()
+    await db.refresh(row)
+    await ensure_graph_uses_current_tools()
+    data = await get_app_settings()
+    return _workflow_to_response(row, data.get("active_workflow_slug"))
+
+
+@router.post("/workflows/{workflow_id}/validate")
+async def validate_workflow(workflow_id: int, db: AsyncSession = Depends(get_db)):
+    row = (await db.execute(select(WorkflowDefinition).where(WorkflowDefinition.id == workflow_id))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    config = _parse_workflow_definition(row)
+    from app.agent import get_all_tools
+    tool_names = {tool.name for tool in get_all_tools()}
+    return validate_workflow_config(config, tool_names)
+
+
+@router.put("/workflows/active/{slug}")
+async def set_active_workflow(slug: str, db: AsyncSession = Depends(get_db)):
+    clean_slug = (slug or "").strip()
+    row = (await db.execute(select(WorkflowDefinition).where(WorkflowDefinition.slug == clean_slug))).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    if not row.is_enabled:
+        raise HTTPException(status_code=400, detail="Workflow is disabled")
+    await set_app_settings({"active_workflow_slug": clean_slug})
+    await ensure_graph_uses_current_tools()
+    return {"active_workflow_slug": clean_slug}
 
 
 async def _rebuild_graph_if_supervisor():
@@ -3818,6 +4018,10 @@ async def chat_endpoint(request: dict, background_tasks: BackgroundTasks):
                             final_text,
                             capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
                         )
+                        final_text = _ensure_complete_nl2sql_result_table(
+                            final_text,
+                            capture.get("nl2sql_artifacts") if isinstance(capture.get("nl2sql_artifacts"), dict) else None,
+                        )
                     pending_interrupt_type = _interrupt_type(pending_interrupt) if pending_interrupt else None
                     if pending_interrupt and pending_interrupt_type == "clarification":
                         final_text = str(pending_interrupt.get("question") or "").strip() or final_text
@@ -4148,6 +4352,10 @@ async def chat_resume_endpoint(request: dict):
                             user_question=primary_user_question,
                         )
                         final_text = _ensure_nl2sql_result_cap_notice(
+                            final_text,
+                            execution_capture.get("nl2sql_artifacts") if isinstance(execution_capture.get("nl2sql_artifacts"), dict) else None,
+                        )
+                        final_text = _ensure_complete_nl2sql_result_table(
                             final_text,
                             execution_capture.get("nl2sql_artifacts") if isinstance(execution_capture.get("nl2sql_artifacts"), dict) else None,
                         )
