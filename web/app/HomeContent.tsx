@@ -12,9 +12,11 @@ function parseConversationId(param: string | null): number | null {
   return Number.isNaN(num) ? null : num;
 }
 
+type ConversationFilter = 'all' | 'standard' | number;
+
 export default function HomeContent() {
   const [isSidebarExpanded, setIsSidebarExpanded] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(260);
+  const [sidebarWidth, setSidebarWidth] = useState(280);
   const [isResizing, setIsResizing] = useState(false);
   const sidebarRef = useRef<HTMLDivElement>(null);
 
@@ -24,6 +26,10 @@ export default function HomeContent() {
   const refreshConversationsRef = useRef<null | (() => void)>(null);
 
   const currentConversationId = parseConversationId(searchParams.get('conversation'));
+  const agentFilterId = parseConversationId(searchParams.get('agent'));
+  const conversationFilter: ConversationFilter = agentFilterId ?? (
+    searchParams.get('kind') === 'standard' ? 'standard' : 'all'
+  );
 
   const startResizing = (e: React.MouseEvent) => {
     setIsResizing(true);
@@ -73,8 +79,22 @@ export default function HomeContent() {
     handleConversationSelect(null);
   };
 
+  const handleConversationFilterChange = (filter: ConversationFilter) => {
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete('agent');
+    params.delete('kind');
+    params.delete('conversation');
+    if (typeof filter === 'number') {
+      params.set('agent', String(filter));
+    } else if (filter === 'standard') {
+      params.set('kind', 'standard');
+    }
+    const query = params.toString();
+    router.replace(query ? `${pathname ?? '/'}?${query}` : pathname ?? '/', { scroll: false });
+  };
+
   return (
-    <div className="flex flex-col h-screen w-full overflow-hidden bg-app-bg" onMouseUp={stopResizing}>
+    <div className="app-shell flex h-screen w-full flex-col overflow-hidden bg-app-bg" onMouseUp={stopResizing}>
       <Header />
       <div className="flex flex-1 overflow-hidden relative">
         {isSidebarExpanded && (
@@ -86,6 +106,8 @@ export default function HomeContent() {
             <Sidebar
               onToggle={() => setIsSidebarExpanded(false)}
               currentConversationId={currentConversationId}
+              conversationFilter={conversationFilter}
+              onConversationFilterChange={handleConversationFilterChange}
               onConversationSelect={handleConversationSelect}
               onNewConversation={handleNewConversation}
               onRegisterRefresh={(refresh) => {

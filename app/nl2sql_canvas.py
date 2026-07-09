@@ -5,6 +5,11 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from app.sql_business_reasoning import (
+    build_query_semantics,
+    build_sql_business_reasoning,
+)
+
 
 NL2SQL_TOOL_SUFFIXES = (
     "list_subject_areas",
@@ -790,6 +795,11 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
             payload["chart_data"] = []
             payload["anomalies"] = []
             payload["message"] = "SQL execution completed but returned no rows."
+            payload["query_semantics"] = build_query_semantics(
+                sql=sql_query,
+                rows=rows,
+            )
+            payload["sql_reasoning"] = build_sql_business_reasoning(sql=sql_query, rows=rows)
             return payload
 
         entity_field = _find_entity_field(rows)
@@ -865,6 +875,9 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
                 "row_count": returned_row_count,
                 "entity_field": entity_field,
                 "value_field": numeric_field,
+                "dimension_fields": [
+                    field for field in (entity_field, secondary_dimension_field) if field
+                ],
                 "table_name": sql_tables[0] if sql_tables else None,
                 "lineage_entry": {
                     "kind": "sql_execution",
@@ -877,6 +890,22 @@ def build_nl2sql_state_snapshot(tool_name: str, args: Dict[str, Any], result: An
                     "timestamp": _iso_utc_now(),
                 },
             }
+        )
+        payload["query_semantics"] = build_query_semantics(
+            sql=sql_query,
+            rows=rows,
+            value_field=numeric_field,
+            entity_field=entity_field,
+            secondary_dimension_field=secondary_dimension_field,
+            dimension_fields=payload.get("dimension_fields"),
+        )
+        payload["sql_reasoning"] = build_sql_business_reasoning(
+            sql=sql_query,
+            rows=rows,
+            value_field=numeric_field,
+            entity_field=entity_field,
+            secondary_dimension_field=secondary_dimension_field,
+            dimension_fields=payload.get("dimension_fields"),
         )
         return payload
 
@@ -1021,6 +1050,9 @@ def merge_nl2sql_artifacts(
         "message": "message",
         "entity_field": "entity_field",
         "value_field": "value_field",
+        "dimension_fields": "dimension_fields",
+        "query_semantics": "query_semantics",
+        "sql_reasoning": "sql_reasoning",
         "run_status": "run_status",
     }
     for source_key, target_key in field_map.items():
@@ -1037,6 +1069,22 @@ def merge_nl2sql_artifacts(
         merged.get("sample_previews"),
         snapshot.get("sample_previews"),
     )
+    if merged.get("sql"):
+        semantics_kwargs = {
+            "sql": str(merged.get("sql") or ""),
+            "rows": merged.get("result_rows"),
+            "value_field": str(merged.get("value_field") or "") or None,
+            "entity_field": str(merged.get("entity_field") or "") or None,
+            "dimension_fields": merged.get("dimension_fields"),
+            "metadata_columns": merged.get("metadata_columns"),
+            "working_tables": merged.get("working_tables"),
+        }
+        query_semantics = build_query_semantics(**semantics_kwargs)
+        sql_reasoning = build_sql_business_reasoning(**semantics_kwargs)
+        if query_semantics:
+            merged["query_semantics"] = query_semantics
+        if sql_reasoning:
+            merged["sql_reasoning"] = sql_reasoning
 
     lineage_entry = snapshot.get("lineage_entry")
     if isinstance(lineage_entry, dict):
@@ -1060,16 +1108,106 @@ def merge_nl2sql_artifacts(
     return merged
 
 
-def _extract_columns_from_metadata_text(value: Any) -> List[Dict[str, str]]:
+def _extract_business_label(comment: str, annotations: str) -> str:
+    for text in (annotations, comment):
+        match = re.search(
+            r"(?:business|display|glossary|semantic)[ _.-]*(?:label|name)\s*[:=]\s*([^,;|]+)",
+            text or "",
+            flags=re.IGNORECASE,
+        )
+        if match:
+            return re.sub(r"\s+", " ", match.group(1)).strip()[:100]
+    return ""
+
+
+def _normalize_metadata_column(item: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get("name") or item.get("column_name") or item.get("COLUMN_NAME") or "").strip()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", name):
+        return None
+    data_type = str(item.get("type") or item.get("data_type") or item.get("DATA_TYPE") or "").strip()
+    comment = str(
+        item.get("comment") or item.get("comments") or item.get("description")
+        or item.get("COMMENTS") or ""
+    ).strip()
+    annotations_value = item.get("annotations") or item.get("annotation") or item.get("ANNOTATIONS") or ""
+    annotations = json.dumps(annotations_value) if isinstance(annotations_value, dict) else str(annotations_value).strip()
+    annotation_label = ""
+    if isinstance(annotations_value, dict):
+        normalized_annotations = {
+            str(key).strip().lower().replace(" ", "_"): value
+            for key, value in annotations_value.items()
+        }
+        annotation_label = str(
+            normalized_annotations.get("business_label")
+            or normalized_annotations.get("display_name")
+            or normalized_annotations.get("glossary_label")
+            or normalized_annotations.get("semantic_label")
+            or ""
+        ).strip()
+    business_label = str(
+        item.get("business_label") or item.get("display_name")
+        or item.get("glossary_label") or item.get("semantic_label") or ""
+    ).strip() or annotation_label or _extract_business_label(comment, annotations)
+    column: Dict[str, Any] = {"name": name, "type": data_type}
+    nullable = item.get("nullable") if "nullable" in item else item.get("NULLABLE")
+    if nullable is not None:
+        column["nullable"] = str(nullable).strip()
+    if comment and comment.lower() != "(no description)":
+        column["comment"] = re.sub(r"\s+", " ", comment)[:500]
+    if annotations and annotations.lower() not in {"-", "n/a"}:
+        column["annotations"] = annotations_value if isinstance(annotations_value, dict) else annotations[:500]
+    if business_label:
+        column["business_label"] = re.sub(r"\s+", " ", business_label)[:100]
+    return column
+
+
+def _structured_metadata_columns(value: Any) -> List[Dict[str, Any]]:
+    parsed = _parse_json_maybe(value)
+    candidates: List[Any] = []
+    if isinstance(parsed, list):
+        candidates = parsed
+    elif isinstance(parsed, dict):
+        for key in ("columns", "metadata_columns", "column_metadata", "fields"):
+            if isinstance(parsed.get(key), list):
+                candidates.extend(parsed[key])
+        if not candidates:
+            candidates = [parsed]
+    return [column for column in (_normalize_metadata_column(item) for item in candidates) if column]
+
+
+def _extract_columns_from_metadata_text(value: Any) -> List[Dict[str, Any]]:
+    structured = _structured_metadata_columns(value)
+    if structured:
+        return structured[:50]
+
     text = value if isinstance(value, str) else json.dumps(value) if isinstance(value, (dict, list)) else str(value or "")
-    columns: List[Dict[str, str]] = []
+    columns: List[Dict[str, Any]] = []
     seen: set[str] = set()
-    for match in re.finditer(r"\b([A-Z][A-Z0-9_]{1,})\b(?:\s*[:|-]\s*([A-Za-z0-9_()]+))?", text):
-        name = match.group(1)
-        if name in seen:
+    # The NL2SQL metadata tools return a Markdown table with descriptions and,
+    # on Oracle 23c+, glossary-like column annotations.
+    for raw_line in text.splitlines():
+        parts = [part.strip() for part in raw_line.strip().strip("|").split("|")]
+        if len(parts) < 2:
             continue
+        name = parts[0]
+        if not re.fullmatch(r"[A-Z][A-Z0-9_$#]{1,}", name) or name in seen:
+            continue
+        if name in {"COLUMN", "COLUMN_NAME"}:
+            continue
+        item: Dict[str, Any] = {"name": name, "type": parts[1]}
+        if len(parts) >= 3:
+            item["nullable"] = parts[2]
+        if len(parts) >= 4 and parts[3].lower() != "(no description)":
+            item["comment"] = parts[3].replace("(pipe)", "|")[:500]
+        if len(parts) >= 5 and parts[4].lower() not in {"-", "n/a"}:
+            item["annotations"] = parts[4][:500]
+        label = _extract_business_label(str(item.get("comment") or ""), str(item.get("annotations") or ""))
+        if label:
+            item["business_label"] = label
         seen.add(name)
-        columns.append({"name": name, "type": (match.group(2) or "").strip()})
+        columns.append(item)
         if len(columns) >= 50:
             break
     return columns

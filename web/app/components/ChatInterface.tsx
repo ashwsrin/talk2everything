@@ -8,6 +8,7 @@ import VegaLiteEmbed from './VegaLiteEmbed';
 import SqlSandboxPanel from './SqlSandboxPanel';
 import SqlExportActions from './SqlExportActions';
 import PaginatedTable from './PaginatedTable';
+import AnswerTraceDisclosure, { FollowUpQuestions, LiveAnswerTrace, type AnswerTrace } from './AnswerTraceDisclosure';
 import CompactNL2SQLPanel from './nl2sql/CompactNL2SQLPanel';
 import SchemaPanel from './nl2sql/SchemaPanel';
 import { useApiConfig } from '../contexts/ApiConfigContext';
@@ -306,66 +307,6 @@ const hasPendingInterruptFrame = (chunk: string) =>
   chunk.includes('"type":"pending_agent_selection"') ||
   chunk.includes('"type": "pending_agent_selection"');
 
-function StreamingStatusCard({
-  streamPhase,
-  streamTools,
-}: {
-  streamPhase: string | null;
-  streamTools: Array<{
-    key: string;
-    name: string;
-    status: 'running' | 'completed' | 'error';
-    startedAtMs: number;
-    durationMs?: number;
-  }>;
-}) {
-  const [nowMs, setNowMs] = useState<number>(() => {
-    const firstRunningTool = streamTools.find((tool) => tool.status === 'running');
-    return firstRunningTool?.startedAtMs ?? 0;
-  });
-
-  useEffect(() => {
-    const hasRunningTool = streamTools.some((tool) => tool.status === 'running');
-    if (!hasRunningTool) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
-    return () => window.clearInterval(timer);
-  }, [streamTools]);
-
-  return (
-    <div className="flex justify-start">
-      <div className="bg-app-message-bg rounded-lg px-4 py-3 min-w-[320px] border border-app-border">
-        <div className="flex items-center gap-2 mb-2">
-          <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-black dark:border-white"></div>
-          <p className="text-sm text-black dark:text-white">
-            {streamPhase
-              ? `Phase: ${streamPhase.charAt(0).toUpperCase()}${streamPhase.slice(1)}`
-              : 'Thinking...'}
-          </p>
-        </div>
-        {streamTools.length > 0 && (
-          <div className="space-y-1.5">
-            {streamTools.map((tool) => {
-              const elapsed = tool.status === 'running'
-                ? Math.max(0, Math.round((nowMs - tool.startedAtMs) / 10) / 100)
-                : Math.max(0, Math.round((Number(tool.durationMs || 0) / 1000) * 100) / 100);
-              return (
-                <div key={tool.key} className="text-xs flex items-center justify-between gap-3">
-                  <span className="truncate text-app-text">
-                    {tool.name}
-                  </span>
-                  <span className={`shrink-0 ${tool.status === 'error' ? 'text-red-500' : 'text-app-text-muted'}`}>
-                    {`${elapsed.toFixed(2)}s`}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 type AssistantMessageContentProps = {
   apiBaseUrl: string;
   content: string;
@@ -598,7 +539,7 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
   const normalizedContent = useMemo(() => normalizeAssistantMarkdown(content), [content]);
 
   return (
-    <div className="text-sm">
+    <div className="assistant-content text-sm">
       <ReactMarkdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={markdownComponents}>
         {normalizedContent}
       </ReactMarkdown>
@@ -621,7 +562,9 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
 
 export default function ChatInterface({ conversationId, onConversationCreated, refreshConversations }: ChatInterfaceProps) {
   const { apiBaseUrl, appSettings } = useApiConfig();
+  const answerTraceEnabled = appSettings?.answer_trace_enabled !== false;
   const executionDetailsEnabled = appSettings?.execution_details_enabled !== false;
+  const nl2sqlRightPanelEnabled = appSettings?.nl2sql_right_panel_enabled === true;
   const sqlSandboxEnabled = appSettings?.sql_sandbox_enabled !== false;
   const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   const clipboardImagePasteEnabled = appSettings?.clipboard_image_paste_enabled !== false;
@@ -634,6 +577,16 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const [error, setError] = useState<Error | null>(null);
   const [inputValue, setInputValue] = useState('');
   const [currentConversationId, setCurrentConversationId] = useState<number | null>(conversationId);
+  type AgentConversationContext = {
+    kind: 'standard' | 'agent';
+    read_only: boolean;
+    read_only_reason?: 'outdated' | 'archived' | null;
+    agent?: { id: number; name: string; slug: string; revision_number: number; runtime_type: 'mcp' | 'a2a' };
+    capabilities: { model_selection: boolean; attachments: boolean; web_search: boolean };
+  };
+  const [agentContext, setAgentContext] = useState<AgentConversationContext | null>(null);
+  const isAgentConversation = agentContext?.kind === 'agent';
+  const isAgentReadOnly = Boolean(isAgentConversation && agentContext?.read_only);
   // Attached files (images + PDFs) for the current message; max 6 total
   type AttachmentItem = { id: string; type: 'image' | 'file'; dataUrl: string; mimeType?: string; fileName?: string };
   type SubmitChatMessageOptions = {
@@ -645,6 +598,29 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const MAX_ATTACHMENTS = 6;
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
   const PDF_MIME = 'application/pdf';
+
+  useEffect(() => {
+    setAgentContext(null);
+    setAttachments([]);
+    if (conversationId == null) {
+      setAgentContext({
+        kind: 'standard', read_only: false,
+        capabilities: { model_selection: true, attachments: true, web_search: true },
+      });
+      return;
+    }
+    const controller = new AbortController();
+    fetch(`${apiBaseUrl}/api/conversations/${conversationId}/agent-context`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Unable to load conversation configuration');
+        return response.json();
+      })
+      .then((payload) => setAgentContext(payload))
+      .catch((err) => {
+        if (err?.name !== 'AbortError') setError(err instanceof Error ? err : new Error(String(err)));
+      });
+    return () => controller.abort();
+  }, [conversationId, apiBaseUrl]);
 
   // Ref to track if we're currently sending a message (to prevent reload overwriting local state)
   const isSendingMessage = useRef(false);
@@ -1332,7 +1308,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     });
 
     try {
-      const res = await fetch(`${apiBaseUrl}/api/chat/resume`, {
+      const res = await fetch(`${apiBaseUrl}${isAgentConversation ? '/api/agent-chat/resume' : '/api/chat/resume'}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1454,7 +1430,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       setStreamPhase(null);
       setStreamTools([]);
     }
-  }, [apiBaseUrl, getLatestAnalyticalUserQuestion, handlePendingControlLine, handleStreamEvent, nl2sqlState.isVisible, selectedModelId, setAssistantMessageContent]);
+  }, [apiBaseUrl, getLatestAnalyticalUserQuestion, handlePendingControlLine, handleStreamEvent, isAgentConversation, nl2sqlState.isVisible, selectedModelId, setAssistantMessageContent]);
 
   const handleClarificationSelection = useCallback(async (
     messageId: string,
@@ -2219,6 +2195,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           is_pending: msg.is_pending === true,
           worker_sequence: Array.isArray(msg.worker_sequence) ? msg.worker_sequence : [],
           nl2sql_artifacts: msg.nl2sql_artifacts ?? null,
+          answer_trace: msg.answer_trace ?? null,
           message_kind: typeof msg.message_kind === 'string' ? msg.message_kind : undefined,
           clarification: msg.clarification && typeof msg.clarification === 'object' ? msg.clarification : null,
           clarification_context_used: Array.isArray(msg.clarification_context_used) ? msg.clarification_context_used : [],
@@ -2290,7 +2267,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     const attachmentItems = options.attachmentItems ?? [];
     const hasAttachments = attachmentItems.length > 0;
 
-    if ((!message && !hasAttachments) || isLoading || isResuming) {
+    if ((!message && !hasAttachments) || isLoading || isResuming || isAgentReadOnly || agentContext === null) {
       return;
     }
 
@@ -2396,7 +2373,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       // lastUserMessage.files/images are already deduplicated by dataUrl via imagesToSend/filesToSend
 
       // Send message with conversation ID
-      const response = await fetch(`${apiBaseUrl}/api/chat`, {
+      const response = await fetch(`${apiBaseUrl}${isAgentConversation ? '/api/agent-chat' : '/api/chat'}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2929,8 +2906,19 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   return (
     <div className="relative h-full w-full min-w-0 bg-app-bg xl:flex">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {isAgentConversation && agentContext?.agent && (
+          <div className="app-agent-banner border-b border-app-border bg-app-surface/80 px-6 py-3 backdrop-blur">
+            <div className="mx-auto flex max-w-6xl items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-app-accent">Agents Center</p>
+                <h2 className="truncate text-lg font-semibold text-app-text">{agentContext.agent.name}</h2>
+              </div>
+              <span className="app-runtime-pill rounded-full border border-app-border px-3 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-app-text-muted">{agentContext.agent.runtime_type}</span>
+            </div>
+          </div>
+        )}
         {/* Messages area */}
-        <div className="flex-1 overflow-y-auto px-6 pb-6 pt-2 space-y-4">
+        <div className="chat-message-stream flex-1 space-y-5 overflow-y-auto px-6 pb-8 pt-4">
         {messages.length === 0 && messagesLoading && (
           <div className="space-y-4 animate-pulse">
             {/* Skeleton: 3 alternating user/assistant message bubbles */}
@@ -2943,10 +2931,16 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           </div>
         )}
         {messages.length === 0 && !messagesLoading && (
-          <div className="flex items-center justify-center h-full">
-            <p className="text-gray-500 dark:text-gray-400">
-              Start a conversation by typing a message below.
-            </p>
+          <div className="flex h-full items-center justify-center">
+            <div className="empty-chat-state text-center">
+              <span className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-app-selected-bg text-app-accent">
+                <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M8 10h8M8 14h5m8-2a9 9 0 11-4.2-7.6L21 3v5h-5l1.8-1.8" />
+                </svg>
+              </span>
+              <h2 className="text-lg font-semibold text-app-text">What would you like to explore?</h2>
+              <p className="mt-1 text-sm text-app-text-muted">Ask a question, analyze data, or work with your connected tools.</p>
+            </div>
           </div>
         )}
         {messages.map((message, index) => {
@@ -3009,7 +3003,27 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           const isClarificationRequest = message.role === 'assistant' && (message as any).message_kind === 'clarification_request' && clarification != null;
           const clarificationOptions = Array.isArray(clarification?.options) ? clarification.options : [];
           const clarificationStatus = String(clarification?.status || '').trim().toLowerCase();
-          const isSelectedNL2SQLMessage = hasNL2SQLArtifacts && selectedNL2SQLMessageId === messageId;
+          const isSelectedNL2SQLMessage = nl2sqlRightPanelEnabled && hasNL2SQLArtifacts && selectedNL2SQLMessageId === messageId;
+          const answerTrace = (
+            message.role === 'assistant'
+            && (message as any).answer_trace
+            && typeof (message as any).answer_trace === 'object'
+          ) ? (message as any).answer_trace as AnswerTrace : null;
+          const traceSuggestions = [
+            ...(Array.isArray(answerTrace?.suggestions) ? answerTrace.suggestions : []),
+            ...(Array.isArray(nl2sqlArtifacts?.suggestions) ? nl2sqlArtifacts.suggestions as string[] : []),
+          ];
+          const isLiveAssistantMessage = (
+            message.role === 'assistant'
+            && index === messages.length - 1
+            && (isLoading || isResuming)
+          );
+          const canShowTechnicalDetails = (
+            executionDetailsEnabled
+            && (message as any).is_pending !== true
+            && typeof message.id === 'string'
+            && message.id.startsWith('db-')
+          );
           const isCustomClarificationOpen = customClarificationOpen[messageId] === true;
           const customClarificationDraft = customClarificationDrafts[messageId] || '';
           const customClarificationPlaceholder = clarification?.clarification_type === 'missing_timeframe'
@@ -3019,11 +3033,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           return (
             <div
               key={message.id || `msg-${index}`}
-              className={`flex items-start gap-3 group ${message.role === 'user' ? 'justify-end' : 'justify-start'
+              className={`chat-message-row group mx-auto flex w-full max-w-6xl items-start gap-3 ${message.role === 'user' ? 'justify-end' : 'justify-start'
                 }`}
             >
               {message.role === 'assistant' && (
-                <div className="flex-shrink-0 w-8 h-8 rounded-full bg-app-accent flex items-center justify-center">
+                <div className="assistant-avatar flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-app-accent">
                   <svg
                     className="w-5 h-5 text-white"
                     fill="none"
@@ -3040,12 +3054,12 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 </div>
               )}
 
-              <div className={`flex flex-col max-w-[70%] ${message.role === 'user' ? 'items-end' : 'items-start'
+              <div className={`flex max-w-[78%] flex-col ${message.role === 'user' ? 'items-end' : 'items-start'
                 }`}>
                 <div className="flex items-center gap-2">
                   <div
                     data-message-role={message.role}
-                    className={`rounded-lg px-4 py-3 transition-all duration-200 ease-in-out hover:shadow-md hover:-translate-y-[1px] ${message.role === 'user'
+                    className={`chat-bubble rounded-2xl px-4 py-3 transition-all duration-200 ease-in-out hover:-translate-y-[1px] hover:shadow-md ${message.role === 'user'
                       ? 'bg-app-user-bubble-bg text-app-user-bubble-text shadow-[var(--app-user-message-shadow)] border border-[var(--app-user-message-border)]'
                       : `bg-app-message-bg/90 text-app-message-text shadow-[var(--app-message-shadow)] border border-[var(--app-message-border)] border-l-4 border-l-app-accent ${isSelectedNL2SQLMessage ? 'ring-1 ring-app-accent/40 bg-app-selected-bg/35 shadow-[0_14px_34px_-24px_rgba(0,0,0,0.5)]' : ''}`
                       }`}
@@ -3239,7 +3253,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                         })}
                       </div>
                     )}
-                    {message.role === 'assistant' && Array.isArray((message as any).worker_sequence) && (message as any).worker_sequence.length > 0 && (
+                    {!answerTraceEnabled && message.role === 'assistant' && Array.isArray((message as any).worker_sequence) && (message as any).worker_sequence.length > 0 && (
                       <div className="mt-3 pt-2 border-t border-app-border/60">
                         <div className="text-[11px] uppercase tracking-wide font-semibold text-app-text-muted mb-1.5">
                           Worker Path
@@ -3351,6 +3365,23 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                     </button>
                   )}
                 </div>
+                {answerTraceEnabled && message.role === 'assistant' && (
+                  <>
+                    {isLiveAssistantMessage ? (
+                      <LiveAnswerTrace phase={streamPhase} tools={streamTools} />
+                    ) : answerTrace ? (
+                      <AnswerTraceDisclosure
+                        trace={answerTrace}
+                        onShowTechnicalDetails={canShowTechnicalDetails
+                          ? () => setExecutionDetailsMessageId(parseInt(message.id.replace('db-', ''), 10))
+                          : undefined}
+                      />
+                    ) : null}
+                    {!isLiveAssistantMessage && (
+                      <FollowUpQuestions suggestions={traceSuggestions} onUseSuggestion={applySuggestedQuery} />
+                    )}
+                  </>
+                )}
                 <div className="flex items-center gap-2 mt-1 px-1">
                   <button
                     type="button"
@@ -3367,7 +3398,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                       </svg>
                     )}
                   </button>
-                  {hasNL2SQLArtifacts && (
+                  {nl2sqlRightPanelEnabled && hasNL2SQLArtifacts && (
                     <button
                       type="button"
                       onClick={() => {
@@ -3392,7 +3423,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   <span className="text-xs text-app-text-muted">
                     {timestamp}
                   </span>
-                  {message.role === 'assistant' && (message as any).model_id && (
+                  {!isAgentConversation && message.role === 'assistant' && (message as any).model_id && (
                     <span className="text-xs text-app-text-muted" title="Model used">
                       Model: {(message as any).model_id}
                     </span>
@@ -3569,12 +3600,6 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             </div>
           </div>
         )}
-        {(isLoading || isResuming) && (
-          <StreamingStatusCard
-            streamPhase={streamPhase}
-            streamTools={streamTools}
-          />
-        )}
         {error && (
           <div className="flex justify-start">
             <div className="bg-red-100 dark:bg-red-900 rounded-lg px-4 py-2 max-w-[80%]">
@@ -3586,9 +3611,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         )}
         </div>
 
-        <div className="bg-transparent px-3 pb-3 pt-2">
+        <div className="app-composer-dock bg-transparent px-4 pb-3 pt-3">
           <div className="max-w-4xl mx-auto">
-          {attachments.length > 0 && (
+          {!isAgentConversation && attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2 px-1">
               {attachments.map((a) => (
                 <div key={a.id} className="relative inline-block group animate-fade-in-up">
@@ -3634,9 +3659,16 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             </div>
           )}
 
+          {isAgentReadOnly && (
+            <div className="mb-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100">
+              This conversation is read-only because the agent was {agentContext?.read_only_reason === 'archived' ? 'archived' : 'updated'}. Open Agents Center to start a conversation with the current version.
+              <a href="/agents" className="ml-2 font-semibold underline">Open Agents Center</a>
+            </div>
+          )}
+
           <form
             onSubmit={onSubmit}
-            className="group relative rounded-[1.6rem] border border-app-border/80 bg-app-surface/92 shadow-[0_18px_48px_-24px_rgba(0,0,0,0.35)] backdrop-blur-xl transition-all duration-200 focus-within:-translate-y-[1px] focus-within:border-app-accent/50 focus-within:shadow-[0_22px_56px_-22px_rgba(0,0,0,0.42)] focus-within:ring-1 focus-within:ring-app-accent/20"
+            className="app-composer group relative rounded-[1.6rem] border border-app-border/80 bg-app-surface/92 shadow-[0_18px_48px_-24px_rgba(0,0,0,0.35)] backdrop-blur-xl transition-all duration-200 focus-within:-translate-y-[1px] focus-within:border-app-accent/50 focus-within:shadow-[0_22px_56px_-22px_rgba(0,0,0,0.42)] focus-within:ring-1 focus-within:ring-app-accent/20"
           >
             {/* Input Area */}
             <div className="p-2">
@@ -3662,9 +3694,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   target.style.height = 'auto';
                   target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
                 }}
-                onPaste={handlePaste}
+                // Agent conversations have no attachment handler, so native text
+                // paste remains available while clipboard images/files are ignored.
+                onPaste={isAgentConversation ? undefined : handlePaste}
                 placeholder="Type your message..."
-                disabled={isLoading || isResuming}
+                disabled={isLoading || isResuming || isAgentReadOnly || agentContext === null}
                 rows={1}
                 className="w-full max-h-[200px] resize-none border-0 bg-transparent p-1 text-app-text placeholder-app-text-muted focus:ring-0 focus:outline-none text-base leading-relaxed"
                 style={{ minHeight: '40px' }}
@@ -3674,6 +3708,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             {/* Toolbar Area */}
             <div className="flex items-center justify-between px-2 pb-2">
               <div className="flex items-center gap-1">
+                {!isAgentConversation && <>
                 {/* Attachment Button */}
                 <input
                   type="file"
@@ -3696,8 +3731,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 </button>
 
                 <div className="h-4 w-[1px] bg-app-border mx-1" />
+                </>}
 
                 {/* Model Selector Pill */}
+                {!isAgentConversation && (
                 <div className="relative inline-flex">
                   <select
                     id="model-select"
@@ -3734,8 +3771,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                     </svg>
                   </div>
                 </div>
+                )}
 
                 {/* Web Search Toggle */}
+                {!isAgentConversation && (
                 <button
                   type="button"
                   onClick={() => setWebSearchEnabled((v) => !v)}
@@ -3757,6 +3796,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   </svg>
                   <span>Web</span>
                 </button>
+                )}
 
                 {currentConversationId && (
                   <button
@@ -3782,7 +3822,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                   </button>
                 )}
 
-                {nl2sqlState.isVisible && (
+                {nl2sqlRightPanelEnabled && nl2sqlState.isVisible && (
                   <button
                     type="button"
                     onClick={() => setIsSchemaPanelOpen((prev) => !prev)}
@@ -3810,8 +3850,8 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               {/* Send Button */}
               <button
                 type="submit"
-                disabled={isLoading || isResuming || (!inputValue.trim() && attachments.length === 0)}
-                className="flex items-center justify-center w-8 h-8 rounded-full bg-app-text text-app-bg hover:opacity-90 disabled:opacity-30 disabled:cursor-not-allowed transition-all shadow-sm"
+                disabled={isLoading || isResuming || isAgentReadOnly || agentContext === null || (!inputValue.trim() && attachments.length === 0)}
+                className="app-send-button flex h-9 w-9 items-center justify-center rounded-full bg-app-text text-app-bg shadow-sm transition-all hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-30"
                 title="Send message"
               >
                 {(isLoading || isResuming) ? (
@@ -3834,7 +3874,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         </div>
       </div>
 
-      {nl2sqlState.isVisible && !isSchemaPanelOpen && (
+      {nl2sqlRightPanelEnabled && nl2sqlState.isVisible && !isSchemaPanelOpen && (
         <button
           type="button"
           onClick={() => setIsSchemaPanelOpen(true)}
@@ -3849,7 +3889,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         </button>
       )}
 
-      {nl2sqlState.isVisible && isSchemaPanelOpen && (
+      {nl2sqlRightPanelEnabled && nl2sqlState.isVisible && isSchemaPanelOpen && (
         <>
           <div className="hidden xl:flex xl:shrink-0">
             <div

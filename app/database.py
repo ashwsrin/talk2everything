@@ -1,6 +1,6 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, relationship
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, ForeignKey, text, LargeBinary, Identity
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, ForeignKey, text, LargeBinary, Identity, UniqueConstraint
 from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime
@@ -100,6 +100,11 @@ class Conversation(Base):
     user_name = Column(String(255), nullable=False, default="User")
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    # Standard chat remains governed by the application-wide runtime. Agent chats are
+    # permanently pinned to the published Agents Center revision used at creation.
+    conversation_kind = Column(String(30), nullable=False, default="standard", index=True)
+    agent_id = Column(Integer, ForeignKey("agent_center_agents.id"), nullable=True, index=True)
+    agent_revision_id = Column(Integer, ForeignKey("agent_center_revisions.id"), nullable=True, index=True)
     
     # Relationship to messages
     messages = relationship("ChatMessage", back_populates="conversation", cascade="all, delete-orphan")
@@ -208,6 +213,116 @@ class ModelConfig(Base):
     image_input = Column(Boolean, default=False, nullable=False)
     pdf_input = Column(Boolean, default=False, nullable=False)
     web_search = Column(Boolean, default=False, nullable=False)
+
+
+class AgentCenterAgent(Base):
+    """User-facing Agents Center catalog identity and mutable draft."""
+
+    __tablename__ = "agent_center_agents"
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    slug = Column(String(255), nullable=False, unique=True, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    icon_key = Column(String(100), nullable=True)
+    category = Column(String(100), nullable=True)
+    display_order = Column(Integer, nullable=False, default=0)
+    status = Column(String(20), nullable=False, default="draft", index=True)
+    # Drafts are deliberately separate from immutable published revisions.
+    draft_config_json = Column(Text, nullable=False, default="{}")
+    current_revision_id = Column(Integer, nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    revisions = relationship(
+        "AgentCenterRevision",
+        back_populates="agent",
+        cascade="all, delete-orphan",
+        foreign_keys="AgentCenterRevision.agent_id",
+    )
+
+
+class AgentCenterRevision(Base):
+    """Immutable executable configuration created by publishing an agent draft."""
+
+    __tablename__ = "agent_center_revisions"
+    __table_args__ = (UniqueConstraint("agent_id", "revision_number", name="uq_agent_center_revision"),)
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    agent_id = Column(Integer, ForeignKey("agent_center_agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    revision_number = Column(Integer, nullable=False)
+    runtime_type = Column(String(20), nullable=False)  # mcp | a2a
+    system_prompt = Column(Text, nullable=True)
+    scope_instructions = Column(Text, nullable=False)
+    allowed_examples_json = Column(Text, nullable=False, default="[]")
+    denied_examples_json = Column(Text, nullable=False, default="[]")
+    refusal_message = Column(Text, nullable=False)
+    model_id = Column(String(255), nullable=True)
+    require_capability_evidence = Column(Boolean, nullable=False, default=True)
+    a2a_config_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    agent = relationship("AgentCenterAgent", back_populates="revisions", foreign_keys=[agent_id])
+    tools = relationship(
+        "AgentCenterRevisionTool",
+        back_populates="revision",
+        cascade="all, delete-orphan",
+    )
+
+
+class AgentCenterRevisionTool(Base):
+    __tablename__ = "agent_center_revision_tools"
+    __table_args__ = (
+        UniqueConstraint("agent_revision_id", "runtime_tool_name", name="uq_agent_center_revision_tool"),
+    )
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    agent_revision_id = Column(Integer, ForeignKey("agent_center_revisions.id", ondelete="CASCADE"), nullable=False, index=True)
+    mcp_server_id = Column(Integer, ForeignKey("mcp_servers.id"), nullable=False, index=True)
+    original_tool_name = Column(String(255), nullable=False)
+    runtime_tool_name = Column(String(255), nullable=False)
+    schema_hash = Column(String(64), nullable=True)
+    approval_required = Column(Boolean, nullable=False, default=False)
+    primary_action_label = Column(String(50), nullable=False, default="Approve")
+    secondary_action_label = Column(String(50), nullable=False, default="Reject")
+
+    revision = relationship("AgentCenterRevision", back_populates="tools")
+    bindings = relationship(
+        "AgentCenterToolBinding",
+        back_populates="revision_tool",
+        cascade="all, delete-orphan",
+    )
+
+
+class AgentCenterToolBinding(Base):
+    __tablename__ = "agent_center_tool_bindings"
+    __table_args__ = (
+        UniqueConstraint("agent_revision_tool_id", "parameter_path", name="uq_agent_center_tool_binding"),
+    )
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    agent_revision_tool_id = Column(Integer, ForeignKey("agent_center_revision_tools.id", ondelete="CASCADE"), nullable=False, index=True)
+    parameter_path = Column(String(512), nullable=False)
+    source_type = Column(String(30), nullable=False)  # fixed_json | environment | conversation_attribute
+    value_json = Column(Text, nullable=True)
+    source_key = Column(String(255), nullable=True)
+
+    revision_tool = relationship("AgentCenterRevisionTool", back_populates="bindings")
+
+
+class AgentCenterA2AContext(Base):
+    __tablename__ = "agent_center_a2a_contexts"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "agent_revision_id", name="uq_agent_center_a2a_context"),
+    )
+
+    id = Column(Integer, Identity(start=1, increment=1), primary_key=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_revision_id = Column(Integer, ForeignKey("agent_center_revisions.id"), nullable=False, index=True)
+    remote_agent_key = Column(String(255), nullable=False)
+    remote_context_id = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
 # Worker Agent for Supervisor-Worker pattern: named agents with dedicated tools
@@ -440,6 +555,8 @@ async def init_db():
             await migrate_app_settings_table(conn)
             # Create model_configs table if it doesn't exist
             await migrate_model_config_table(conn)
+            # Create Agents Center tables and extend conversations with agent identity.
+            await migrate_agent_center_tables(conn)
             # Create worker_agents and worker_agent_tool_mappings tables if they don't exist
             await migrate_worker_agents_tables(conn)
             # Create a2a_thread_mappings table if it doesn't exist
@@ -776,6 +893,65 @@ async def migrate_model_config_table(conn):
             print("[MIGRATION] model_configs table already exists")
     except Exception as e:
         print(f"[MIGRATION] migrate_model_config_table: {e}")
+
+
+async def migrate_agent_center_tables(conn):
+    """Create Agents Center tables and add the conversation discriminator columns."""
+    try:
+        def migrate(sync_conn):
+            inspector = inspect(sync_conn)
+            names = {n.lower() for n in inspector.get_table_names()}
+
+            # create_all normally creates these. Keeping explicit check-first creation
+            # makes the migration safe for databases initialized by older releases.
+            for table in (
+                AgentCenterAgent.__table__,
+                AgentCenterRevision.__table__,
+                AgentCenterRevisionTool.__table__,
+                AgentCenterToolBinding.__table__,
+                AgentCenterA2AContext.__table__,
+            ):
+                if table.name.lower() not in names:
+                    table.create(sync_conn, checkfirst=True)
+                    names.add(table.name.lower())
+                    print(f"[MIGRATION] Created {table.name}")
+
+            columns = {c["name"].lower() for c in inspector.get_columns("conversations")}
+            is_oracle = sync_conn.dialect.name.lower().startswith("oracle")
+            if "conversation_kind" not in columns:
+                ddl = (
+                    "ALTER TABLE conversations ADD conversation_kind VARCHAR2(30) DEFAULT 'standard' NOT NULL"
+                    if is_oracle
+                    else "ALTER TABLE conversations ADD COLUMN conversation_kind VARCHAR(30) DEFAULT 'standard' NOT NULL"
+                )
+                sync_conn.execute(text(ddl))
+                print("[MIGRATION] Added conversations.conversation_kind")
+            if "agent_id" not in columns:
+                ddl = (
+                    "ALTER TABLE conversations ADD agent_id NUMBER"
+                    if is_oracle
+                    else "ALTER TABLE conversations ADD COLUMN agent_id INTEGER REFERENCES agent_center_agents(id)"
+                )
+                sync_conn.execute(text(ddl))
+                print("[MIGRATION] Added conversations.agent_id")
+            if "agent_revision_id" not in columns:
+                ddl = (
+                    "ALTER TABLE conversations ADD agent_revision_id NUMBER"
+                    if is_oracle
+                    else "ALTER TABLE conversations ADD COLUMN agent_revision_id INTEGER REFERENCES agent_center_revisions(id)"
+                )
+                sync_conn.execute(text(ddl))
+                print("[MIGRATION] Added conversations.agent_revision_id")
+
+            sync_conn.execute(text(
+                "UPDATE conversations SET conversation_kind = 'standard' WHERE conversation_kind IS NULL"
+            ))
+
+        await conn.run_sync(migrate)
+    except Exception as e:
+        print(f"[MIGRATION] migrate_agent_center_tables: {e}")
+        import traceback
+        traceback.print_exc()
         import traceback
         traceback.print_exc()
 

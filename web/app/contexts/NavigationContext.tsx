@@ -7,6 +7,7 @@ const NavigationContext = createContext<{
   navigateToSettings: () => void;
   navigateToExports: () => void;
   navigateToChat: () => void;
+  navigateToAgents: () => void;
   navigateToDashboard: (dashboardId: number) => void;
 } | undefined>(undefined);
 
@@ -22,12 +23,15 @@ export function NavigationProvider({ children }: { children: React.ReactNode }) 
   const navigateToChat = () => {
     router.push('/');
   };
+  const navigateToAgents = () => {
+    router.push('/agents');
+  };
   const navigateToDashboard = (dashboardId: number) => {
     router.push(`/dashboard/${dashboardId}`);
   };
 
   return (
-    <NavigationContext.Provider value={{ navigateToSettings, navigateToExports, navigateToChat, navigateToDashboard }}>
+    <NavigationContext.Provider value={{ navigateToSettings, navigateToExports, navigateToChat, navigateToAgents, navigateToDashboard }}>
       {children}
     </NavigationContext.Provider>
   );

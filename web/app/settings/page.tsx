@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import ReactMarkdown from 'react-markdown';
 import { useApiConfig } from '../contexts/ApiConfigContext';
+import AgentsCenterSettings from '../components/AgentsCenterSettings';
 
 interface Server {
   id: number;
@@ -43,7 +44,7 @@ interface Tool {
   secondary_action_label?: string;
 }
 
-type SettingsTab = 'application' | 'mcp-servers' | 'mcp-tools' | 'admin' | 'agent';
+type SettingsTab = 'application' | 'mcp-servers' | 'mcp-tools' | 'admin' | 'agent' | 'agents-center';
 
 interface ModelConfigRow {
   id?: number;
@@ -69,7 +70,9 @@ type FusionAgentPreview = {
 
 type AppSettingsFormState = {
   system_prompt: string;
+  answer_trace_enabled: boolean;
   execution_details_enabled: boolean;
+  nl2sql_right_panel_enabled: boolean;
   sql_sandbox_enabled: boolean;
   dashboards_enabled: boolean;
   clipboard_image_paste_enabled: boolean;
@@ -170,7 +173,9 @@ export default function SettingsPage() {
   // Editable settings (stored in DB)
   const [appSettingsForm, setAppSettingsForm] = useState<AppSettingsFormState>({
     system_prompt: '',
+    answer_trace_enabled: true,
     execution_details_enabled: true,
+    nl2sql_right_panel_enabled: false,
     sql_sandbox_enabled: true,
     dashboards_enabled: true,
     clipboard_image_paste_enabled: true,
@@ -557,7 +562,9 @@ export default function SettingsPage() {
       });
       setAppSettingsForm({
         system_prompt: data.system_prompt ?? '',
+        answer_trace_enabled: data.answer_trace_enabled !== false,
         execution_details_enabled: data.execution_details_enabled !== false,
+        nl2sql_right_panel_enabled: data.nl2sql_right_panel_enabled === true,
         sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
         dashboards_enabled: data.dashboards_enabled !== false,
         clipboard_image_paste_enabled: data.clipboard_image_paste_enabled !== false,
@@ -611,7 +618,7 @@ export default function SettingsPage() {
   }, [apiBaseUrl, refreshSettings]);
 
   const handleToggleAppSetting = useCallback(async (
-    key: keyof Pick<AppSettingsFormState, 'execution_details_enabled' | 'sql_sandbox_enabled' | 'dashboards_enabled' | 'clipboard_image_paste_enabled' | 'file_upload_enabled' | 'web_search_enabled'>,
+    key: keyof Pick<AppSettingsFormState, 'answer_trace_enabled' | 'execution_details_enabled' | 'nl2sql_right_panel_enabled' | 'sql_sandbox_enabled' | 'dashboards_enabled' | 'clipboard_image_paste_enabled' | 'file_upload_enabled' | 'web_search_enabled'>,
     label: string,
   ) => {
     const previousValue = appSettingsForm[key];
@@ -972,7 +979,9 @@ export default function SettingsPage() {
     try {
       await updateAppSettings({
         system_prompt: (appSettingsForm.system_prompt || '').trim(),
+        answer_trace_enabled: !!appSettingsForm.answer_trace_enabled,
         execution_details_enabled: !!appSettingsForm.execution_details_enabled,
+        nl2sql_right_panel_enabled: !!appSettingsForm.nl2sql_right_panel_enabled,
         sql_sandbox_enabled: !!appSettingsForm.sql_sandbox_enabled,
         dashboards_enabled: !!appSettingsForm.dashboards_enabled,
         clipboard_image_paste_enabled: !!appSettingsForm.clipboard_image_paste_enabled,
@@ -1638,7 +1647,9 @@ export default function SettingsPage() {
                     : activeTab === 'admin'
                       ? 'Model configs for model selection when asking a question'
                       : activeTab === 'agent'
-                        ? 'Supervisor prompt, agent mode, and worker configuration'
+                        ? 'Default chat runtime, supervisor prompt, and worker configuration'
+                        : activeTab === 'agents-center'
+                          ? 'Create and publish capability-restricted agents'
                         : 'Manage your Model Context Protocol (MCP) server connections'}
               </p>
             </div>
@@ -1672,7 +1683,14 @@ export default function SettingsPage() {
             onClick={() => setActiveTab('agent')}
             className={`px-4 py-2 rounded-t-lg font-medium transition-colors ${activeTab === 'agent' ? 'bg-app-border/50 text-app-text' : 'text-app-text-muted hover:text-app-text'}`}
           >
-            Agent Mode
+            Default Chat Runtime
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('agents-center')}
+            className={`px-4 py-2 rounded-t-lg font-medium transition-colors ${activeTab === 'agents-center' ? 'bg-app-border/50 text-app-text' : 'text-app-text-muted hover:text-app-text'}`}
+          >
+            Agents Center
           </button>
           <button
             type="button"
@@ -1796,9 +1814,19 @@ export default function SettingsPage() {
                     <div className="space-y-3">
                       {[
                         {
+                          key: 'answer_trace_enabled' as const,
+                          label: 'Answer Explanation',
+                          description: 'Show the expandable business-friendly explanation and follow-up questions beneath answers. Disable this to restore the previous chat experience.',
+                        },
+                        {
                           key: 'execution_details_enabled' as const,
                           label: 'Execution Details',
                           description: 'Show or hide the execution details popup for assistant responses.',
+                        },
+                        {
+                          key: 'nl2sql_right_panel_enabled' as const,
+                          label: 'NL2SQL Analysis Panel',
+                          description: 'Show the detailed analysis panel on the right for NL2SQL answers. This is disabled by default.',
                         },
                         {
                           key: 'sql_sandbox_enabled' as const,
@@ -2991,6 +3019,8 @@ export default function SettingsPage() {
           </div>
         )}
       </div>
+
+      {activeTab === 'agents-center' && <AgentsCenterSettings />}
 
       {/* Worker Agents tab */}
       {

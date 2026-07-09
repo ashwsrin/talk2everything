@@ -259,54 +259,287 @@ html[data-theme="redwood-plum-dark"] ::-webkit-scrollbar-thumb:hover {
 
 /* Worley (Deep Teal + Aqua) */
 html[data-theme="worley"] {
-  --background: #F8F6EC;
+  --background: #F7F5EC;
   --foreground: #003846;
-  --app-bg: #F8F6EC;
-  --app-surface: #FFFFFF;
-  --app-sidebar-bg: #EEF8F7;
-  --app-border: #C9E2DF;
+  --app-bg: #F7F5EC;
+  --app-surface: #FFFEFB;
+  --app-sidebar-bg: #EAF7F6;
+  --app-border: #BDDDD9;
   --app-text: #003846;
-  --app-text-muted: #547078;
-  --app-accent: #26C6BE;
-  --app-message-bg: #FFFFFF;
+  --app-text-muted: #557078;
+  --app-accent: #20BFB8;
+  --app-message-bg: #FFFEFB;
   --app-message-text: #003846;
-  --app-message-icon-bg: #26C6BE;
+  --app-message-icon-bg: #20BFB8;
   --app-user-bubble-bg: #003846;
   --app-user-bubble-text: #FFFFFF;
   --app-sidebar-item-bg: transparent;
-  --app-sidebar-item-hover: #DDF2EF;
+  --app-sidebar-item-hover: #D8F0ED;
   --app-sidebar-item-text: #174E59;
-  --app-selected-bg: #D4F3F0;
-  --app-selected-border: #26C6BE;
-  --app-message-shadow: 0 10px 30px rgba(0, 56, 70, 0.08);
-  --app-message-border: #D9E8E6;
-  --app-user-message-shadow: 0 8px 22px rgba(0, 56, 70, 0.16);
+  --app-selected-bg: #CFF1EE;
+  --app-selected-border: #20BFB8;
+  --app-message-shadow: 0 12px 34px rgba(0, 56, 70, 0.075);
+  --app-message-border: #D2E7E4;
+  --app-user-message-shadow: 0 10px 24px rgba(0, 56, 70, 0.18);
   --app-user-message-border: transparent;
+  --app-highlight: #78D900;
+  --app-coral: #FF4057;
+  --app-aqua-soft: #79D8D5;
+  --app-avatar-icon: #003846;
 }
 
 html[data-theme="worley"] .app-header {
-  background: #003846;
-  border-bottom-color: #0A5560;
+  position: relative;
+  background:
+    radial-gradient(circle at 28% -80%, rgba(32, 191, 184, 0.22), transparent 35%),
+    linear-gradient(100deg, #002F3B 0%, #003E4C 68%, #003642 100%);
+  border-bottom-color: rgba(121, 216, 213, 0.28);
+  box-shadow: 0 7px 24px rgba(0, 47, 59, 0.13);
 }
 
-html[data-theme="worley"] .app-header > div:first-child h1,
-html[data-theme="worley"] .app-header > div:last-child > div > button > span {
+html[data-theme="worley"] .app-header::after {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  content: "";
+  background: linear-gradient(90deg, #FF4057 0 8%, #79D8D5 8% 78%, #78D900 78% 100%);
+  opacity: 0.8;
+}
+
+html[data-theme="worley"] .app-header .app-brand h1,
+html[data-theme="worley"] .app-header .app-user-menu > span {
   color: #FFFFFF;
 }
 
-html[data-theme="worley"] .app-header > div:last-child > button,
-html[data-theme="worley"] .app-header > div:last-child > div > button {
+html[data-theme="worley"] .app-header .app-header-icon,
+html[data-theme="worley"] .app-header .app-user-menu {
   color: rgba(255, 255, 255, 0.82);
 }
 
-html[data-theme="worley"] .app-header > div:last-child > button:hover,
-html[data-theme="worley"] .app-header > div:last-child > div > button:hover {
+html[data-theme="worley"] .app-header .app-header-icon:hover,
+html[data-theme="worley"] .app-header .app-user-menu:hover {
   background: rgba(38, 198, 190, 0.16);
   color: #FFFFFF;
 }
 
-html[data-theme="worley"] .app-header > div:last-child > div > button .bg-app-accent {
+html[data-theme="worley"] .app-header .app-header-icon {
+  border: 1px solid transparent;
+}
+
+html[data-theme="worley"] .app-header .app-header-icon:hover {
+  border-color: rgba(121, 216, 213, 0.24);
+}
+
+html[data-theme="worley"] .app-brand-mark {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+html[data-theme="worley"] .app-user-menu > div {
   background: #78D900;
+  box-shadow: 0 0 0 3px rgba(120, 217, 0, 0.12);
+}
+
+html[data-theme="worley"] .app-shell {
+  background:
+    radial-gradient(circle at 66% 0%, rgba(121, 216, 213, 0.08), transparent 28%),
+    #F7F5EC;
+}
+
+html[data-theme="worley"] .conversation-pane {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.28), transparent 24%),
+    #EAF7F6;
+  box-shadow: inset -1px 0 rgba(255, 255, 255, 0.6);
+}
+
+html[data-theme="worley"] .conversation-pane h2 {
+  color: #005364;
+}
+
+html[data-theme="worley"] .conversation-filter {
+  box-shadow: 0 4px 14px rgba(0, 56, 70, 0.045);
+}
+
+html[data-theme="worley"] .conversation-item {
+  min-height: 58px;
+}
+
+html[data-theme="worley"] .conversation-item:hover {
+  transform: translateX(2px);
+}
+
+html[data-theme="worley"] .conversation-item.is-active {
+  box-shadow: 0 8px 20px rgba(0, 56, 70, 0.08);
+}
+
+html[data-theme="worley"] .agent-badge {
+  color: #007E79;
+  background: rgba(32, 191, 184, 0.12);
+}
+
+html[data-theme="worley"] .app-agent-banner {
+  position: relative;
+  background: rgba(255, 254, 251, 0.88);
+  box-shadow: 0 6px 20px rgba(0, 56, 70, 0.04);
+}
+
+html[data-theme="worley"] .app-agent-banner::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 4px;
+  content: "";
+  background: #FF4057;
+}
+
+html[data-theme="worley"] .app-runtime-pill {
+  color: #003846;
+  border-color: rgba(120, 217, 0, 0.55);
+  background: rgba(120, 217, 0, 0.12);
+}
+
+html[data-theme="worley"] .chat-message-stream {
+  scrollbar-color: rgba(32, 191, 184, 0.45) transparent;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(121, 216, 213, 0.08), transparent 34%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.16), transparent 16%);
+}
+
+html[data-theme="worley"] .assistant-avatar {
+  color: #003846;
+  background: #79D8D5;
+  box-shadow: 0 0 0 4px rgba(121, 216, 213, 0.14);
+}
+
+html[data-theme="worley"] .assistant-avatar svg {
+  color: #003846;
+}
+
+html[data-theme="worley"] [data-message-role="assistant"] {
+  border-left-color: #20BFB8;
+  border-radius: 5px 18px 18px 18px;
+}
+
+html[data-theme="worley"] [data-message-role="user"] {
+  border-radius: 18px 5px 18px 18px;
+  background: linear-gradient(135deg, #003846, #005063);
+}
+
+html[data-theme="worley"] .assistant-content h1,
+html[data-theme="worley"] .assistant-content h2,
+html[data-theme="worley"] .assistant-content h3 {
+  color: #003846;
+  letter-spacing: -0.02em;
+}
+
+html[data-theme="worley"] .assistant-content table {
+  overflow: hidden;
+  border-color: #B9DCD8;
+  border-radius: 12px;
+  background: rgba(234, 247, 246, 0.45);
+}
+
+html[data-theme="worley"] .assistant-content thead {
+  color: #003846;
+  background: #D9F1EF;
+}
+
+html[data-theme="worley"] .assistant-content th,
+html[data-theme="worley"] .assistant-content td {
+  color: #164C56;
+  border-color: #C3DEDB;
+}
+
+html[data-theme="worley"] .assistant-content tbody tr:nth-child(even) {
+  background: rgba(121, 216, 213, 0.08);
+}
+
+html[data-theme="worley"] .assistant-content a {
+  color: #008B85;
+  text-decoration-color: rgba(0, 139, 133, 0.35);
+}
+
+html[data-theme="worley"] .app-composer-dock {
+  background: linear-gradient(180deg, rgba(247, 245, 236, 0), #F7F5EC 34%);
+}
+
+html[data-theme="worley"] .app-composer {
+  border-color: rgba(0, 88, 101, 0.2);
+  background: rgba(255, 254, 251, 0.96);
+  box-shadow: 0 18px 44px -22px rgba(0, 56, 70, 0.38);
+}
+
+html[data-theme="worley"] .app-composer:focus-within {
+  border-color: rgba(32, 191, 184, 0.72);
+  box-shadow: 0 20px 46px -22px rgba(0, 56, 70, 0.42), 0 0 0 3px rgba(32, 191, 184, 0.08);
+}
+
+html[data-theme="worley"] .app-send-button {
+  color: #003846;
+  background: #78D900;
+  box-shadow: 0 7px 16px rgba(74, 137, 0, 0.2);
+}
+
+html[data-theme="worley"] .app-send-button:not(:disabled):hover {
+  opacity: 1;
+  transform: translateY(-1px) scale(1.03);
+  background: #8BEA12;
+}
+
+html[data-theme="worley"] .empty-chat-state {
+  max-width: 430px;
+  padding: 30px;
+  border: 1px solid rgba(189, 221, 217, 0.75);
+  border-radius: 24px;
+  background: rgba(255, 254, 251, 0.62);
+  box-shadow: 0 18px 48px -34px rgba(0, 56, 70, 0.42);
+}
+
+html[data-theme="worley"] {
+  scrollbar-color: rgba(32, 191, 184, 0.55) transparent;
+  scrollbar-width: thin;
+}
+
+html[data-theme="worley"] ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+html[data-theme="worley"] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html[data-theme="worley"] ::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(32, 191, 184, 0.48);
+}
+
+@media (max-width: 720px) {
+  html[data-theme="worley"] .app-header {
+    padding-inline: 12px;
+  }
+
+  html[data-theme="worley"] .app-brand-mark {
+    width: 36px;
+    height: 36px;
+  }
+
+  html[data-theme="worley"] .chat-message-stream {
+    padding-inline: 14px;
+  }
+
+  html[data-theme="worley"] .chat-message-row > div:last-child {
+    max-width: 88%;
+  }
 }
 
 /* Force user message bubble to match assistant in Redwood Dark (avoids variable resolution issues) */

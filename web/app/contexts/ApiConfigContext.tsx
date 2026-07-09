@@ -6,7 +6,9 @@ const BOOTSTRAP_URL = '';
 
 export interface AppSettings {
   system_prompt: string;
+  answer_trace_enabled: boolean;
   execution_details_enabled: boolean;
+  nl2sql_right_panel_enabled: boolean;
   sql_sandbox_enabled: boolean;
   dashboards_enabled: boolean;
   clipboard_image_paste_enabled: boolean;
@@ -40,7 +42,9 @@ export function ApiConfigProvider({ children }: { children: React.ReactNode }) {
       setApiBaseUrlState(BOOTSTRAP_URL);
       setAppSettings({
         system_prompt: data.system_prompt ?? '',
+        answer_trace_enabled: data.answer_trace_enabled !== false,
         execution_details_enabled: data.execution_details_enabled !== false,
+        nl2sql_right_panel_enabled: data.nl2sql_right_panel_enabled === true,
         sql_sandbox_enabled: data.sql_sandbox_enabled !== false,
         dashboards_enabled: data.dashboards_enabled !== false,
         clipboard_image_paste_enabled: data.clipboard_image_paste_enabled !== false,

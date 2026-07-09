@@ -18,7 +18,8 @@ import tempfile
 import zipfile
 
 from app.config import settings
-from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization
+from app.answer_trace import build_answer_trace
+from app.database import get_db, MCPServer, ChatMessage, Conversation, ChatMessageAttachment, ModelConfig, WorkerAgent, WorkerAgentToolMapping, Dashboard, DashboardVisualization, AgentCenterAgent
 from app.mcp_manager import mcp_manager, _sanitize_tool_name_for_oci
 from app.tool_visibility import is_tool_enabled, set_tool_visibility
 from app.tool_description import (
@@ -602,6 +603,14 @@ def _build_assistant_execution_metadata(
             meta["resolved_subject_area"] = capture["resolved_subject_area"]
         if capture.get("resolved_timeframe"):
             meta["resolved_timeframe"] = capture["resolved_timeframe"]
+    answer_trace = build_answer_trace(
+        capture=capture,
+        tool_calls=tool_calls,
+        mode=str((capture or {}).get("mode") or "") or None,
+        status="running" if pending else "completed",
+    )
+    if answer_trace:
+        meta["answer_trace"] = answer_trace
     try:
         graph_mermaid = get_graph_mermaid()
         if graph_mermaid:
@@ -716,6 +725,9 @@ def _apply_normalized_message_metadata(item: Dict[str, Any], meta: Dict[str, Any
     clarification_context_used = meta.get("clarification_context_used")
     if isinstance(clarification_context_used, list) and clarification_context_used:
         item["clarification_context_used"] = clarification_context_used
+    answer_trace = meta.get("answer_trace")
+    if isinstance(answer_trace, dict):
+        item["answer_trace"] = answer_trace
 
 
 router = APIRouter(prefix="/api", tags=["api"])
@@ -724,7 +736,9 @@ router = APIRouter(prefix="/api", tags=["api"])
 # --- App settings (GET/PUT) ---
 class AppSettingsUpdate(BaseModel):
     system_prompt: Optional[str] = None
+    answer_trace_enabled: Optional[bool] = None
     execution_details_enabled: Optional[bool] = None
+    nl2sql_right_panel_enabled: Optional[bool] = None
     sql_sandbox_enabled: Optional[bool] = None
     dashboards_enabled: Optional[bool] = None
     clipboard_image_paste_enabled: Optional[bool] = None
@@ -760,7 +774,9 @@ async def get_settings():
     # Return the default system prompt template when not yet configured
     if not data.get("system_prompt"):
         data["system_prompt"] = DEFAULT_SYSTEM_PROMPT_TEMPLATE.strip()
+    data["answer_trace_enabled"] = _setting_enabled(data.get("answer_trace_enabled"), True)
     data["execution_details_enabled"] = _setting_enabled(data.get("execution_details_enabled"), True)
+    data["nl2sql_right_panel_enabled"] = _setting_enabled(data.get("nl2sql_right_panel_enabled"), False)
     data["sql_sandbox_enabled"] = _setting_enabled(data.get("sql_sandbox_enabled"), True)
     data["dashboards_enabled"] = _setting_enabled(data.get("dashboards_enabled"), True)
     data["clipboard_image_paste_enabled"] = _setting_enabled(data.get("clipboard_image_paste_enabled"), True)
@@ -775,7 +791,7 @@ async def put_settings(body: AppSettingsUpdate):
     data = body.model_dump(exclude_unset=True)
     if "system_prompt" in data:
         data["system_prompt"] = (data["system_prompt"] or "").strip()
-    for key in ("execution_details_enabled", "sql_sandbox_enabled", "dashboards_enabled", "clipboard_image_paste_enabled", "file_upload_enabled", "web_search_enabled"):
+    for key in ("answer_trace_enabled", "execution_details_enabled", "nl2sql_right_panel_enabled", "sql_sandbox_enabled", "dashboards_enabled", "clipboard_image_paste_enabled", "file_upload_enabled", "web_search_enabled"):
         if key in data:
             data[key] = "true" if bool(data[key]) else "false"
     await set_app_settings(data)
@@ -2794,6 +2810,10 @@ class ConversationResponse(BaseModel):
     user_name: str
     created_at: str
     updated_at: str
+    conversation_kind: str = "standard"
+    agent_id: int | None = None
+    agent_revision_id: int | None = None
+    agent_name: str | None = None
 
     class Config:
         from_attributes = True
@@ -2814,6 +2834,7 @@ class MessageResponse(BaseModel):
     is_pending: Optional[bool] = None
     worker_sequence: Optional[List[Dict[str, Any]]] = None
     nl2sql_artifacts: Optional[Dict[str, Any]] = None
+    answer_trace: Optional[Dict[str, Any]] = None
     message_kind: Optional[str] = None
     clarification: Optional[Dict[str, Any]] = None
     clarification_context_used: Optional[List[Dict[str, Any]]] = None
@@ -3238,17 +3259,39 @@ async def create_conversation(
         "user_name": db_conversation.user_name,
         "created_at": db_conversation.created_at.isoformat(),
         "updated_at": db_conversation.updated_at.isoformat(),
+        "conversation_kind": db_conversation.conversation_kind or "standard",
+        "agent_id": db_conversation.agent_id,
+        "agent_revision_id": db_conversation.agent_revision_id,
+        "agent_name": None,
     }
 
 
 @router.get("/conversations", response_model=List[ConversationResponse])
-async def get_conversations(db: AsyncSession = Depends(get_db)):
-    """Get all conversations, ordered by updated_at (most recent first)."""
-    result = await db.execute(
-        select(Conversation)
-        .order_by(desc(Conversation.updated_at))
-    )
+async def get_conversations(
+    agent_id: Optional[int] = None,
+    conversation_kind: Optional[Literal["standard", "agent"]] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """Get conversations, optionally filtered by agent or conversation kind."""
+    if agent_id is not None and conversation_kind == "standard":
+        raise HTTPException(status_code=400, detail="agent_id cannot be combined with standard conversations")
+
+    query = select(Conversation)
+    if agent_id is not None:
+        query = query.where(
+            Conversation.conversation_kind == "agent",
+            Conversation.agent_id == agent_id,
+        )
+    elif conversation_kind is not None:
+        query = query.where(Conversation.conversation_kind == conversation_kind)
+
+    result = await db.execute(query.order_by(desc(Conversation.updated_at)))
     conversations = result.scalars().all()
+    agent_ids = {conv.agent_id for conv in conversations if getattr(conv, "agent_id", None)}
+    agent_names: Dict[int, str] = {}
+    if agent_ids:
+        agents = (await db.execute(select(AgentCenterAgent).where(AgentCenterAgent.id.in_(agent_ids)))).scalars().all()
+        agent_names = {agent.id: agent.name for agent in agents}
     
     return [
         {
@@ -3257,6 +3300,10 @@ async def get_conversations(db: AsyncSession = Depends(get_db)):
             "user_name": conv.user_name,
             "created_at": conv.created_at.isoformat(),
             "updated_at": conv.updated_at.isoformat(),
+            "conversation_kind": conv.conversation_kind or "standard",
+            "agent_id": conv.agent_id,
+            "agent_revision_id": conv.agent_revision_id,
+            "agent_name": agent_names.get(conv.agent_id),
         }
         for conv in conversations
     ]
@@ -3320,6 +3367,10 @@ async def update_conversation(
         "user_name": conversation.user_name,
         "created_at": conversation.created_at.isoformat(),
         "updated_at": conversation.updated_at.isoformat(),
+        "conversation_kind": conversation.conversation_kind or "standard",
+        "agent_id": conversation.agent_id,
+        "agent_revision_id": conversation.agent_revision_id,
+        "agent_name": None,
     }
 
 
@@ -3383,6 +3434,15 @@ async def get_conversation_messages(
                     item["model_id"] = meta["model_id"]
                 if isinstance(meta, dict):
                     _apply_normalized_message_metadata(item, meta)
+                    if not isinstance(item.get("answer_trace"), dict):
+                        derived_trace = build_answer_trace(
+                            capture=meta,
+                            tool_calls=meta.get("tool_calls") if isinstance(meta.get("tool_calls"), list) else [],
+                            mode=str(meta.get("mode") or "") or None,
+                            run_id=str(meta.get("thread_id") or "") or None,
+                        )
+                        if derived_trace:
+                            item["answer_trace"] = derived_trace
                     if bool(meta.get("pending")) or bool(meta.get("pending_approval")):
                         item["is_pending"] = True
                     if isinstance(meta.get("nl2sql_artifacts"), dict):
@@ -4803,6 +4863,16 @@ async def sql_sandbox_reanalyze(request: dict, background_tasks: BackgroundTasks
                         "model_id": model_id,
                         "sql_sandbox": True,
                         "edited_sql": sql,
+                        "answer_trace": build_answer_trace(
+                            mode="sql_sandbox",
+                            tool_calls=[{"name": "execute_read_only_sql", "status": "completed"}],
+                            nl2sql_artifacts={
+                                "row_count": len(rows_data),
+                                "row_limit": row_limit,
+                                "result_truncated": result_truncated,
+                                "message": result_message,
+                            },
+                        ),
                     }, default=_safe_json_default)
                     assistant_msg = ChatMessage(
                         role="assistant",

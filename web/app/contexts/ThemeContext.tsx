@@ -7,28 +7,28 @@ export type Theme = 'light' | 'dark' | 'redwood-light' | 'redwood-teal-light' | 
 const THEME_IDS: Theme[] = ['light', 'dark', 'redwood-light', 'redwood-teal-light', 'redwood-dark', 'redwood-plum-dark', 'worley'];
 
 const WORLEY_VARIABLES: Record<string, string> = {
-  '--background': '#F8F6EC',
+  '--background': '#F7F5EC',
   '--foreground': '#003846',
-  '--app-bg': '#F8F6EC',
-  '--app-surface': '#FFFFFF',
-  '--app-sidebar-bg': '#EEF8F7',
-  '--app-border': '#C9E2DF',
+  '--app-bg': '#F7F5EC',
+  '--app-surface': '#FFFEFB',
+  '--app-sidebar-bg': '#EAF7F6',
+  '--app-border': '#BDDDD9',
   '--app-text': '#003846',
-  '--app-text-muted': '#547078',
-  '--app-accent': '#26C6BE',
-  '--app-message-bg': '#FFFFFF',
+  '--app-text-muted': '#557078',
+  '--app-accent': '#20BFB8',
+  '--app-message-bg': '#FFFEFB',
   '--app-message-text': '#003846',
-  '--app-message-icon-bg': '#26C6BE',
+  '--app-message-icon-bg': '#20BFB8',
   '--app-user-bubble-bg': '#003846',
   '--app-user-bubble-text': '#FFFFFF',
   '--app-sidebar-item-bg': 'transparent',
-  '--app-sidebar-item-hover': '#DDF2EF',
+  '--app-sidebar-item-hover': '#D8F0ED',
   '--app-sidebar-item-text': '#174E59',
-  '--app-selected-bg': '#D4F3F0',
-  '--app-selected-border': '#26C6BE',
-  '--app-message-shadow': '0 10px 30px rgba(0, 56, 70, 0.08)',
-  '--app-message-border': '#D9E8E6',
-  '--app-user-message-shadow': '0 8px 22px rgba(0, 56, 70, 0.16)',
+  '--app-selected-bg': '#CFF1EE',
+  '--app-selected-border': '#20BFB8',
+  '--app-message-shadow': '0 12px 34px rgba(0, 56, 70, 0.075)',
+  '--app-message-border': '#D2E7E4',
+  '--app-user-message-shadow': '0 10px 24px rgba(0, 56, 70, 0.18)',
   '--app-user-message-border': 'transparent',
   '--app-header-bg': '#003846',
   '--app-header-border': '#0A5560',
@@ -36,6 +36,10 @@ const WORLEY_VARIABLES: Record<string, string> = {
   '--app-header-muted': 'rgba(255, 255, 255, 0.82)',
   '--app-header-hover': 'rgba(38, 198, 190, 0.16)',
   '--app-avatar-bg': '#78D900',
+  '--app-avatar-icon': '#003846',
+  '--app-highlight': '#78D900',
+  '--app-coral': '#FF4057',
+  '--app-aqua-soft': '#79D8D5',
 };
 
 interface ThemeContextType {
@@ -66,14 +70,14 @@ function applyTheme(theme: Theme) {
 }
 
 function normalizeSavedTheme(saved: string | null): Theme {
-  if (!saved) return 'redwood-teal-light';
+  if (!saved) return 'worley';
   if (THEME_IDS.includes(saved as Theme)) return saved as Theme;
   return 'redwood-teal-light';
 }
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<Theme>(() => {
-    if (typeof window === 'undefined') return 'redwood-teal-light';
+    if (typeof window === 'undefined') return 'worley';
     return normalizeSavedTheme(localStorage.getItem('theme'));
   });
 

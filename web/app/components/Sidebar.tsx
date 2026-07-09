@@ -10,11 +10,25 @@ interface Conversation {
   user_name: string;
   created_at: string;
   updated_at: string;
+  conversation_kind?: 'standard' | 'agent';
+  agent_id?: number | null;
+  agent_name?: string | null;
 }
+
+interface ConversationAgentFilter {
+  id: number;
+  name: string;
+  status: 'published' | 'archived';
+  conversation_count: number;
+}
+
+type ConversationFilter = 'all' | 'standard' | number;
 
 interface SidebarProps {
   onToggle: () => void;
   currentConversationId: number | null;
+  conversationFilter: ConversationFilter;
+  onConversationFilterChange: (filter: ConversationFilter) => void;
   onConversationSelect: (conversationId: number | null) => void;
   onNewConversation: () => void;
   onRegisterRefresh?: (refresh: () => void) => void;
@@ -23,6 +37,8 @@ interface SidebarProps {
 export default function Sidebar({
   onToggle,
   currentConversationId,
+  conversationFilter,
+  onConversationFilterChange,
   onConversationSelect,
   onNewConversation,
   onRegisterRefresh
@@ -30,6 +46,7 @@ export default function Sidebar({
   const { apiBaseUrl } = useApiConfig();
   const { navigateToSettings } = useNavigation();
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationAgents, setConversationAgents] = useState<ConversationAgentFilter[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchExpanded, setSearchExpanded] = useState(false);
@@ -39,6 +56,7 @@ export default function Sidebar({
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [savingTitle, setSavingTitle] = useState(false);
+  const [startingAgentConversation, setStartingAgentConversation] = useState(false);
   const editingIdRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -52,7 +70,14 @@ export default function Sidebar({
   const fetchConversations = async (silent?: boolean) => {
     try {
       if (!silent) setLoading(true);
-      const response = await fetch(`${apiBaseUrl}/api/conversations`);
+      const params = new URLSearchParams();
+      if (typeof conversationFilter === 'number') {
+        params.set('agent_id', String(conversationFilter));
+      } else if (conversationFilter === 'standard') {
+        params.set('conversation_kind', 'standard');
+      }
+      const query = params.toString();
+      const response = await fetch(`${apiBaseUrl}/api/conversations${query ? `?${query}` : ''}`);
       if (response.ok) {
         const data = await response.json();
         if (silent && editingIdRef.current !== null) return;
@@ -65,12 +90,28 @@ export default function Sidebar({
     }
   };
 
+  const fetchConversationAgents = async () => {
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/conversation-agents`);
+      if (response.ok) {
+        const data = await response.json();
+        setConversationAgents(Array.isArray(data) ? data : []);
+      }
+    } catch (error) {
+      console.error('Error fetching conversation agents:', error);
+    }
+  };
+
   useEffect(() => {
     let interval: ReturnType<typeof setInterval>;
     fetchConversations().then(() => {
       interval = setInterval(() => fetchConversations(true), 5000);
     });
     return () => { if (interval) clearInterval(interval); };
+  }, [apiBaseUrl, conversationFilter]);
+
+  useEffect(() => {
+    fetchConversationAgents();
   }, [apiBaseUrl]);
 
   useEffect(() => {
@@ -78,13 +119,17 @@ export default function Sidebar({
     onRegisterRefresh(() => {
       fetchConversations(true);
     });
-  }, [onRegisterRefresh, apiBaseUrl]);
+  }, [onRegisterRefresh, apiBaseUrl, conversationFilter]);
 
   const filteredConversations = searchQuery.trim()
     ? conversations.filter((c) =>
-      c.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
+      `${c.title} ${c.agent_name || ''}`.toLowerCase().includes(searchQuery.trim().toLowerCase())
     )
     : conversations;
+
+  const selectedAgent = typeof conversationFilter === 'number'
+    ? conversationAgents.find((agent) => agent.id === conversationFilter)
+    : undefined;
 
   type DateBucket = 'today' | 'last7' | 'last30' | 'older';
   const getDateBucket = (updatedAt: string): DateBucket => {
@@ -156,10 +201,25 @@ export default function Sidebar({
     return `${monthNames[localMonth]} ${localDay}${localYear !== nowYear ? `, ${localYear}` : ''}`;
   };
 
-  const handleNewChat = () => {
-    onNewConversation();
-    // Refresh conversations after a short delay to show the new one
-    setTimeout(fetchConversations, 500);
+  const handleNewChat = async () => {
+    if (typeof conversationFilter !== 'number') {
+      onNewConversation();
+      setTimeout(fetchConversations, 500);
+      return;
+    }
+    if (selectedAgent?.status === 'archived') return;
+    setStartingAgentConversation(true);
+    try {
+      const response = await fetch(`${apiBaseUrl}/api/agents/${conversationFilter}/conversations`, { method: 'POST' });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.id) throw new Error(payload.detail || 'Unable to start agent conversation');
+      await Promise.all([fetchConversations(true), fetchConversationAgents()]);
+      onConversationSelect(payload.id);
+    } catch (error) {
+      console.error('Error starting agent conversation:', error);
+    } finally {
+      setStartingAgentConversation(false);
+    }
   };
 
   const handleDeleteConversation = async (conversationId: number) => {
@@ -173,7 +233,7 @@ export default function Sidebar({
         if (currentConversationId === conversationId) {
           onConversationSelect(null);
         }
-        fetchConversations();
+        await Promise.all([fetchConversations(), fetchConversationAgents()]);
       }
     } catch (error) {
       console.error('Error deleting conversation:', error);
@@ -217,11 +277,11 @@ export default function Sidebar({
   };
 
   return (
-    <div className="conversation-pane h-full w-full border-r border-app-border p-4">
+    <div className="conversation-pane h-full w-full border-r border-app-border p-5">
       <div className="flex flex-col h-full">
         {/* Header with New Chat icon and collapse button */}
         <div className="flex items-center justify-between mb-4">
-          <h2 className="text-xl font-semibold text-app-text">
+          <h2 className="text-xl font-bold tracking-[-0.025em] text-app-text">
             Chat History
           </h2>
           <div className="flex items-center gap-1">
@@ -237,9 +297,10 @@ export default function Sidebar({
             </button>
             <button
               onClick={handleNewChat}
-              className="p-1.5 rounded-md hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted"
-              title="New Chat"
-              aria-label="New Chat"
+              disabled={startingAgentConversation || selectedAgent?.status === 'archived'}
+              className="p-1.5 rounded-md hover:bg-app-sidebar-item-hover transition-colors text-app-text-muted disabled:cursor-not-allowed disabled:opacity-40"
+              title={selectedAgent?.status === 'archived' ? 'Archived agents cannot start new conversations' : (selectedAgent ? `New ${selectedAgent.name} conversation` : 'New Chat')}
+              aria-label={selectedAgent ? `New ${selectedAgent.name} conversation` : 'New Chat'}
             >
               <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
@@ -267,6 +328,46 @@ export default function Sidebar({
           </div>
         </div>
 
+        <div className="mb-3 flex items-center gap-2">
+          <label className="min-w-0 flex-1">
+            <span className="sr-only">Filter conversation history</span>
+            <select
+              value={typeof conversationFilter === 'number' ? `agent:${conversationFilter}` : conversationFilter}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (value.startsWith('agent:')) {
+                  onConversationFilterChange(Number(value.slice(6)));
+                } else {
+                  onConversationFilterChange(value === 'standard' ? 'standard' : 'all');
+                }
+              }}
+              className="conversation-filter w-full truncate rounded-xl border border-app-border bg-app-surface px-3 py-2.5 text-sm text-app-text outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20"
+              aria-label="Filter conversations"
+            >
+              <option value="all">All conversations</option>
+              <option value="standard">Standard chats</option>
+              {conversationAgents.map((agent) => (
+                <option key={agent.id} value={`agent:${agent.id}`}>
+                  {agent.name} ({agent.conversation_count}){agent.status === 'archived' ? ' — archived' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          {conversationFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => onConversationFilterChange('all')}
+              className="rounded-lg border border-app-border p-2 text-app-text-muted transition-colors hover:bg-app-sidebar-item-hover hover:text-app-text"
+              title="Clear conversation filter"
+              aria-label="Clear conversation filter"
+            >
+              <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          )}
+        </div>
+
         {searchExpanded && (
           <div className="mb-3">
             <div className="relative">
@@ -291,7 +392,7 @@ export default function Sidebar({
         {/* Conversation list */}
         <div className="conversation-list-scroll flex-1 overflow-y-auto mb-4">
           {loading ? (
-            <div className="space-y-2">
+            <div className="space-y-3">
               {Array.from({ length: 5 }).map((_, i) => (
                 <div key={i} className="py-2 px-2.5 rounded-lg animate-pulse">
                   <div className="h-4 bg-app-border/50 rounded w-3/4 mb-1.5"></div>
@@ -305,7 +406,7 @@ export default function Sidebar({
             </div>
           ) : filteredConversations.length === 0 ? (
             <div className="text-center py-4 text-app-text-muted text-sm">
-              No conversations match your search
+              {searchQuery.trim() ? 'No conversations match your search' : 'No conversations in this filter'}
             </div>
           ) : (
             <div className="space-y-2">
@@ -314,15 +415,15 @@ export default function Sidebar({
                 if (!list.length) return null;
                 return (
                   <div key={bucket}>
-                    <h3 className="text-xs font-semibold text-app-text-muted uppercase tracking-wide mb-1 px-1">
+                    <h3 className="mb-1.5 px-1 text-[10px] font-bold uppercase tracking-[0.14em] text-app-text-muted">
                       {bucketLabels[bucket]}
                     </h3>
                     <div className="space-y-0.5">
                       {list.map((conversation) => (
                         <div
                           key={conversation.id}
-                          className={`group relative flex items-center gap-1 py-2 px-2.5 rounded-lg transition-colors border-l-4 border-app-selected-border ${currentConversationId === conversation.id
-                            ? 'bg-app-selected-bg text-app-text'
+                          className={`conversation-item group relative flex items-center gap-1 rounded-xl border-l-[3px] border-app-selected-border px-3 py-2.5 transition-all ${currentConversationId === conversation.id
+                            ? 'is-active bg-app-selected-bg text-app-text'
                             : 'bg-app-sidebar-item-bg hover:bg-app-sidebar-item-hover text-app-sidebar-item-text border-transparent'
                             }`}
                         >
@@ -369,7 +470,16 @@ export default function Sidebar({
                               onClick={() => onConversationSelect(conversation.id)}
                               className="w-full min-w-0 text-left leading-tight pr-1 group-hover:pr-16"
                             >
-                              <p className="text-sm font-medium truncate leading-snug">{conversation.title}</p>
+                              {conversation.conversation_kind === 'agent' && (
+                                <div className="mb-1 flex min-w-0 items-center">
+                                  <span className="agent-badge max-w-full truncate rounded-full bg-app-accent/10 px-2 py-0.5 text-[9px] font-bold uppercase tracking-[0.08em] text-app-accent" title={conversation.agent_name || 'Agent'}>
+                                    {conversation.agent_name || 'Agent'}
+                                  </span>
+                                </div>
+                              )}
+                              <p className="truncate text-sm font-medium leading-snug" title={conversation.title}>
+                                {conversation.title}
+                              </p>
                               <p className="text-xs text-app-text-muted mt-0.5 leading-snug">
                                 {formatDateTime(conversation.updated_at)}
                               </p>

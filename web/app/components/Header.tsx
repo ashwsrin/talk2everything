@@ -26,14 +26,15 @@ export default function Header() {
   const dashDropdownRef = useRef<HTMLDivElement>(null);
   const userName = 'John Doe'; // Default user name for now
   const { theme, setTheme } = useTheme();
-  const { navigateToSettings, navigateToExports, navigateToChat, navigateToDashboard } = useNavigation();
+  const { navigateToSettings, navigateToExports, navigateToChat, navigateToAgents, navigateToDashboard } = useNavigation();
   const { apiBaseUrl, appSettings } = useApiConfig();
   const pathname = usePathname();
   const isDashboardView = pathname?.startsWith('/dashboard/');
   const isExportsView = pathname?.startsWith('/exports');
+  const isAgentsView = pathname?.startsWith('/agents');
   const dashboardsEnabled = appSettings?.dashboards_enabled !== false;
   const currentThemeLabel = THEME_OPTIONS.find((o) => o.id === theme)?.label ?? theme;
-  const headerIconClass = 'p-2 rounded-full transition-colors text-[var(--app-header-muted,var(--app-text-muted))] hover:bg-[var(--app-header-hover,var(--app-sidebar-item-hover))] hover:text-[var(--app-header-text,var(--app-text))]';
+  const headerIconClass = 'app-header-icon p-2 rounded-full transition-colors text-[var(--app-header-muted,var(--app-text-muted))] hover:bg-[var(--app-header-hover,var(--app-sidebar-item-hover))] hover:text-[var(--app-header-text,var(--app-text))]';
 
   const fetchDashboards = useCallback(async () => {
     try {
@@ -89,29 +90,32 @@ export default function Header() {
 
   return (
     <header
-      className="app-header w-full h-14 border-b flex items-center justify-between px-6 z-50 border-[var(--app-header-border,var(--app-border))] bg-[var(--app-header-bg,var(--app-surface))]"
+      className="app-header z-50 flex h-16 w-full items-center justify-between border-b px-5 border-[var(--app-header-border,var(--app-border))] bg-[var(--app-header-bg,var(--app-surface))]"
     >
       {/* Logo Section */}
       <button
         type="button"
         onClick={() => navigateToChat()}
-        className="flex items-center gap-2 rounded-md transition-opacity hover:opacity-85 focus:outline-none focus:ring-2 focus:ring-app-accent focus:ring-offset-2 focus:ring-offset-[var(--app-header-bg,var(--app-surface))]"
+        className="app-brand flex items-center gap-3 rounded-xl transition-opacity hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-app-accent focus:ring-offset-2 focus:ring-offset-[var(--app-header-bg,var(--app-surface))]"
         title="Home"
         aria-label="Go to home page"
       >
-        <img
-          src="/logo.png"
-          alt="Talk2Everything"
-          className="h-9 w-9 object-contain"
-        />
-        <h1 className="text-2xl font-bold text-[var(--app-header-text,var(--app-text))]">
+        <span className="app-brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" className="h-8 w-8" fill="none">
+            <circle cx="20" cy="20" r="19" fill="#ffffff" fillOpacity="0.08" />
+            <path d="M9 23c5-1 7-9 12-9 4 0 5 5 10 4" stroke="#62DAD4" strokeWidth="4" strokeLinecap="round" />
+            <path d="M10 29c5 0 8-8 13-8 4 0 5 4 8 4" stroke="#7EDB00" strokeWidth="4" strokeLinecap="round" />
+            <path d="M10 16c4-1 6-6 10-7 4-1 7 3 10 2" stroke="#FF4057" strokeWidth="4" strokeLinecap="round" />
+          </svg>
+        </span>
+        <h1 className="text-xl font-bold tracking-[-0.02em] text-[var(--app-header-text,var(--app-text))]">
           Talk2Everything
         </h1>
       </button>
 
       {/* Actions Section */}
-      <div className="flex items-center gap-3">
-        {(isDashboardView || isExportsView) && (
+      <div className="flex items-center gap-1.5">
+        {(isDashboardView || isExportsView || isAgentsView) && (
           <button
             onClick={() => navigateToChat()}
             className={headerIconClass}
@@ -123,6 +127,17 @@ export default function Header() {
             </svg>
           </button>
         )}
+
+        <button
+          onClick={() => navigateToAgents()}
+          className={headerIconClass}
+          title="Agents Center"
+          aria-label="Agents Center"
+        >
+          <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 7a3 3 0 116 0 3 3 0 01-6 0zm8 9a3 3 0 116 0 3 3 0 01-6 0zM3 18a4 4 0 018 0M13 9l3 4" />
+          </svg>
+        </button>
 
         <button
           onClick={() => navigateToExports()}
@@ -206,13 +221,13 @@ export default function Header() {
         <div className="relative" ref={dropdownRef}>
           <button
             onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-            className="flex items-center space-x-3 px-4 py-2 rounded-lg transition-colors text-[var(--app-header-text,var(--app-text))] hover:bg-[var(--app-header-hover,transparent)] hover:opacity-90"
+            className="app-user-menu flex items-center space-x-2.5 rounded-xl px-2 py-1.5 transition-colors text-[var(--app-header-text,var(--app-text))] hover:bg-[var(--app-header-hover,transparent)] hover:opacity-90"
             aria-label="User menu"
           >
             {/* User Icon */}
-            <div className="w-10 h-10 rounded-full flex items-center justify-center bg-[var(--app-avatar-bg,var(--app-accent))]">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--app-avatar-bg,var(--app-accent))]">
               <svg
-                className="w-6 h-6 text-white"
+                className="h-5 w-5 text-[var(--app-avatar-icon,#003846)]"
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"

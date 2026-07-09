@@ -19,7 +19,9 @@ KEYS = (
     "agent_mode",
     # Supervisor prompt for Supervisor-Worker mode
     "supervisor_prompt",
+    "answer_trace_enabled",
     "execution_details_enabled",
+    "nl2sql_right_panel_enabled",
     "sql_sandbox_enabled",
     "dashboards_enabled",
     "clipboard_image_paste_enabled",
@@ -31,7 +33,9 @@ DEFAULTS = {
     "system_prompt": lambda: "",
     "agent_mode": lambda: "react",  # default = ReAct single-agent mode
     "supervisor_prompt": lambda: "",
+    "answer_trace_enabled": lambda: "true",
     "execution_details_enabled": lambda: "true",
+    "nl2sql_right_panel_enabled": lambda: "false",
     "sql_sandbox_enabled": lambda: "true",
     "dashboards_enabled": lambda: "true",
     "clipboard_image_paste_enabled": lambda: "true",
