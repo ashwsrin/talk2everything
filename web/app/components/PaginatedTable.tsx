@@ -1,16 +1,19 @@
 'use client';
 import React, { useState, useMemo } from 'react';
+import ExpandableTable from './ExpandableTable';
 
 interface PaginatedTableProps {
     columns: string[];
     data: Record<string, unknown>[];
     pageSize?: number;
+    headerActions?: React.ReactNode;
 }
 
 const PaginatedTable: React.FC<PaginatedTableProps> = ({
     columns,
     data,
     pageSize = 20,
+    headerActions,
 }) => {
     const [page, setPage] = useState(0);
 
@@ -20,11 +23,42 @@ const PaginatedTable: React.FC<PaginatedTableProps> = ({
         [data, page, pageSize]
     );
 
+    const paginationControls = totalPages > 1 ? (
+        <div className="flex items-center justify-between gap-3">
+            <span className="text-xs text-gray-500 dark:text-gray-400">
+                Showing {page * pageSize + 1}–{Math.min((page + 1) * pageSize, data.length)} of {data.length} rows
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+                <button
+                    type="button"
+                    disabled={page === 0}
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    className="px-2.5 py-1 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                    ◀ Prev
+                </button>
+                <span className="text-xs text-gray-500 dark:text-gray-400 px-2">
+                    {page + 1} / {totalPages}
+                </span>
+                <button
+                    type="button"
+                    disabled={page >= totalPages - 1}
+                    onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                    className="px-2.5 py-1 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                    Next ▶
+                </button>
+            </div>
+        </div>
+    ) : null;
+
     return (
-        <div className="my-3">
-            {/* Table */}
-            <div className="overflow-x-hidden rounded-lg border border-gray-200 dark:border-gray-700">
-                <table className="w-full table-fixed text-sm">
+        <ExpandableTable
+            label={`Table view · ${data.length} row${data.length === 1 ? '' : 's'}`}
+            footer={paginationControls}
+            headerActions={headerActions}
+        >
+                <table className="w-full table-fixed border-collapse text-sm">
                     <thead>
                         <tr className="bg-gray-100 dark:bg-gray-800">
                             {columns.map((col) => (
@@ -59,38 +93,7 @@ const PaginatedTable: React.FC<PaginatedTableProps> = ({
                         ))}
                     </tbody>
                 </table>
-            </div>
-
-            {/* Pagination controls */}
-            {totalPages > 1 && (
-                <div className="flex items-center justify-between mt-2 px-1">
-                    <span className="text-xs text-gray-500 dark:text-gray-400">
-                        Showing {page * pageSize + 1}–{Math.min((page + 1) * pageSize, data.length)} of {data.length} rows
-                    </span>
-                    <div className="flex items-center gap-1">
-                        <button
-                            type="button"
-                            disabled={page === 0}
-                            onClick={() => setPage((p) => Math.max(0, p - 1))}
-                            className="px-2.5 py-1 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                        >
-                            ◀ Prev
-                        </button>
-                        <span className="text-xs text-gray-500 dark:text-gray-400 px-2">
-                            {page + 1} / {totalPages}
-                        </span>
-                        <button
-                            type="button"
-                            disabled={page >= totalPages - 1}
-                            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-                            className="px-2.5 py-1 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-                        >
-                            Next ▶
-                        </button>
-                    </div>
-                </div>
-            )}
-        </div>
+        </ExpandableTable>
     );
 };
 

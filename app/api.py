@@ -4838,7 +4838,18 @@ async def sql_sandbox_reanalyze(request: dict, background_tasks: BackgroundTasks
             result_message = str((results or {}).get("message") or "").strip()
             if not result_message and result_truncated:
                 result_message = f"More records exist. Results were capped to the first {row_limit} rows."
-            table_json = json.dumps({"_sandboxTable": True, "columns": cols, "data": rows_data}, default=_safe_json_default)
+            table_json = json.dumps(
+                {
+                    "_sandboxTable": True,
+                    "columns": cols,
+                    "data": rows_data,
+                    "sql_query": sql,
+                    "source_type": "sandbox",
+                    "row_limit": row_limit,
+                    "truncated": result_truncated,
+                },
+                default=_safe_json_default,
+            )
             result_heading = (
                 f"### Results ({len(rows_data)} rows, capped)"
                 if result_truncated

@@ -2649,6 +2649,21 @@ def _extract_worker_tool_calls_from_messages(messages: list) -> list:
     return tool_calls
 
 
+def _resolve_supervisor_tool_target(tool_call: Any, tool_to_node: dict[str, str]) -> str:
+    """Route a supervisor delegation to the node named by its explicit tool call.
+
+    Delegated task text can contain ordinary business fields such as email
+    addresses. Those fields must not override a valid worker selection because
+    worker nodes can only execute the delegation tool assigned to that node.
+    """
+    name = (
+        tool_call.get("name", "")
+        if isinstance(tool_call, dict)
+        else getattr(tool_call, "name", "")
+    ) or ""
+    return tool_to_node.get(str(name).strip(), "supervisor")
+
+
 def _create_supervisor_graph(workers: list[dict]):
     """
     Create a Supervisor-Worker graph where the supervisor delegates to worker sub-graphs.
@@ -2923,25 +2938,6 @@ def _create_supervisor_graph(workers: list[dict]):
         w["name"].replace(" ", "_"): f"delegate_to_{w['name'].replace(' ', '_')}" for w in workers
     }
 
-    def _worker_is_email_capable(w: dict) -> bool:
-        name = (w.get("name") or "").lower()
-        desc = (w.get("description") or "").lower()
-        tools_text = " ".join([str(t).lower() for t in (w.get("tools") or [])])
-        haystack = f"{name} {desc} {tools_text}"
-        # Keep this conservative but practical across naming styles.
-        email_markers = ("email", "mail", "notification", "notify", "smtp", "oic")
-        return any(m in haystack for m in email_markers)
-
-    email_worker_tool_names = {
-        f"delegate_to_{w['name'].replace(' ', '_')}"
-        for w in workers
-        if _worker_is_email_capable(w)
-    }
-
-    def _is_email_intent_text(text: str) -> bool:
-        t = (text or "").lower()
-        return any(k in t for k in ("send email", "send an email", "email ", " mail ", "notify", "notification"))
-
     # Delegate tool names that should bypass supervisor post-processing.
     passthrough_delegate_tools = {
         f"delegate_to_{w['name'].replace(' ', '_')}"
@@ -3076,32 +3072,14 @@ def _create_supervisor_graph(workers: list[dict]):
             tool_invocation_count = sum(1 for m in messages if isinstance(m, ToolMessage))
             if tool_invocation_count >= MAX_SUPERVISOR_DELEGATIONS:
                 return END
-            # Route to the worker node matching the first tool call
-            first_tool_name = ""
+            # Route to the worker node matching the first tool call.
             tc = tool_calls[0]
-            first_tool_name = (tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")) or ""
-            first_tool_name = first_tool_name.strip()
 
-            first_args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
-            if not isinstance(first_args, dict):
-                first_args = {}
-            delegated_task = str(first_args.get("task") or "")
-            email_intent = _is_email_intent_text(delegated_task)
-
-            # If email intent is present, prefer an email-capable worker when available.
-            if email_intent and email_worker_tool_names:
-                if first_tool_name not in email_worker_tool_names:
-                    preferred_email_tool = next(iter(email_worker_tool_names))
-                    preferred_node = tool_to_node.get(preferred_email_tool)
-                    if preferred_node:
-                        return preferred_node
-
-            target_node = tool_to_node.get(first_tool_name)
-            if target_node:
-                return target_node
-            # Unknown/missing tool name: avoid misrouting to an arbitrary worker.
-            # Let supervisor re-plan in the next turn.
-            return "supervisor"
+            # A worker node can execute only its own delegation tool, so preserve
+            # the model's explicit valid selection. Unknown tool names return to
+            # the supervisor for replanning instead of being sent to a mismatched
+            # worker node.
+            return _resolve_supervisor_tool_target(tc, tool_to_node)
         return END
 
     # Build the supervisor graph with individual worker nodes

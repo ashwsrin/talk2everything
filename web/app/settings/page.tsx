@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import ReactMarkdown from 'react-markdown';
 import { useApiConfig } from '../contexts/ApiConfigContext';
@@ -67,6 +67,10 @@ type FusionAgentPreview = {
   card_url: string;
   location_type?: string;
 };
+
+const WORKERS_PER_PAGE = 10;
+const MCP_SERVERS_PER_PAGE = 8;
+const MODELS_PER_PAGE = 10;
 
 type AppSettingsFormState = {
   system_prompt: string;
@@ -186,6 +190,9 @@ export default function SettingsPage() {
   const [appSettingsSaving, setAppSettingsSaving] = useState(false);
   const [appSettingsError, setAppSettingsError] = useState<string | null>(null);
   const [appSettingsSuccess, setAppSettingsSuccess] = useState<string | null>(null);
+  const [isEnvironmentExpanded, setIsEnvironmentExpanded] = useState(false);
+  const [isApplicationPromptExpanded, setIsApplicationPromptExpanded] = useState(false);
+  const [isApplicationPromptDirty, setIsApplicationPromptDirty] = useState(false);
   const [dashboardSqlTools, setDashboardSqlTools] = useState<DashboardSqlToolOption[]>([]);
   const [selectedDashboardSqlTool, setSelectedDashboardSqlTool] = useState('');
   const [dashboardSqlLoading, setDashboardSqlLoading] = useState(false);
@@ -225,6 +232,65 @@ export default function SettingsPage() {
   const [expandedServers, setExpandedServers] = useState<Set<number>>(new Set());
   const [isAddFormExpanded, setIsAddFormExpanded] = useState(false);
   const [expandedToolDetails, setExpandedToolDetails] = useState<Set<string>>(new Set());
+  const [serverSearch, setServerSearch] = useState('');
+  const [serverStatusFilter, setServerStatusFilter] = useState<'all' | 'active' | 'inactive' | 'included' | 'excluded' | 'no-tools'>('all');
+  const [serverTransportFilter, setServerTransportFilter] = useState<'all' | Server['transport_type']>('all');
+  const [serverPage, setServerPage] = useState(1);
+  const [serverToolSearches, setServerToolSearches] = useState<Record<number, string>>({});
+
+  const enabledAppFeatureCount = useMemo(() => [
+    appSettingsForm.answer_trace_enabled,
+    appSettingsForm.execution_details_enabled,
+    appSettingsForm.nl2sql_right_panel_enabled,
+    appSettingsForm.sql_sandbox_enabled,
+    appSettingsForm.dashboards_enabled,
+    appSettingsForm.clipboard_image_paste_enabled,
+    appSettingsForm.file_upload_enabled,
+    appSettingsForm.web_search_enabled,
+  ].filter(Boolean).length, [appSettingsForm]);
+
+  const serverStats = useMemo(() => ({
+    active: servers.filter((server) => server.is_active).length,
+    included: servers.filter((server) => server.include_in_llm !== false).length,
+    tools: servers.reduce((total, server) => total + (serverTools[server.name]?.length || 0), 0),
+  }), [servers, serverTools]);
+
+  const filteredServers = useMemo(() => {
+    const query = serverSearch.trim().toLocaleLowerCase();
+    return [...servers]
+      .filter((server) => {
+        const tools = serverTools[server.name] || [];
+        const searchableText = [
+          server.name,
+          server.url,
+          server.command,
+          server.system_instruction,
+          server.transport_type,
+          ...tools.flatMap((tool) => [tool.name, tool.description]),
+        ].filter(Boolean).join(' ').toLocaleLowerCase();
+        const matchesSearch = !query || searchableText.includes(query);
+        const matchesStatus = serverStatusFilter === 'all'
+          || (serverStatusFilter === 'active' && server.is_active)
+          || (serverStatusFilter === 'inactive' && !server.is_active)
+          || (serverStatusFilter === 'included' && server.include_in_llm !== false)
+          || (serverStatusFilter === 'excluded' && server.include_in_llm === false)
+          || (serverStatusFilter === 'no-tools' && tools.length === 0);
+        const matchesTransport = serverTransportFilter === 'all' || server.transport_type === serverTransportFilter;
+        return matchesSearch && matchesStatus && matchesTransport;
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  }, [servers, serverTools, serverSearch, serverStatusFilter, serverTransportFilter]);
+
+  const serverPageCount = Math.max(1, Math.ceil(filteredServers.length / MCP_SERVERS_PER_PAGE));
+  const currentServerPage = Math.min(serverPage, serverPageCount);
+  const visibleServers = filteredServers.slice(
+    (currentServerPage - 1) * MCP_SERVERS_PER_PAGE,
+    currentServerPage * MCP_SERVERS_PER_PAGE,
+  );
+
+  useEffect(() => {
+    if (serverPage > serverPageCount) setServerPage(serverPageCount);
+  }, [serverPage, serverPageCount]);
 
   // --- MCP Tools (Admin) tab state ---
   const [availableDebugTools, setAvailableDebugTools] = useState<{ name: string; description: string }[]>([]);
@@ -243,6 +309,46 @@ export default function SettingsPage() {
   const [adminSaving, setAdminSaving] = useState(false);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminSuccess, setAdminSuccess] = useState<string | null>(null);
+  const [adminDirty, setAdminDirty] = useState(false);
+  const [modelSearch, setModelSearch] = useState('');
+  const [modelStatusFilter, setModelStatusFilter] = useState<'all' | 'enabled' | 'disabled'>('all');
+  const [modelCapabilityFilter, setModelCapabilityFilter] = useState<'all' | 'text' | 'image' | 'pdf' | 'web'>('all');
+  const [modelPage, setModelPage] = useState(1);
+
+  const modelStats = useMemo(() => ({
+    enabled: modelConfigRows.filter((row) => row.enabled).length,
+    multimodal: modelConfigRows.filter((row) => row.image_input || row.pdf_input).length,
+    web: modelConfigRows.filter((row) => row.web_search).length,
+  }), [modelConfigRows]);
+
+  const filteredModelRows = useMemo(() => {
+    const query = modelSearch.trim().toLocaleLowerCase();
+    return modelConfigRows
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => {
+        const matchesSearch = !query || row.model_id.toLocaleLowerCase().includes(query);
+        const matchesStatus = modelStatusFilter === 'all'
+          || (modelStatusFilter === 'enabled' && row.enabled)
+          || (modelStatusFilter === 'disabled' && !row.enabled);
+        const matchesCapability = modelCapabilityFilter === 'all'
+          || (modelCapabilityFilter === 'text' && row.text_input)
+          || (modelCapabilityFilter === 'image' && row.image_input)
+          || (modelCapabilityFilter === 'pdf' && row.pdf_input)
+          || (modelCapabilityFilter === 'web' && row.web_search);
+        return matchesSearch && matchesStatus && matchesCapability;
+      });
+  }, [modelConfigRows, modelSearch, modelStatusFilter, modelCapabilityFilter]);
+
+  const modelPageCount = Math.max(1, Math.ceil(filteredModelRows.length / MODELS_PER_PAGE));
+  const currentModelPage = Math.min(modelPage, modelPageCount);
+  const visibleModelRows = filteredModelRows.slice(
+    (currentModelPage - 1) * MODELS_PER_PAGE,
+    currentModelPage * MODELS_PER_PAGE,
+  );
+
+  useEffect(() => {
+    if (modelPage > modelPageCount) setModelPage(modelPageCount);
+  }, [modelPage, modelPageCount]);
 
   // --- Admin tab state (system prompt) ---
   const [systemPrompt, setSystemPrompt] = useState('');
@@ -323,6 +429,69 @@ export default function SettingsPage() {
   const [fusionPreviewLoading, setFusionPreviewLoading] = useState(false);
   const [expandedWorkerTools, setExpandedWorkerTools] = useState<Set<number>>(new Set());
   const [isAddWorkerExpanded, setIsAddWorkerExpanded] = useState(false);
+  const [isSupervisorPromptExpanded, setIsSupervisorPromptExpanded] = useState(false);
+  const [workerSearch, setWorkerSearch] = useState('');
+  const [workerStatusFilter, setWorkerStatusFilter] = useState<'all' | 'enabled' | 'disabled' | 'needs-setup'>('all');
+  const [workerTypeFilter, setWorkerTypeFilter] = useState<'all' | 'local' | 'a2a'>('all');
+  const [workerSort, setWorkerSort] = useState<'name' | 'newest'>('name');
+  const [workerPage, setWorkerPage] = useState(1);
+
+  const workerStats = useMemo(() => {
+    const external = workers.filter((worker) => Boolean(worker.a2a_catalog_url || worker.a2a_discovery_url)).length;
+    const enabled = workers.filter((worker) => worker.is_active).length;
+    const needsSetup = workers.filter((worker) => (
+      !worker.a2a_catalog_url && !worker.a2a_discovery_url && worker.tools.length === 0
+    )).length;
+    const ready = workers.filter((worker) => (
+      worker.is_active && (Boolean(worker.a2a_catalog_url || worker.a2a_discovery_url) || worker.tools.length > 0)
+    )).length;
+    return { enabled, external, local: workers.length - external, needsSetup, ready };
+  }, [workers]);
+
+  const filteredWorkers = useMemo(() => {
+    const query = workerSearch.trim().toLocaleLowerCase();
+    const matches = workers.filter((worker) => {
+      const isExternal = Boolean(worker.a2a_catalog_url || worker.a2a_discovery_url);
+      const needsSetup = !isExternal && worker.tools.length === 0;
+      const searchableText = [
+        worker.name,
+        worker.description,
+        worker.model_id,
+        worker.a2a_search_query,
+        ...worker.tools,
+      ].filter(Boolean).join(' ').toLocaleLowerCase();
+      const matchesSearch = !query || searchableText.includes(query);
+      const matchesStatus = workerStatusFilter === 'all'
+        || (workerStatusFilter === 'enabled' && worker.is_active)
+        || (workerStatusFilter === 'disabled' && !worker.is_active)
+        || (workerStatusFilter === 'needs-setup' && needsSetup);
+      const matchesType = workerTypeFilter === 'all'
+        || (workerTypeFilter === 'a2a' && isExternal)
+        || (workerTypeFilter === 'local' && !isExternal);
+      return matchesSearch && matchesStatus && matchesType;
+    });
+
+    return [...matches].sort((a, b) => (
+      workerSort === 'newest'
+        ? new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+        : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+    ));
+  }, [workers, workerSearch, workerStatusFilter, workerTypeFilter, workerSort]);
+
+  const workerPageCount = Math.max(1, Math.ceil(filteredWorkers.length / WORKERS_PER_PAGE));
+  const currentWorkerPage = Math.min(workerPage, workerPageCount);
+  const visibleWorkers = filteredWorkers.slice(
+    (currentWorkerPage - 1) * WORKERS_PER_PAGE,
+    currentWorkerPage * WORKERS_PER_PAGE,
+  );
+  const allToolNames = useMemo(
+    () => [...new Set(Object.values(serverTools).flat().map((tool) => tool.full_name || tool.name))],
+    [serverTools],
+  );
+
+  useEffect(() => {
+    if (workerPage > workerPageCount) setWorkerPage(workerPageCount);
+  }, [workerPage, workerPageCount]);
 
   // Fetch servers on mount (only when MCP tab is relevant)
   useEffect(() => {
@@ -571,6 +740,7 @@ export default function SettingsPage() {
         file_upload_enabled: data.file_upload_enabled !== false,
         web_search_enabled: data.web_search_enabled !== false,
       });
+      setIsApplicationPromptDirty(false);
     } catch (err) {
       setAppSettingsError(isNetworkError(err) || (err instanceof Error && err.name === 'AbortError')
         ? `Cannot connect to backend. Make sure the backend is running.`
@@ -710,9 +880,11 @@ export default function SettingsPage() {
       if (!response.ok) throw new Error('Failed to load model configs');
       const data = await response.json();
       setModelConfigRows(Array.isArray(data) ? data : []);
+      setAdminDirty(false);
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : 'Failed to load model configs');
       setModelConfigRows([]);
+      setAdminDirty(false);
     } finally {
       setAdminLoading(false);
     }
@@ -858,8 +1030,8 @@ export default function SettingsPage() {
   };
 
   useEffect(() => {
-    if (activeTab === 'admin') fetchAdminModels();
-  }, [activeTab, fetchAdminModels]);
+    if (activeTab === 'admin' && !adminDirty) fetchAdminModels();
+  }, [activeTab, adminDirty, fetchAdminModels]);
 
   const addAdminRow = () => {
     setModelConfigRows((prev) => [
@@ -873,6 +1045,11 @@ export default function SettingsPage() {
         web_search: false,
       },
     ]);
+    setModelSearch('');
+    setModelStatusFilter('all');
+    setModelCapabilityFilter('all');
+    setModelPage(Math.ceil((modelConfigRows.length + 1) / MODELS_PER_PAGE));
+    setAdminDirty(true);
     setAdminSuccess(null);
   };
 
@@ -883,11 +1060,13 @@ export default function SettingsPage() {
       else next[index] = { ...next[index], [field]: value };
       return next;
     });
+    setAdminDirty(true);
     setAdminSuccess(null);
   };
 
   const removeAdminRow = (index: number) => {
     setModelConfigRows((prev) => prev.filter((_, i) => i !== index));
+    setAdminDirty(true);
     setAdminSuccess(null);
   };
 
@@ -917,6 +1096,7 @@ export default function SettingsPage() {
       }
       const data = await response.json();
       setModelConfigRows(Array.isArray(data) ? data : []);
+      setAdminDirty(false);
       setAdminSuccess('Model configs saved.');
     } catch (err) {
       setAdminError(err instanceof Error ? err.message : 'Failed to save model configs');
@@ -989,6 +1169,7 @@ export default function SettingsPage() {
         web_search_enabled: !!appSettingsForm.web_search_enabled,
       });
       setAppSettingsSuccess('Settings saved.');
+      setIsApplicationPromptDirty(false);
     } catch (err) {
       setAppSettingsError(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
@@ -1631,10 +1812,10 @@ export default function SettingsPage() {
   };
 
   return (
-    <div className="min-h-screen bg-app-bg text-app-text p-8">
+    <div className="min-h-screen bg-app-bg p-4 text-app-text sm:p-8">
       <div className="max-w-6xl mx-auto">
         <div className="mb-8">
-          <div className="flex items-center justify-between mb-4">
+          <div className="mb-4 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <h1 className="text-3xl font-bold text-app-text mb-2">
                 Settings
@@ -1645,7 +1826,7 @@ export default function SettingsPage() {
                   : activeTab === 'mcp-tools'
                     ? 'Test and debug MCP tools'
                     : activeTab === 'admin'
-                      ? 'Model configs for model selection when asking a question'
+                      ? 'Manage available models and their input capabilities'
                       : activeTab === 'agent'
                         ? 'Default chat runtime, supervisor prompt, and worker configuration'
                         : activeTab === 'agents-center'
@@ -1663,7 +1844,7 @@ export default function SettingsPage() {
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-2 border-b border-app-border mb-6">
+        <div className="mb-6 flex gap-2 overflow-x-auto border-b border-app-border [&>button]:shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('application')}
@@ -1704,7 +1885,7 @@ export default function SettingsPage() {
             onClick={() => setActiveTab('admin')}
             className={`px-4 py-2 rounded-t-lg font-medium transition-colors ${activeTab === 'admin' ? 'bg-app-border/50 text-app-text' : 'text-app-text-muted hover:text-app-text'}`}
           >
-            LLM's
+            LLMs
           </button>
         </div>
 
@@ -1722,14 +1903,36 @@ export default function SettingsPage() {
               </div>
             )}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow p-6">
-              <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-gray-100">
-                Application settings
-              </h2>
+              <div className="mb-5 flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Application settings</h2>
+                  <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Manage the chat experience and advanced runtime defaults.</p>
+                </div>
+                <span className="text-xs text-gray-500 dark:text-gray-400">{enabledAppFeatureCount} of 8 features enabled</span>
+              </div>
               {appSettingsLoading ? (
                 <p className="text-app-text-muted">Loading settings…</p>
               ) : (
                 <form onSubmit={saveAppSettings} className="space-y-4">
                   {/* Read-only environment settings */}
+                  <div className="overflow-hidden rounded-xl border border-gray-200 dark:border-gray-700">
+                    <button
+                      type="button"
+                      onClick={() => setIsEnvironmentExpanded((expanded) => !expanded)}
+                      aria-expanded={isEnvironmentExpanded}
+                      aria-controls="application-environment-settings"
+                      className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left hover:bg-gray-50 dark:hover:bg-gray-700/40"
+                    >
+                      <div>
+                        <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Environment</h3>
+                        <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">5 read-only values from the server environment</p>
+                      </div>
+                      <svg className={`h-5 w-5 shrink-0 text-gray-400 transition-transform ${isEnvironmentExpanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                      </svg>
+                    </button>
+                    {isEnvironmentExpanded && (
+                      <div id="application-environment-settings" className="grid gap-4 border-t border-gray-200 p-4 md:grid-cols-2 dark:border-gray-700">
                   <div>
                     <label htmlFor="database_url" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
                       Database
@@ -1805,13 +2008,16 @@ export default function SettingsPage() {
                       Set via OCI_PROFILE in .env; restart required to change.
                     </p>
                   </div>
+                      </div>
+                    )}
+                  </div>
 
                   {/* Editable settings */}
                   <div className="pt-4 mt-6 border-t border-gray-200 dark:border-gray-700">
                     <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">
                       Feature Toggles
                     </h3>
-                    <div className="space-y-3">
+                    <div className="grid gap-3 md:grid-cols-2">
                       {[
                         {
                           key: 'answer_trace_enabled' as const,
@@ -1854,9 +2060,9 @@ export default function SettingsPage() {
                           description: 'Allow or block web search in chat.',
                         },
                       ].map((item) => (
-                        <label
+                        <div
                           key={item.key}
-                          className="flex items-center justify-between gap-4 rounded-xl border border-gray-200 dark:border-gray-700 px-4 py-3"
+                          className="flex min-h-24 items-center justify-between gap-4 rounded-xl border border-gray-200 px-4 py-3 transition-colors hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-700/30"
                         >
                           <div>
                             <div className="text-sm font-medium text-gray-900 dark:text-gray-100">{item.label}</div>
@@ -1879,34 +2085,55 @@ export default function SettingsPage() {
                               }`}
                             />
                           </button>
-                        </label>
+                        </div>
                       ))}
                     </div>
                   </div>
 
-                  <div className="pt-4 mt-6 border-t border-gray-200 dark:border-gray-700">
-                    <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3">
-                      System Prompt
-                    </h3>
-                    <p className="text-sm text-gray-500 dark:text-gray-400 mb-3">
-                      The full system prompt sent to the LLM. Supports placeholders: <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{TODAY_DATE}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{CURRENT_YEAR}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{ADB_NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{AGENTIC_TOOLS_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{DEEPWIKI_INSTRUCTIONS}}'}</code>.
-                    </p>
-                    <textarea
-                      id="system_prompt"
-                      rows={12}
-                      value={appSettingsForm.system_prompt}
-                      onChange={(e) => setAppSettingsForm((f) => ({ ...f, system_prompt: e.target.value }))}
-                      className="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-gray-900 dark:text-gray-100 font-mono text-sm"
-                      placeholder="Enter system prompt..."
-                    />
+                  <div className="mt-6 overflow-hidden rounded-xl border border-gray-200 dark:border-gray-700">
+                    <button
+                      type="button"
+                      onClick={() => setIsApplicationPromptExpanded((expanded) => !expanded)}
+                      aria-expanded={isApplicationPromptExpanded}
+                      aria-controls="application-system-prompt"
+                      className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left hover:bg-gray-50 dark:hover:bg-gray-700/40"
+                    >
+                      <div>
+                        <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">System Prompt</h3>
+                        <p className={`mt-0.5 text-xs ${isApplicationPromptDirty ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'}`}>
+                          {isApplicationPromptDirty ? 'Unsaved changes' : 'Advanced instructions and runtime placeholders'}
+                        </p>
+                      </div>
+                      <svg className={`h-5 w-5 shrink-0 text-gray-400 transition-transform ${isApplicationPromptExpanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                      </svg>
+                    </button>
+                    {isApplicationPromptExpanded && (
+                      <div id="application-system-prompt" className="border-t border-gray-200 p-4 dark:border-gray-700">
+                        <p className="mb-3 text-sm text-gray-500 dark:text-gray-400">
+                          The full system prompt sent to the LLM. Supports placeholders: <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{TODAY_DATE}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{CURRENT_YEAR}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{ADB_NL2SQL_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{AGENTIC_TOOLS_INSTRUCTIONS}}'}</code>, <code className="text-xs bg-gray-100 dark:bg-gray-700 px-1 py-0.5 rounded">{'{{DEEPWIKI_INSTRUCTIONS}}'}</code>.
+                        </p>
+                        <textarea
+                          id="system_prompt"
+                          rows={12}
+                          value={appSettingsForm.system_prompt}
+                          onChange={(e) => {
+                            setAppSettingsForm((form) => ({ ...form, system_prompt: e.target.value }));
+                            setIsApplicationPromptDirty(true);
+                          }}
+                          className="w-full px-3 py-2 border border-gray-300 dark:border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-gray-900 dark:text-gray-100 font-mono text-sm"
+                          placeholder="Enter system prompt..."
+                        />
+                        <button
+                          type="submit"
+                          disabled={appSettingsSaving || !isApplicationPromptDirty}
+                          className="mt-3 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+                        >
+                          {appSettingsSaving ? 'Saving…' : 'Save System Prompt'}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="submit"
-                    disabled={appSettingsSaving}
-                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
-                  >
-                    {appSettingsSaving ? 'Saving…' : 'Save'}
-                  </button>
                 </form>
               )}
             </div>
@@ -2128,31 +2355,90 @@ export default function SettingsPage() {
               </div>
             )}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
-              <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
-                <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Model configs</h2>
-                <div className="flex gap-2">
+              <div className="flex flex-col gap-4 border-b border-gray-200 p-4 sm:flex-row sm:items-center sm:justify-between dark:border-gray-700">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100">LLM Models</h2>
+                  <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    {modelConfigRows.length} configured · {modelStats.enabled} enabled · {modelStats.multimodal} multimodal · {modelStats.web} with web search
+                  </p>
+                  {adminDirty && <p className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">Unsaved changes</p>}
+                </div>
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={addAdminRow}
                     className="px-4 py-2 bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500 text-gray-900 dark:text-gray-100 rounded-lg transition-colors"
                   >
-                    Add row
+                    Add Model
                   </button>
                   <button
                     type="button"
                     onClick={saveAdminModels}
-                    disabled={adminSaving}
+                    disabled={adminSaving || !adminDirty}
                     className="px-4 py-2 bg-app-accent hover:opacity-90 disabled:opacity-50 text-white rounded-lg transition-colors"
                   >
-                    {adminSaving ? 'Saving…' : 'Save'}
+                    {adminSaving ? 'Saving…' : 'Save Changes'}
                   </button>
                 </div>
               </div>
+              {!adminLoading && modelConfigRows.length > 0 && (
+                <div className="grid gap-3 border-b border-gray-200 p-4 sm:grid-cols-2 lg:grid-cols-[minmax(16rem,1fr)_auto_auto] dark:border-gray-700">
+                  <label className="relative block">
+                    <span className="sr-only">Search LLM models</span>
+                    <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m21 21-4.35-4.35m2.1-5.4a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z" />
+                    </svg>
+                    <input
+                      type="search"
+                      value={modelSearch}
+                      onChange={(event) => {
+                        setModelSearch(event.target.value);
+                        setModelPage(1);
+                      }}
+                      placeholder="Search model identifiers"
+                      className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-9 pr-3 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                    />
+                  </label>
+                  <label>
+                    <span className="sr-only">Filter models by status</span>
+                    <select
+                      value={modelStatusFilter}
+                      onChange={(event) => {
+                        setModelStatusFilter(event.target.value as typeof modelStatusFilter);
+                        setModelPage(1);
+                      }}
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="enabled">Enabled</option>
+                      <option value="disabled">Disabled</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span className="sr-only">Filter models by capability</span>
+                    <select
+                      value={modelCapabilityFilter}
+                      onChange={(event) => {
+                        setModelCapabilityFilter(event.target.value as typeof modelCapabilityFilter);
+                        setModelPage(1);
+                      }}
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                    >
+                      <option value="all">All capabilities</option>
+                      <option value="text">Text input</option>
+                      <option value="image">Image input</option>
+                      <option value="pdf">PDF input</option>
+                      <option value="web">Web search</option>
+                    </select>
+                  </label>
+                </div>
+              )}
               {adminLoading ? (
                 <div className="p-8 text-center text-app-text-muted">Loading…</div>
               ) : (
+                <>
                 <div className="overflow-x-auto">
-                  <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                  <table className="min-w-[780px] w-full divide-y divide-gray-200 dark:divide-gray-700">
                     <thead className="bg-gray-50 dark:bg-gray-900">
                       <tr>
                         <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-gray-600 dark:text-gray-400 uppercase tracking-wider">
@@ -2180,12 +2466,31 @@ export default function SettingsPage() {
                       {modelConfigRows.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="px-4 py-8 text-center text-app-text-muted">
-                            No rows. Click &quot;Add row&quot; to add a model.
+                            No models configured. Click &quot;Add Model&quot; to get started.
+                          </td>
+                        </tr>
+                      ) : filteredModelRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="px-4 py-8 text-center">
+                            <p className="font-medium text-gray-900 dark:text-gray-100">No models match these filters</p>
+                            <p className="mt-1 text-sm text-app-text-muted">Try a different search or reset the filters.</p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setModelSearch('');
+                                setModelStatusFilter('all');
+                                setModelCapabilityFilter('all');
+                                setModelPage(1);
+                              }}
+                              className="mt-3 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                            >
+                              Clear filters
+                            </button>
                           </td>
                         </tr>
                       ) : (
-                        modelConfigRows.map((row, index) => (
-                          <tr key={row.id ?? `new-${index}`} className="bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700/50">
+                        visibleModelRows.map(({ row, index }) => (
+                          <tr key={row.id ?? `new-${index}`} className="bg-white hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700/50">
                             <td className="px-4 py-2">
                               <input
                                 type="text"
@@ -2199,6 +2504,7 @@ export default function SettingsPage() {
                               <input
                                 type="checkbox"
                                 checked={row.enabled}
+                                aria-label={`${row.enabled ? 'Disable' : 'Enable'} ${row.model_id || 'new model'}`}
                                 onChange={(e) => updateAdminRow(index, 'enabled', e.target.checked)}
                                 className="rounded border-gray-300 dark:border-gray-600 text-app-accent focus:ring-app-accent"
                               />
@@ -2207,6 +2513,7 @@ export default function SettingsPage() {
                               <input
                                 type="checkbox"
                                 checked={row.text_input}
+                                aria-label={`Text input for ${row.model_id || 'new model'}`}
                                 onChange={(e) => updateAdminRow(index, 'text_input', e.target.checked)}
                                 className="rounded border-gray-300 dark:border-gray-600 text-app-accent focus:ring-app-accent"
                               />
@@ -2215,6 +2522,7 @@ export default function SettingsPage() {
                               <input
                                 type="checkbox"
                                 checked={row.image_input}
+                                aria-label={`Image input for ${row.model_id || 'new model'}`}
                                 onChange={(e) => updateAdminRow(index, 'image_input', e.target.checked)}
                                 className="rounded border-gray-300 dark:border-gray-600 text-app-accent focus:ring-app-accent"
                               />
@@ -2223,6 +2531,7 @@ export default function SettingsPage() {
                               <input
                                 type="checkbox"
                                 checked={row.pdf_input}
+                                aria-label={`PDF input for ${row.model_id || 'new model'}`}
                                 onChange={(e) => updateAdminRow(index, 'pdf_input', e.target.checked)}
                                 className="rounded border-gray-300 dark:border-gray-600 text-app-accent focus:ring-app-accent"
                               />
@@ -2231,6 +2540,7 @@ export default function SettingsPage() {
                               <input
                                 type="checkbox"
                                 checked={row.web_search}
+                                aria-label={`Web search for ${row.model_id || 'new model'}`}
                                 onChange={(e) => updateAdminRow(index, 'web_search', e.target.checked)}
                                 className="rounded border-gray-300 dark:border-gray-600 text-app-accent focus:ring-app-accent"
                               />
@@ -2240,7 +2550,7 @@ export default function SettingsPage() {
                                 type="button"
                                 onClick={() => removeAdminRow(index)}
                                 className="text-red-600 dark:text-red-400 hover:underline text-sm"
-                                aria-label="Remove row"
+                                aria-label={`Remove ${row.model_id || 'new model'}`}
                               >
                                 Remove
                               </button>
@@ -2251,6 +2561,35 @@ export default function SettingsPage() {
                     </tbody>
                   </table>
                 </div>
+                  {filteredModelRows.length > 0 && (
+                    <div className="flex flex-col gap-3 border-t border-gray-200 px-4 py-3 sm:flex-row sm:items-center sm:justify-between dark:border-gray-700">
+                      <span className="text-sm text-app-text-muted" aria-live="polite">
+                        Showing {(currentModelPage - 1) * MODELS_PER_PAGE + 1}–{Math.min(currentModelPage * MODELS_PER_PAGE, filteredModelRows.length)} of {filteredModelRows.length}
+                      </span>
+                      {modelPageCount > 1 && (
+                        <nav className="flex items-center gap-3" aria-label="LLM model pages">
+                          <button
+                            type="button"
+                            onClick={() => setModelPage((page) => Math.max(1, page - 1))}
+                            disabled={currentModelPage === 1}
+                            className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                          >
+                            Previous
+                          </button>
+                          <span className="text-sm text-app-text-muted">Page {currentModelPage} of {modelPageCount}</span>
+                          <button
+                            type="button"
+                            onClick={() => setModelPage((page) => Math.min(modelPageCount, page + 1))}
+                            disabled={currentModelPage === modelPageCount}
+                            className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                          >
+                            Next
+                          </button>
+                        </nav>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -2260,39 +2599,46 @@ export default function SettingsPage() {
         {/* MCP Servers tab */}
         {activeTab === 'mcp-servers' && (
           <div className="space-y-6">
-            {/* Top bar: Refresh Tools + success/error */}
-            <div className="flex flex-wrap items-center gap-4">
-              <button
-                onClick={handleRefreshTools}
-                disabled={refreshing}
-                className="px-4 py-2 bg-app-accent hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
-              >
-                {refreshing ? 'Refreshing...' : 'Refresh Tools'}
-              </button>
-              {success && (
-                <div className="px-4 py-2 bg-green-100 dark:bg-green-900/50 border border-green-400 dark:border-green-700 text-green-700 dark:text-green-300 rounded-lg text-sm">
-                  {success}
+            <div className="rounded-lg border border-app-border bg-app-surface p-4 shadow-sm">
+              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h2 className="text-xl font-semibold text-app-text">MCP Servers</h2>
+                  <p className="mt-1 text-sm text-app-text-muted">
+                    {servers.length} configured · {serverStats.active} active · {serverStats.included} included · {serverStats.tools} tools
+                  </p>
                 </div>
-              )}
-              {error && (
-                <div className="px-4 py-2 bg-red-100 dark:bg-red-900/50 border border-red-400 dark:border-red-700 text-red-700 dark:text-red-300 rounded-lg text-sm">
-                  {error}
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => isAddFormExpanded ? handleCancelEdit() : setIsAddFormExpanded(true)}
+                    className="rounded-lg border border-app-border px-4 py-2 text-sm font-medium text-app-text transition-colors hover:bg-app-bg"
+                  >
+                    {isAddFormExpanded ? 'Close form' : 'Add Server'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRefreshTools}
+                    disabled={refreshing}
+                    className="rounded-lg bg-app-accent px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {refreshing ? 'Refreshing…' : 'Refresh Tools'}
+                  </button>
                 </div>
-              )}
-            </div>
-
-            {/* Add Server button (when collapsed) or Add/Edit Server Form (when expanded) */}
-            {!isAddFormExpanded ? (
-              <div className="rounded-lg border border-app-border bg-app-surface p-4">
-                <button
-                  type="button"
-                  onClick={() => setIsAddFormExpanded(true)}
-                  className="px-4 py-2 bg-app-accent hover:opacity-90 text-white rounded-lg transition-colors"
-                >
-                  Add Server
-                </button>
               </div>
-            ) : (
+            </div>
+            {success && (
+              <div className="px-4 py-2 bg-green-100 dark:bg-green-900/50 border border-green-400 dark:border-green-700 text-green-700 dark:text-green-300 rounded-lg text-sm">
+                {success}
+              </div>
+            )}
+            {error && (
+              <div className="px-4 py-2 bg-red-100 dark:bg-red-900/50 border border-red-400 dark:border-red-700 text-red-700 dark:text-red-300 rounded-lg text-sm">
+                {error}
+              </div>
+            )}
+
+            {/* Add/Edit Server Form */}
+            {isAddFormExpanded && (
               <div className="rounded-lg border border-app-border bg-app-surface p-6 shadow-sm">
                 <h2 className="text-xl font-semibold mb-4 text-app-text">
                   {editingId ? 'Edit Server' : 'Add New Server'}
@@ -2679,9 +3025,73 @@ export default function SettingsPage() {
 
             {/* Servers Table */}
             <div className="rounded-lg border border-app-border bg-app-surface p-6 shadow-sm">
-              <h2 className="text-xl font-semibold mb-4 text-app-text">
-                Configured Servers
-              </h2>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <h2 className="text-xl font-semibold text-app-text">Configured Servers</h2>
+                  <p className="mt-1 text-sm text-app-text-muted">Find a server, change its LLM visibility, or inspect its tools.</p>
+                </div>
+                {!loading && servers.length > 0 && (
+                  <span className="text-xs text-app-text-muted" aria-live="polite">
+                    {filteredServers.length === 0
+                      ? 'No matching servers'
+                      : `Showing ${(currentServerPage - 1) * MCP_SERVERS_PER_PAGE + 1}–${Math.min(currentServerPage * MCP_SERVERS_PER_PAGE, filteredServers.length)} of ${filteredServers.length}`}
+                  </span>
+                )}
+              </div>
+              {!loading && servers.length > 0 && (
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(16rem,1fr)_auto_auto]">
+                  <label className="relative block">
+                    <span className="sr-only">Search MCP servers</span>
+                    <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-app-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m21 21-4.35-4.35m2.1-5.4a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z" />
+                    </svg>
+                    <input
+                      type="search"
+                      value={serverSearch}
+                      onChange={(event) => {
+                        setServerSearch(event.target.value);
+                        setServerPage(1);
+                      }}
+                      placeholder="Search servers, endpoints, or tools"
+                      className="w-full rounded-lg border border-app-border bg-app-bg py-2 pl-9 pr-3 text-sm text-app-text outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20"
+                    />
+                  </label>
+                  <label>
+                    <span className="sr-only">Filter MCP servers by status</span>
+                    <select
+                      value={serverStatusFilter}
+                      onChange={(event) => {
+                        setServerStatusFilter(event.target.value as typeof serverStatusFilter);
+                        setServerPage(1);
+                      }}
+                      className="w-full rounded-lg border border-app-border bg-app-bg px-3 py-2 text-sm text-app-text outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20"
+                    >
+                      <option value="all">All statuses</option>
+                      <option value="active">Active</option>
+                      <option value="inactive">Inactive</option>
+                      <option value="included">Included in LLM</option>
+                      <option value="excluded">Excluded from LLM</option>
+                      <option value="no-tools">No tools</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span className="sr-only">Filter MCP servers by transport</span>
+                    <select
+                      value={serverTransportFilter}
+                      onChange={(event) => {
+                        setServerTransportFilter(event.target.value as typeof serverTransportFilter);
+                        setServerPage(1);
+                      }}
+                      className="w-full rounded-lg border border-app-border bg-app-bg px-3 py-2 text-sm text-app-text outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20"
+                    >
+                      <option value="all">All transports</option>
+                      <option value="sse">SSE</option>
+                      <option value="streamable_http">Streamable HTTP</option>
+                      <option value="stdio">Stdio</option>
+                    </select>
+                  </label>
+                </div>
+              )}
               {loading ? (
                 <div className="text-center py-8 text-app-text-muted">
                   Loading servers...
@@ -2690,17 +3100,39 @@ export default function SettingsPage() {
                 <div className="text-center py-8 text-app-text-muted">
                   No servers configured yet
                 </div>
+              ) : filteredServers.length === 0 ? (
+                <div className="mt-4 rounded-lg border border-dashed border-app-border bg-app-bg p-8 text-center">
+                  <p className="font-medium text-app-text">No servers match these filters</p>
+                  <p className="mt-1 text-sm text-app-text-muted">Try a different search or reset the filters.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setServerSearch('');
+                      setServerStatusFilter('all');
+                      setServerTransportFilter('all');
+                      setServerPage(1);
+                    }}
+                    className="mt-4 rounded-lg border border-app-border px-3 py-2 text-sm font-medium text-app-text hover:bg-app-surface"
+                  >
+                    Clear filters
+                  </button>
+                </div>
               ) : (
-                <div className="space-y-4">
-                  {servers.map((server) => {
+                <>
+                <div className="mt-4 space-y-3">
+                  {visibleServers.map((server) => {
                     const tools = serverTools[server.name] || [];
                     const isExpanded = expandedServers.has(server.id);
                     const serverInclude = server.include_in_llm ?? true;
+                    const toolQuery = (serverToolSearches[server.id] || '').trim().toLocaleLowerCase();
+                    const visibleTools = toolQuery
+                      ? tools.filter((tool) => `${tool.name} ${tool.description || ''}`.toLocaleLowerCase().includes(toolQuery))
+                      : tools;
 
                     return (
                       <div
                         key={server.id}
-                        className="rounded-lg border border-app-border overflow-hidden bg-app-bg"
+                        className={`overflow-hidden rounded-lg border bg-app-bg ${server.is_active ? 'border-app-border' : 'border-dashed border-app-border'}`}
                       >
                         {/* Server Header - clearer hierarchy, responsive layout */}
                         <div className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -2725,6 +3157,9 @@ export default function SettingsPage() {
                               >
                                 {server.is_active ? 'Active' : 'Inactive'}
                               </span>
+                              <span className="inline-flex items-center rounded-full bg-app-border px-2 py-0.5 text-xs font-medium text-app-text-muted">
+                                {tools.length} tool{tools.length === 1 ? '' : 's'}
+                              </span>
                             </div>
                             <p className="mt-1 text-xs text-app-text-muted truncate">
                               {(server.transport_type === 'sse' || server.transport_type === 'streamable_http')
@@ -2741,7 +3176,7 @@ export default function SettingsPage() {
                                   onChange={(e) => handleIncludeInLlmChange(server, e.target.checked)}
                                   className="rounded border-app-border text-app-accent focus:ring-app-accent"
                                 />
-                                <span className="text-xs text-app-text-muted">Include</span>
+                                <span className="text-xs text-app-text-muted">Include in LLM</span>
                               </label>
                               <label className="flex items-center gap-1.5 cursor-pointer" title="Only required parameters are sent to the LLM for this server">
                                 <input
@@ -2775,6 +3210,8 @@ export default function SettingsPage() {
                           <div className="border-t border-app-border">
                             <button
                               onClick={() => toggleServerExpanded(server.id)}
+                              type="button"
+                              aria-expanded={isExpanded}
                               className="w-full p-3 flex items-center justify-between hover:bg-app-surface transition-colors"
                             >
                               <span className="text-sm font-medium text-app-text">
@@ -2798,7 +3235,27 @@ export default function SettingsPage() {
 
                             {isExpanded && (
                               <div className={`p-4 bg-app-surface space-y-3 ${!serverInclude ? 'opacity-60' : ''}`}>
-                                {tools.map((tool, idx) => {
+                                {tools.length > 6 && (
+                                  <label className="relative block">
+                                    <span className="sr-only">Search tools in {server.name}</span>
+                                    <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-app-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m21 21-4.35-4.35m2.1-5.4a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z" />
+                                    </svg>
+                                    <input
+                                      type="search"
+                                      value={serverToolSearches[server.id] || ''}
+                                      onChange={(event) => setServerToolSearches((searches) => ({ ...searches, [server.id]: event.target.value }))}
+                                      placeholder={`Search ${tools.length} tools`}
+                                      className="w-full rounded-lg border border-app-border bg-app-bg py-2 pl-9 pr-3 text-sm text-app-text outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20"
+                                    />
+                                  </label>
+                                )}
+                                {visibleTools.length === 0 && (
+                                  <div className="rounded-lg border border-dashed border-app-border bg-app-bg p-4 text-center text-sm text-app-text-muted">
+                                    No tools match this search.
+                                  </div>
+                                )}
+                                {visibleTools.map((tool, idx) => {
                                   const fullName = tool.full_name ?? '';
                                   const detailsExpanded = expandedToolDetails.has(fullName);
                                   const desc = (toolDescriptionDraft[fullName] ?? tool.description ?? '').trim();
@@ -3014,6 +3471,28 @@ export default function SettingsPage() {
                     );
                   })}
                 </div>
+                  {serverPageCount > 1 && (
+                    <nav className="mt-4 flex items-center justify-between rounded-lg border border-app-border bg-app-bg px-4 py-3" aria-label="MCP server pages">
+                      <button
+                        type="button"
+                        onClick={() => setServerPage((page) => Math.max(1, page - 1))}
+                        disabled={currentServerPage === 1}
+                        className="rounded-lg border border-app-border px-3 py-2 text-sm font-medium text-app-text hover:bg-app-surface disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Previous
+                      </button>
+                      <span className="text-sm text-app-text-muted">Page {currentServerPage} of {serverPageCount}</span>
+                      <button
+                        type="button"
+                        onClick={() => setServerPage((page) => Math.min(serverPageCount, page + 1))}
+                        disabled={currentServerPage === serverPageCount}
+                        className="rounded-lg border border-app-border px-3 py-2 text-sm font-medium text-app-text hover:bg-app-surface disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Next
+                      </button>
+                    </nav>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -3039,76 +3518,91 @@ export default function SettingsPage() {
 
             {/* Supervisor Prompt Editor */}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
-              <div className="p-4 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
-                <div>
-                  <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100">Supervisor Prompt</h2>
-                  <p className="text-sm text-app-text-muted mt-1">
-                    {isCustomSupervisorPrompt ? (
-                      <span className="inline-flex items-center gap-1">
-                        <span className="inline-block w-2 h-2 rounded-full bg-amber-500" />
-                        Customized
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1">
-                        <span className="inline-block w-2 h-2 rounded-full bg-green-500" />
-                        Default
-                      </span>
-                    )}
-                  </p>
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={resetSupervisorPrompt}
-                    disabled={supervisorPromptSaving || !isCustomSupervisorPrompt}
-                    className="px-4 py-2 bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500 disabled:opacity-50 text-gray-900 dark:text-gray-100 rounded-lg transition-colors text-sm"
-                  >
-                    Reset to Default
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveSupervisorPrompt}
-                    disabled={supervisorPromptSaving || !supervisorPromptDirty}
-                    className="px-4 py-2 bg-app-accent hover:opacity-90 disabled:opacity-50 text-white rounded-lg transition-colors text-sm"
-                  >
-                    {supervisorPromptSaving ? 'Saving…' : 'Save'}
-                  </button>
-                </div>
-              </div>
-              <div className="p-4">
-                {supervisorPromptError && (
-                  <div className="mb-3 p-3 bg-red-100 dark:bg-red-900 border border-red-400 dark:border-red-700 text-red-700 dark:text-red-300 rounded-lg text-sm">
-                    {supervisorPromptError}
-                  </div>
-                )}
-                {supervisorPromptSuccess && (
-                  <div className="mb-3 p-3 bg-green-100 dark:bg-green-900 border border-green-400 dark:border-green-700 text-green-700 dark:text-green-300 rounded-lg text-sm">
-                    {supervisorPromptSuccess}
-                  </div>
-                )}
-                {supervisorPromptLoading ? (
-                  <div className="py-8 text-center text-app-text-muted">Loading…</div>
-                ) : (
-                  <>
-                    <textarea
-                      value={supervisorPrompt}
-                      onChange={(e) => {
-                        setSupervisorPrompt(e.target.value);
-                        setSupervisorPromptDirty(true);
-                        setSupervisorPromptSuccess(null);
-                      }}
-                      rows={20}
-                      className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 font-mono text-sm focus:ring-2 focus:ring-app-accent focus:border-transparent resize-y"
-                      placeholder="Enter the supervisor prompt used in Supervisor-Worker mode…"
-                    />
-                    <p className="mt-2 text-xs text-app-text-muted">
-                      This prompt is used when the agent runs in Supervisor-Worker mode. It instructs the supervisor LLM
-                      on how to delegate tasks to workers. The available worker list is appended automatically.
-                      Temporal context (date/year) is prepended automatically.
+              <div className={`p-4 flex items-center justify-between gap-4 ${isSupervisorPromptExpanded ? 'border-b border-gray-200 dark:border-gray-700' : ''}`}>
+                <button
+                  type="button"
+                  onClick={() => setIsSupervisorPromptExpanded((expanded) => !expanded)}
+                  className="min-w-0 flex flex-1 items-center justify-between gap-4 text-left rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-app-accent"
+                  aria-expanded={isSupervisorPromptExpanded}
+                  aria-controls="supervisor-prompt-editor"
+                >
+                  <div>
+                    <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Supervisor Prompt</h2>
+                    <p className="text-sm text-app-text-muted mt-1">
+                      {isCustomSupervisorPrompt ? (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="inline-block w-2 h-2 rounded-full bg-amber-500" />
+                          Customized{supervisorPromptDirty ? ' · Unsaved changes' : ''}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="inline-block w-2 h-2 rounded-full bg-green-500" />
+                          Default{supervisorPromptDirty ? ' · Unsaved changes' : ''}
+                        </span>
+                      )}
                     </p>
-                  </>
+                  </div>
+                  <svg className={`h-5 w-5 shrink-0 text-app-text-muted transition-transform ${isSupervisorPromptExpanded ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+                {isSupervisorPromptExpanded && (
+                  <div className="flex shrink-0 gap-2">
+                    <button
+                      type="button"
+                      onClick={resetSupervisorPrompt}
+                      disabled={supervisorPromptSaving || !isCustomSupervisorPrompt}
+                      className="px-4 py-2 bg-gray-200 dark:bg-gray-600 hover:bg-gray-300 dark:hover:bg-gray-500 disabled:opacity-50 text-gray-900 dark:text-gray-100 rounded-lg transition-colors text-sm"
+                    >
+                      Reset to Default
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveSupervisorPrompt}
+                      disabled={supervisorPromptSaving || !supervisorPromptDirty}
+                      className="px-4 py-2 bg-app-accent hover:opacity-90 disabled:opacity-50 text-white rounded-lg transition-colors text-sm"
+                    >
+                      {supervisorPromptSaving ? 'Saving…' : 'Save'}
+                    </button>
+                  </div>
                 )}
               </div>
+              {isSupervisorPromptExpanded && (
+                <div id="supervisor-prompt-editor" className="p-4">
+                  {supervisorPromptError && (
+                    <div className="mb-3 p-3 bg-red-100 dark:bg-red-900 border border-red-400 dark:border-red-700 text-red-700 dark:text-red-300 rounded-lg text-sm">
+                      {supervisorPromptError}
+                    </div>
+                  )}
+                  {supervisorPromptSuccess && (
+                    <div className="mb-3 p-3 bg-green-100 dark:bg-green-900 border border-green-400 dark:border-green-700 text-green-700 dark:text-green-300 rounded-lg text-sm">
+                      {supervisorPromptSuccess}
+                    </div>
+                  )}
+                  {supervisorPromptLoading ? (
+                    <div className="py-8 text-center text-app-text-muted">Loading…</div>
+                  ) : (
+                    <>
+                      <textarea
+                        value={supervisorPrompt}
+                        onChange={(e) => {
+                          setSupervisorPrompt(e.target.value);
+                          setSupervisorPromptDirty(true);
+                          setSupervisorPromptSuccess(null);
+                        }}
+                        rows={20}
+                        className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-900 text-gray-900 dark:text-gray-100 font-mono text-sm focus:ring-2 focus:ring-app-accent focus:border-transparent resize-y"
+                        placeholder="Enter the supervisor prompt used in Supervisor-Worker mode…"
+                      />
+                      <p className="mt-2 text-xs text-app-text-muted">
+                        This prompt is used when the agent runs in Supervisor-Worker mode. It instructs the supervisor LLM
+                        on how to delegate tasks to workers. The available worker list is appended automatically.
+                        Temporal context (date/year) is prepended automatically.
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Agent Mode Toggle */}
@@ -3135,9 +3629,9 @@ export default function SettingsPage() {
                   </span>
                 </button>
               </div>
-              {agentMode === 'supervisor' && workers.filter(w => w.is_active && w.tools.length > 0).length < 1 && (
+              {agentMode === 'supervisor' && workerStats.ready < 1 && (
                 <div className="mt-3 p-3 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-300 dark:border-yellow-700 rounded text-sm text-yellow-800 dark:text-yellow-200">
-                  ⚠️ Supervisor mode requires at least 1 active worker with tools assigned. The system will fall back to ReAct until workers are configured.
+                  Supervisor mode requires at least one enabled local worker with tools, or an enabled A2A agent. The system will fall back to ReAct until an agent is ready.
                 </div>
               )}
             </div>
@@ -3439,22 +3933,127 @@ export default function SettingsPage() {
                 No worker agents configured. Create one above to get started with Supervisor-Worker mode.
               </div>
             ) : (
-              <div className="space-y-4">
-                {workers.map((worker) => {
+              <section className="space-y-4" aria-labelledby="worker-agents-heading">
+                <div className="rounded-lg bg-white p-4 shadow dark:bg-gray-800">
+                  <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+                    <div>
+                      <h2 id="worker-agents-heading" className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                        Worker Agents
+                        <span className="ml-2 rounded-full bg-gray-100 px-2.5 py-1 align-middle text-xs font-medium text-gray-600 dark:bg-gray-700 dark:text-gray-300">
+                          {workers.length}
+                        </span>
+                      </h2>
+                      <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                        {workerStats.enabled} enabled · {workerStats.local} local · {workerStats.external} A2A
+                        {workerStats.needsSetup > 0 && (
+                          <span className="text-amber-600 dark:text-amber-400"> · {workerStats.needsSetup} need setup</span>
+                        )}
+                      </p>
+                    </div>
+                    <p className="text-xs text-gray-500 dark:text-gray-400" aria-live="polite">
+                      {filteredWorkers.length === 0
+                        ? 'No matching agents'
+                        : `Showing ${(currentWorkerPage - 1) * WORKERS_PER_PAGE + 1}–${Math.min(currentWorkerPage * WORKERS_PER_PAGE, filteredWorkers.length)} of ${filteredWorkers.length}`}
+                    </p>
+                  </div>
+
+                  <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(16rem,1fr)_auto_auto_auto]">
+                    <label className="relative block">
+                      <span className="sr-only">Search worker agents</span>
+                      <svg className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m21 21-4.35-4.35m2.1-5.4a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0Z" />
+                      </svg>
+                      <input
+                        type="search"
+                        value={workerSearch}
+                        onChange={(event) => {
+                          setWorkerSearch(event.target.value);
+                          setWorkerPage(1);
+                        }}
+                        placeholder="Search names, descriptions, models, or tools"
+                        className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-9 pr-3 text-sm text-gray-900 outline-none transition focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                      />
+                    </label>
+                    <label>
+                      <span className="sr-only">Filter agents by status</span>
+                      <select
+                        value={workerStatusFilter}
+                        onChange={(event) => {
+                          setWorkerStatusFilter(event.target.value as typeof workerStatusFilter);
+                          setWorkerPage(1);
+                        }}
+                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                      >
+                        <option value="all">All statuses</option>
+                        <option value="enabled">Enabled</option>
+                        <option value="disabled">Disabled</option>
+                        <option value="needs-setup">Needs setup</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className="sr-only">Filter agents by type</span>
+                      <select
+                        value={workerTypeFilter}
+                        onChange={(event) => {
+                          setWorkerTypeFilter(event.target.value as typeof workerTypeFilter);
+                          setWorkerPage(1);
+                        }}
+                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                      >
+                        <option value="all">All types</option>
+                        <option value="local">Local</option>
+                        <option value="a2a">A2A</option>
+                      </select>
+                    </label>
+                    <label>
+                      <span className="sr-only">Sort agents</span>
+                      <select
+                        value={workerSort}
+                        onChange={(event) => {
+                          setWorkerSort(event.target.value as typeof workerSort);
+                          setWorkerPage(1);
+                        }}
+                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-100"
+                      >
+                        <option value="name">Name A–Z</option>
+                        <option value="newest">Newest first</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                {filteredWorkers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-gray-300 bg-white p-8 text-center dark:border-gray-600 dark:bg-gray-800">
+                    <p className="font-medium text-gray-900 dark:text-gray-100">No agents match these filters</p>
+                    <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">Try a different search or clear the filters.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWorkerSearch('');
+                        setWorkerStatusFilter('all');
+                        setWorkerTypeFilter('all');
+                        setWorkerPage(1);
+                      }}
+                      className="mt-4 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
+                  <>
+              <div className="space-y-3">
+                {visibleWorkers.map((worker) => {
                   const isEditing = editingWorkerId === worker.id;
-                  const allToolNames = Object.values(serverTools).flat().map(t => t.full_name || t.name);
-                  const assignedElsewhere = new Set(
-                    workers.filter(w => w.id !== worker.id).flatMap(w => w.tools)
-                  );
                   const isToolsExpanded = expandedWorkerTools.has(worker.id);
                   const isExternalA2AWorker = Boolean(worker.a2a_catalog_url || worker.a2a_discovery_url);
 
                   return (
-                    <div key={worker.id} className={`bg-white dark:bg-gray-800 rounded-lg shadow transition-opacity ${!worker.is_active ? 'opacity-60' : ''}`}>
+                    <div key={worker.id} className={`rounded-lg border shadow-sm ${worker.is_active ? 'border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800' : 'border-gray-300 bg-gray-50 dark:border-gray-600 dark:bg-gray-800'}`}>
                       <div className="p-4">
                         <div className="flex items-start justify-between">
-                          <div className="flex items-start gap-3 flex-1">
+                          <div className="flex min-w-0 flex-1 items-start gap-3">
                             <label className="flex items-center mt-1 cursor-pointer" title={worker.is_active ? 'Worker is enabled and will be used in Supervisor mode' : 'Worker is disabled and will be excluded'}>
+                              <span className="sr-only">{worker.is_active ? 'Disable' : 'Enable'} {worker.name}</span>
                               <input
                                 type="checkbox"
                                 checked={worker.is_active}
@@ -3462,7 +4061,7 @@ export default function SettingsPage() {
                                 className="rounded border-gray-300 dark:border-gray-600 text-indigo-600 focus:ring-indigo-500"
                               />
                             </label>
-                            <div className="flex-1">
+                            <div className="min-w-0 flex-1">
                               {isEditing ? (
                                 <div className="space-y-2">
                                   <input
@@ -3622,7 +4221,7 @@ export default function SettingsPage() {
                               ) : (
                                 <>
                                   <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">{worker.name}</h3>
-                                  {worker.description && <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">{worker.description}</p>}
+                                  {worker.description && <p className="mt-0.5 line-clamp-2 text-sm text-gray-500 dark:text-gray-400" title={worker.description}>{worker.description}</p>}
                                   <div className="flex flex-wrap items-center gap-3 mt-1 text-xs text-gray-400 dark:text-gray-500">
                                     {isExternalA2AWorker ? (
                                       <>
@@ -3636,6 +4235,7 @@ export default function SettingsPage() {
                                       </>
                                     ) : (
                                       <>
+                                        <span className="rounded border border-gray-200 bg-gray-50 px-1.5 py-0.5 font-semibold text-gray-600 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300">Local</span>
                                         <span>{worker.tools.length} tool{worker.tools.length !== 1 ? 's' : ''}</span>
                                         {worker.model_id && <span>Model: {worker.model_id}</span>}
                                         <span>Input: {worker.delegation_input_mode === 'latest_user_message' ? 'Latest User' : 'Supervisor Task'}</span>
@@ -3649,8 +4249,8 @@ export default function SettingsPage() {
                             </div>
                           </div>
                           <div className="flex items-center gap-2 ml-3">
-                            <button type="button" onClick={() => setEditingWorkerId(isEditing ? null : worker.id)} className="text-xs text-indigo-600 dark:text-indigo-400 hover:underline">Edit</button>
-                            <button type="button" onClick={() => handleDeleteWorker(worker.id)} className="text-xs text-red-600 dark:text-red-400 hover:underline">Delete</button>
+                            <button type="button" onClick={() => setEditingWorkerId(isEditing ? null : worker.id)} className="rounded px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950/40">{isEditing ? 'Close' : 'Edit'}</button>
+                            <button type="button" onClick={() => handleDeleteWorker(worker.id)} className="rounded px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40">Delete</button>
                           </div>
                         </div>
 
@@ -3710,6 +4310,32 @@ export default function SettingsPage() {
                   );
                 })}
               </div>
+                    {workerPageCount > 1 && (
+                      <nav className="flex items-center justify-between rounded-lg border border-gray-200 bg-white px-4 py-3 shadow-sm dark:border-gray-700 dark:bg-gray-800" aria-label="Worker agent pages">
+                        <button
+                          type="button"
+                          onClick={() => setWorkerPage((page) => Math.max(1, page - 1))}
+                          disabled={currentWorkerPage === 1}
+                          className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                        >
+                          Previous
+                        </button>
+                        <span className="text-sm text-gray-500 dark:text-gray-400">
+                          Page {currentWorkerPage} of {workerPageCount}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setWorkerPage((page) => Math.min(workerPageCount, page + 1))}
+                          disabled={currentWorkerPage === workerPageCount}
+                          className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
+                        >
+                          Next
+                        </button>
+                      </nav>
+                    )}
+                  </>
+                )}
+              </section>
             )}
           </div>
         )

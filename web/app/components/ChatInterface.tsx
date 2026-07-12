@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import ArtifactRenderer from './ArtifactRenderer';
@@ -8,6 +8,7 @@ import VegaLiteEmbed from './VegaLiteEmbed';
 import SqlSandboxPanel from './SqlSandboxPanel';
 import SqlExportActions from './SqlExportActions';
 import PaginatedTable from './PaginatedTable';
+import ExpandableTable from './ExpandableTable';
 import AnswerTraceDisclosure, { FollowUpQuestions, LiveAnswerTrace, type AnswerTrace } from './AnswerTraceDisclosure';
 import CompactNL2SQLPanel from './nl2sql/CompactNL2SQLPanel';
 import SchemaPanel from './nl2sql/SchemaPanel';
@@ -20,6 +21,13 @@ interface ChatInterfaceProps {
   onConversationCreated: (conversationId: number) => void;
   refreshConversations?: () => void;
 }
+
+type PublishedAgentOption = {
+  id: number;
+  name: string;
+  description: string;
+  category: string;
+};
 
 type ClarificationOption = {
   value: string;
@@ -155,6 +163,54 @@ const artifactRows = (artifacts: Record<string, unknown> | null): Record<string,
   return Array.isArray(rows) && rows.length > 0 && typeof rows[0] === 'object' && rows[0] !== null
     ? rows as Record<string, unknown>[]
     : null;
+};
+
+const extractSqlFromMarkdown = (raw: string): string => {
+  const sqlBlock = (raw || '').match(/```sql\s*\n([\s\S]*?)```/i);
+  return String(sqlBlock?.[1] || '').trim();
+};
+
+const inferResultRowLimit = (raw: string): number | null => {
+  const match = (raw || '').match(/(?:first|limit(?:ed)?\s+to)\s+(\d+)\s+rows?/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value > 0 ? value : null;
+};
+
+type MarkdownAstNode = {
+  tagName?: string;
+  value?: unknown;
+  children?: MarkdownAstNode[];
+};
+
+const markdownNodeText = (node: MarkdownAstNode): string => {
+  if (typeof node.value === 'string') return node.value;
+  return Array.isArray(node.children)
+    ? node.children.map(markdownNodeText).join('').trim()
+    : '';
+};
+
+const markdownDescendants = (node: MarkdownAstNode, tagName: string): MarkdownAstNode[] => {
+  const matches: MarkdownAstNode[] = [];
+  for (const child of node.children || []) {
+    if (child.tagName === tagName) matches.push(child);
+    matches.push(...markdownDescendants(child, tagName));
+  }
+  return matches;
+};
+
+const markdownTableData = (node: unknown): { columns: string[]; data: Record<string, unknown>[] } | null => {
+  if (!node || typeof node !== 'object') return null;
+  const rows = markdownDescendants(node as MarkdownAstNode, 'tr');
+  if (rows.length === 0) return null;
+  const headerCells = markdownDescendants(rows[0], 'th');
+  if (headerCells.length === 0) return null;
+  const columns = headerCells.map(markdownNodeText);
+  const data = rows.slice(1).map((row) => {
+    const cells = markdownDescendants(row, 'td');
+    return Object.fromEntries(columns.map((column, index) => [column, markdownNodeText(cells[index] || {})]));
+  });
+  return { columns, data };
 };
 
 const findRowField = (
@@ -336,6 +392,50 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
   sqlSandboxEnabled,
   userQuestion,
 }: AssistantMessageContentProps) {
+  const fallbackRows = useMemo(() => artifactRows(nl2sqlArtifacts), [nl2sqlArtifacts]);
+  const fallbackSql = useMemo(() => {
+    const artifactSql = typeof nl2sqlArtifacts?.sql === 'string' ? nl2sqlArtifacts.sql.trim() : '';
+    return extractSqlFromMarkdown(content) || artifactSql;
+  }, [content, nl2sqlArtifacts]);
+  const fallbackSourceType = useMemo<'nl2sql' | 'sandbox' | null>(() => {
+    if (nl2sqlArtifacts) return 'nl2sql';
+    return /SQL Sandbox/i.test(content) ? 'sandbox' : null;
+  }, [content, nl2sqlArtifacts]);
+  const fallbackRowLimit = useMemo(() => {
+    const artifactLimit = nl2sqlArtifacts?.row_limit;
+    return typeof artifactLimit === 'number' && artifactLimit > 0
+      ? artifactLimit
+      : inferResultRowLimit(content);
+  }, [content, nl2sqlArtifacts]);
+  const fallbackTruncated = nl2sqlArtifacts?.result_truncated === true
+    || /more records exist|rows, capped|result limit:/i.test(content);
+
+  const renderExportAction = useCallback((options: {
+    columns: string[];
+    data: Record<string, unknown>[];
+    rowLimit?: number | null;
+    sourceType?: 'nl2sql' | 'sandbox' | null;
+    sqlQuery?: string | null;
+    truncated?: boolean;
+  }) => {
+    const sqlQuery = String(options.sqlQuery || '').trim();
+    if (!sqlQuery || !options.sourceType || options.data.length === 0) return null;
+    return (
+      <SqlExportActions
+        apiBaseUrl={apiBaseUrl}
+        sqlQuery={sqlQuery}
+        userQuestion={userQuestion}
+        sourceType={options.sourceType}
+        conversationId={currentConversationId}
+        messageId={messageId}
+        columns={options.columns}
+        data={options.data}
+        rowLimit={options.rowLimit}
+        truncated={options.truncated === true}
+      />
+    );
+  }, [apiBaseUrl, currentConversationId, messageId, userQuestion]);
+
   const markdownComponents = useMemo(() => ({
     a: ({ href, children, ...props }: any) => {
       if (!href) {
@@ -388,11 +488,34 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
         try {
           const parsed = JSON.parse(codeString) as Record<string, unknown>;
           if (parsed?._sandboxTable === true) {
+            const tableData = Array.isArray(parsed.data)
+              ? parsed.data.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'))
+              : [];
+            const tableColumns = Array.isArray(parsed.columns)
+              ? parsed.columns.map((column) => String(column))
+              : Object.keys(tableData[0] || {});
+            const parsedSourceType = parsed.source_type === 'nl2sql' || parsed.source_type === 'sandbox'
+              ? parsed.source_type
+              : fallbackSourceType;
+            const parsedRowLimit = typeof parsed.row_limit === 'number'
+              ? parsed.row_limit
+              : fallbackRowLimit;
+            const parsedSql = typeof parsed.sql_query === 'string' && parsed.sql_query.trim()
+              ? parsed.sql_query.trim()
+              : fallbackSql;
             return (
               <PaginatedTable
-                columns={parsed.columns as string[]}
-                data={parsed.data as Record<string, unknown>[]}
+                columns={tableColumns}
+                data={tableData}
                 pageSize={20}
+                headerActions={renderExportAction({
+                  columns: tableColumns,
+                  data: tableData,
+                  rowLimit: parsedRowLimit,
+                  sourceType: parsedSourceType,
+                  sqlQuery: parsedSql,
+                  truncated: parsed.truncated === true || fallbackTruncated,
+                })}
               />
             );
           }
@@ -502,13 +625,29 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
         {children}
       </blockquote>
     ),
-    table: ({ children }: any) => (
-      <div className="my-3 overflow-x-hidden">
-        <table className="w-full table-fixed border border-gray-300 dark:border-gray-600 border-collapse text-sm">
-          {children}
-        </table>
-      </div>
-    ),
+    table: ({ node, children }: any) => {
+      const parsedTable = markdownTableData(node);
+      const exportRows = parsedTable?.data.length ? parsedTable.data : fallbackRows;
+      const exportColumns = parsedTable?.columns.length
+        ? parsedTable.columns
+        : Object.keys(exportRows?.[0] || {});
+      return (
+        <ExpandableTable
+          headerActions={exportRows ? renderExportAction({
+            columns: exportColumns,
+            data: exportRows,
+            rowLimit: fallbackRowLimit,
+            sourceType: fallbackSourceType,
+            sqlQuery: fallbackSql,
+            truncated: fallbackTruncated,
+          }) : null}
+        >
+          <table className="w-full table-fixed border border-gray-300 dark:border-gray-600 border-collapse text-sm">
+            {children}
+          </table>
+        </ExpandableTable>
+      );
+    },
     thead: ({ children }: any) => <thead className="bg-gray-100 dark:bg-gray-800">{children}</thead>,
     tbody: ({ children }: any) => <tbody>{children}</tbody>,
     tr: ({ children }: any) => <tr className="border-b border-gray-200 dark:border-gray-700">{children}</tr>,
@@ -528,10 +667,16 @@ const AssistantMessageContent = React.memo(function AssistantMessageContent({
     currentConversationId,
     dashboardsEnabled,
     disableSandboxEdit,
+    fallbackRowLimit,
+    fallbackRows,
+    fallbackSourceType,
+    fallbackSql,
+    fallbackTruncated,
     messageId,
     nl2sqlArtifacts,
     onCopyCodeBlock,
     onSandboxRun,
+    renderExportAction,
     sqlSandboxEnabled,
     userQuestion,
   ]);
@@ -576,7 +721,12 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const [messagesLoading, setMessagesLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [inputValue, setInputValue] = useState('');
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const [currentConversationId, setCurrentConversationId] = useState<number | null>(conversationId);
+  const [publishedAgents, setPublishedAgents] = useState<PublishedAgentOption[]>([]);
+  const [publishedAgentsLoading, setPublishedAgentsLoading] = useState(true);
+  const [publishedAgentsError, setPublishedAgentsError] = useState<string | null>(null);
+  const [selectedStartAgentId, setSelectedStartAgentId] = useState<number | null>(null);
   type AgentConversationContext = {
     kind: 'standard' | 'agent';
     read_only: boolean;
@@ -587,6 +737,10 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const [agentContext, setAgentContext] = useState<AgentConversationContext | null>(null);
   const isAgentConversation = agentContext?.kind === 'agent';
   const isAgentReadOnly = Boolean(isAgentConversation && agentContext?.read_only);
+  const isNewConversation = conversationId === null && currentConversationId === null;
+  const selectedStartAgent = publishedAgents.find((agent) => agent.id === selectedStartAgentId) ?? null;
+  const isStartingWithAgent = isNewConversation && selectedStartAgent !== null;
+  const usesAgentComposerPolicy = isAgentConversation || isStartingWithAgent;
   // Attached files (images + PDFs) for the current message; max 6 total
   type AttachmentItem = { id: string; type: 'image' | 'file'; dataUrl: string; mimeType?: string; fileName?: string };
   type SubmitChatMessageOptions = {
@@ -598,6 +752,32 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const MAX_ATTACHMENTS = 6;
   const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
   const PDF_MIME = 'application/pdf';
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setPublishedAgentsLoading(true);
+    setPublishedAgentsError(null);
+    fetch(`${apiBaseUrl}/api/agents`, { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Unable to load agents');
+        return response.json();
+      })
+      .then((payload) => setPublishedAgents(Array.isArray(payload) ? payload : []))
+      .catch((err) => {
+        if (err?.name !== 'AbortError') {
+          setPublishedAgents([]);
+          setPublishedAgentsError(err instanceof Error ? err.message : 'Unable to load agents');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPublishedAgentsLoading(false);
+      });
+    return () => controller.abort();
+  }, [apiBaseUrl]);
+
+  useEffect(() => {
+    setSelectedStartAgentId(null);
+  }, [conversationId]);
 
   useEffect(() => {
     setAgentContext(null);
@@ -1824,7 +2004,15 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     }
 
     // Step 2: Build the message content with a JSON marker for the paginated table
-    const tableJson = JSON.stringify({ _sandboxTable: true, columns: results.columns, data: results.data });
+    const tableJson = JSON.stringify({
+      _sandboxTable: true,
+      columns: results.columns,
+      data: results.data,
+      sql_query: editedSql,
+      source_type: 'sandbox',
+      row_limit: results.row_limit,
+      truncated: results.truncated,
+    });
 
     const cappedNote = results.truncated
       ? `\n\n${results.message || `More records exist; the result below is capped to the first ${results.row_limit || 100} rows.`}`
@@ -1892,6 +2080,15 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
   const onInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     setInputValue(e.target.value);
   };
+
+  useLayoutEffect(() => {
+    const textarea = composerInputRef.current;
+    if (!textarea) return;
+    textarea.style.height = 'auto';
+    if (inputValue) {
+      textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`;
+    }
+  }, [inputValue]);
 
   const addAttachmentsFromFiles = (files: File[]) => {
     const toAdd = files.filter(
@@ -2264,7 +2461,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
   const submitChatMessage = async (messageText: string, options: SubmitChatMessageOptions = {}) => {
     const message = messageText.trim();
-    const attachmentItems = options.attachmentItems ?? [];
+    const attachmentItems = isStartingWithAgent ? [] : (options.attachmentItems ?? []);
     const hasAttachments = attachmentItems.length > 0;
 
     if ((!message && !hasAttachments) || isLoading || isResuming || isAgentReadOnly || agentContext === null) {
@@ -2281,7 +2478,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     const attachmentsToSend = [...attachmentItems];
 
     // Always use manual API call to ensure it goes to the correct backend
-    console.log("Using manual API call to", apiBaseUrl + "/api/chat");
+    console.log("Using manual chat API call", { apiBaseUrl, selectedStartAgentId });
     setIsLoading(true);
     setError(null);
     setSelectedNL2SQLMessageId(null);
@@ -2289,21 +2486,25 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
     isSendingMessage.current = true; // Mark that we're sending a message
 
     let activeConversationId: number | null = currentConversationId;
+    let sendAsAgentConversation = isAgentConversation;
     const startedWithoutConversation = !activeConversationId;
 
     try {
       // If no conversation exists, create one first
       if (!activeConversationId) {
-        const convResponse = await fetch(`${apiBaseUrl}/api/conversations`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            title: 'New Conversation',
-            user_name: 'User',
-          }),
-        });
+        const startAgentId = selectedStartAgentId;
+        const convResponse = startAgentId !== null
+          ? await fetch(`${apiBaseUrl}/api/agents/${startAgentId}/conversations`, { method: 'POST' })
+          : await fetch(`${apiBaseUrl}/api/conversations`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              title: 'New Conversation',
+              user_name: 'User',
+            }),
+          });
 
         if (convResponse.ok) {
           const newConv = await convResponse.json();
@@ -2311,8 +2512,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
           setCurrentConversationId(activeConversationId);
           // Mark this as a conversation we just created to prevent immediate reload
           justCreatedConversationId.current = activeConversationId;
+
+          if (startAgentId !== null) {
+            const contextResponse = await fetch(`${apiBaseUrl}/api/conversations/${activeConversationId}/agent-context`);
+            if (!contextResponse.ok) throw new Error('Unable to load the selected agent configuration');
+            const context = await contextResponse.json() as AgentConversationContext;
+            if (context.kind !== 'agent') throw new Error('The selected agent conversation was not configured correctly');
+            setAgentContext(context);
+            sendAsAgentConversation = true;
+          }
         } else {
-          throw new Error('Failed to create conversation');
+          const payload = await convResponse.json().catch(() => ({}));
+          throw new Error(payload.detail || 'Failed to create conversation');
         }
       }
 
@@ -2373,7 +2584,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       // lastUserMessage.files/images are already deduplicated by dataUrl via imagesToSend/filesToSend
 
       // Send message with conversation ID
-      const response = await fetch(`${apiBaseUrl}${isAgentConversation ? '/api/agent-chat' : '/api/chat'}`, {
+      const response = await fetch(`${apiBaseUrl}${sendAsAgentConversation ? '/api/agent-chat' : '/api/chat'}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -2802,11 +3013,11 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
       </blockquote>
     ),
     table: ({ children }: any) => (
-      <div className="my-3 overflow-x-hidden">
+      <ExpandableTable>
         <table className="w-full table-fixed border border-gray-300 dark:border-gray-600 border-collapse text-sm">
           {children}
         </table>
-      </div>
+      </ExpandableTable>
     ),
     thead: ({ children }: any) => <thead className="bg-gray-100 dark:bg-gray-800">{children}</thead>,
     tbody: ({ children }: any) => <tbody>{children}</tbody>,
@@ -2932,7 +3143,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
         )}
         {messages.length === 0 && !messagesLoading && (
           <div className="flex h-full items-center justify-center">
-            <div className="empty-chat-state text-center">
+            <div className="empty-chat-state w-full max-w-lg text-center">
               <span className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-app-selected-bg text-app-accent">
                 <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M8 10h8M8 14h5m8-2a9 9 0 11-4.2-7.6L21 3v5h-5l1.8-1.8" />
@@ -2940,6 +3151,57 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
               </span>
               <h2 className="text-lg font-semibold text-app-text">What would you like to explore?</h2>
               <p className="mt-1 text-sm text-app-text-muted">Ask a question, analyze data, or work with your connected tools.</p>
+              {isNewConversation && (
+                <div className="mt-6 rounded-2xl border border-app-border bg-app-surface/70 p-4 text-left shadow-sm">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <label htmlFor="start-agent-select" className="text-sm font-semibold text-app-text">
+                        Start with an agent <span className="font-normal text-app-text-muted">(optional)</span>
+                      </label>
+                      <p className="mt-1 text-xs leading-5 text-app-text-muted">
+                        Choose a published Agent Center agent, or keep automatic orchestration.
+                      </p>
+                    </div>
+                    <a href="/agents" className="shrink-0 text-xs font-semibold text-app-accent hover:underline">
+                      Agent Center
+                    </a>
+                  </div>
+                  <div className="relative mt-3">
+                    <select
+                      id="start-agent-select"
+                      value={selectedStartAgentId ?? ''}
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setSelectedStartAgentId(value ? Number(value) : null);
+                        if (value) setAttachments([]);
+                      }}
+                      disabled={publishedAgentsLoading || isLoading || isResuming}
+                      className="w-full appearance-none rounded-xl border border-app-border bg-app-bg px-3 py-2.5 pr-9 text-sm text-app-text outline-none transition-colors focus:border-app-accent focus:ring-2 focus:ring-app-accent/20 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      <option value="">
+                        {publishedAgentsLoading ? 'Loading agents…' : 'Automatic'}
+                      </option>
+                      {publishedAgents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name}{agent.category ? ` · ${agent.category}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-app-text-muted" aria-hidden="true">
+                      <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                      </svg>
+                    </span>
+                  </div>
+                  <p className="mt-2 text-xs leading-5 text-app-text-muted">
+                    {selectedStartAgent
+                      ? selectedStartAgent.description || `Messages will use the capabilities configured for ${selectedStartAgent.name}.`
+                      : publishedAgentsError
+                        ? 'Agents are unavailable right now. You can continue with automatic orchestration.'
+                        : 'No agent selected. Automatic orchestration will be used.'}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2982,12 +3244,6 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             const rowLimit = typeof nl2sqlArtifacts.row_limit === 'number' ? nl2sqlArtifacts.row_limit : 100;
             return `More records exist. Results were capped to the first ${rowLimit} rows.`;
           })();
-          const nl2sqlExportSql = (
-            nl2sqlArtifacts
-            && nl2sqlArtifacts.result_truncated === true
-            && typeof nl2sqlArtifacts.sql === 'string'
-            && nl2sqlArtifacts.sql.trim()
-          ) ? nl2sqlArtifacts.sql.trim() : null;
           const nl2sqlVegaSpec = (() => {
             if (!nl2sqlArtifacts || typeof nl2sqlArtifacts.vega_spec !== 'object' || nl2sqlArtifacts.vega_spec === null) return null;
             if (hasRenderableVegaLiteBlock(String(message.content || ''))) return null;
@@ -3097,21 +3353,9 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                             </span>
                           </div>
                         )}
-                        {(nl2sqlCapMessage || nl2sqlExportSql) && (
+                        {nl2sqlCapMessage && (
                           <div className="mb-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span>{nl2sqlCapMessage || 'Full result export is available for this capped query.'}</span>
-                              {nl2sqlExportSql && (
-                                <SqlExportActions
-                                  apiBaseUrl={apiBaseUrl}
-                                  sqlQuery={nl2sqlExportSql}
-                                  userQuestion={userQuestionByMessageId.get(String(message?.id ?? ''))}
-                                  sourceType="nl2sql"
-                                  conversationId={currentConversationId}
-                                  messageId={messageId}
-                                />
-                              )}
-                            </div>
+                            <span>{nl2sqlCapMessage}</span>
                           </div>
                         )}
                         <AssistantMessageContent
@@ -3613,7 +3857,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
 
         <div className="app-composer-dock bg-transparent px-4 pb-3 pt-3">
           <div className="max-w-4xl mx-auto">
-          {!isAgentConversation && attachments.length > 0 && (
+          {!usesAgentComposerPolicy && attachments.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-2 px-1">
               {attachments.map((a) => (
                 <div key={a.id} className="relative inline-block group animate-fade-in-up">
@@ -3673,30 +3917,18 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             {/* Input Area */}
             <div className="p-2">
               <textarea
-                ref={(el) => {
-                  // We can't attach ref directly if we want to auto-resize, but for now standard textarea is fine.
-                  // Let's use a simple auto-resize approach or just standard textarea
-                }}
+                ref={composerInputRef}
                 value={inputValue}
                 onChange={onInputChange}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    onSubmit(e as any);
+                    e.currentTarget.form?.requestSubmit();
                   }
-                  // Allow auto-resize logic if needed, but for simplicity relying on rows or CSS
-                  const target = e.target as HTMLTextAreaElement;
-                  target.style.height = 'auto';
-                  target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
-                }}
-                onInput={(e) => {
-                  const target = e.target as HTMLTextAreaElement;
-                  target.style.height = 'auto';
-                  target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
                 }}
                 // Agent conversations have no attachment handler, so native text
                 // paste remains available while clipboard images/files are ignored.
-                onPaste={isAgentConversation ? undefined : handlePaste}
+                onPaste={usesAgentComposerPolicy ? undefined : handlePaste}
                 placeholder="Type your message..."
                 disabled={isLoading || isResuming || isAgentReadOnly || agentContext === null}
                 rows={1}
@@ -3708,7 +3940,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
             {/* Toolbar Area */}
             <div className="flex items-center justify-between px-2 pb-2">
               <div className="flex items-center gap-1">
-                {!isAgentConversation && <>
+                {!usesAgentComposerPolicy && <>
                 {/* Attachment Button */}
                 <input
                   type="file"
@@ -3734,7 +3966,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 </>}
 
                 {/* Model Selector Pill */}
-                {!isAgentConversation && (
+                {!usesAgentComposerPolicy && (
                 <div className="relative inline-flex">
                   <select
                     id="model-select"
@@ -3774,7 +4006,7 @@ export default function ChatInterface({ conversationId, onConversationCreated, r
                 )}
 
                 {/* Web Search Toggle */}
-                {!isAgentConversation && (
+                {!usesAgentComposerPolicy && (
                 <button
                   type="button"
                   onClick={() => setWebSearchEnabled((v) => !v)}
