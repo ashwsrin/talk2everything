@@ -8,44 +8,31 @@ import os
 
 from app.config import settings
 
-# Create async engine
-if settings.oracle_db_dsn and settings.oracle_db_user:
-    import oracledb
-    
-    # Enable thin mode (default in python-oracledb 2.0+, but strict here)
-    # For ADB mTLS, we need wallet_location in connect_args or init_oracle_client(lib_dir=...) if using thick mode.
-    # Thin mode supports wallets too.
-    
-    print(f"[DATABASE] Using Oracle Autonomous Database: {settings.oracle_db_dsn}")
-    
-    # Construct SQLAlchemy URL for async oracledb
-    # format: oracle+oracledb_async://user:password@dsn
-    db_url = f"oracle+oracledb_async://{settings.oracle_db_user}:{settings.oracle_db_password}@{settings.oracle_db_dsn}"
-    
-    # Connection arguments
-    connect_args = {}
-    if settings.oracle_wallet_path:
-        connect_args["wallet_location"] = settings.oracle_wallet_path
-        connect_args["config_dir"] = settings.oracle_wallet_path
-    if settings.oracle_wallet_password:
-        connect_args["wallet_password"] = settings.oracle_wallet_password
-        
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        connect_args=connect_args,
-        pool_pre_ping=True,     # Test connections before use (detects stale ones)
-        pool_recycle=1800,      # Recycle connections every 30 min (pool_pre_ping handles stale)
-        pool_size=10,           # Keep 10 connections in the pool (up from default 5)
-        max_overflow=10,        # Allow 10 extra connections during burst
-        pool_timeout=10,        # Fail fast (10s) if pool is exhausted
-    )
-else:
-    print(f"[DATABASE] Using SQLite: {settings.database_url}")
-    engine = create_async_engine(
-        settings.database_url,
-        echo=False,
-    )
+# Application persistence uses Oracle Autonomous Database.
+import oracledb
+
+print(f"[DATABASE] Using Oracle Autonomous Database: {settings.oracle_db_dsn}")
+
+# format: oracle+oracledb_async://user:password@dsn
+db_url = f"oracle+oracledb_async://{settings.oracle_db_user}:{settings.oracle_db_password}@{settings.oracle_db_dsn}"
+
+connect_args = {}
+if settings.oracle_wallet_path:
+    connect_args["wallet_location"] = settings.oracle_wallet_path
+    connect_args["config_dir"] = settings.oracle_wallet_path
+if settings.oracle_wallet_password:
+    connect_args["wallet_password"] = settings.oracle_wallet_password
+
+engine = create_async_engine(
+    db_url,
+    echo=False,
+    connect_args=connect_args,
+    pool_pre_ping=True,
+    pool_recycle=1800,
+    pool_size=10,
+    max_overflow=10,
+    pool_timeout=10,
+)
 
 # Create async session factory
 AsyncSessionLocal = async_sessionmaker(
@@ -596,12 +583,7 @@ async def migrate_mcp_servers_table(conn):
         existing_columns = list(existing_columns_dict.keys())
         print(f"[MIGRATION] Existing columns in mcp_servers: {existing_columns}")
         
-        is_oracle = conn.dialect.name.lower().startswith("oracle")
-
-        # List of new columns to add. Keep raw migration DDL dialect-aware because
-        # Oracle does not support SQLite's "ADD COLUMN ... TEXT" syntax.
-        if is_oracle:
-            new_columns = [
+        new_columns = [
                 ('transport_type', "VARCHAR2(50) DEFAULT 'sse' NOT NULL"),
                 ('command', 'CLOB'),
                 ('args', 'CLOB'),
@@ -620,120 +602,24 @@ async def migrate_mcp_servers_table(conn):
                 ('oauth2_client_id', 'VARCHAR2(255)'),
                 ('oauth2_client_secret', 'VARCHAR2(1024)'),
                 ('oauth2_scope', 'VARCHAR2(1024)'),
-            ]
+        ]
+
+        added_count = 0
+        for col_name, col_def in new_columns:
+            if col_name not in existing_columns:
+                try:
+                    await conn.execute(text(f'ALTER TABLE mcp_servers ADD ({col_name} {col_def})'))
+                    print(f"[MIGRATION] Added column {col_name} to mcp_servers table")
+                    added_count += 1
+                except Exception as e:
+                    print(f"[MIGRATION] Warning: Could not add column {col_name}: {e}")
+                    import traceback
+                    traceback.print_exc()
+
+        if added_count == 0:
+            print("[MIGRATION] All required columns already exist in mcp_servers table")
         else:
-            new_columns = [
-                ('transport_type', 'TEXT NOT NULL DEFAULT \'sse\''),
-                ('command', 'TEXT'),
-                ('args', 'TEXT'),
-                ('env', 'TEXT'),
-                ('cwd', 'TEXT'),
-                ('exclude_optional_params', 'BOOLEAN NOT NULL DEFAULT 0'),
-                ('include_in_llm', 'BOOLEAN NOT NULL DEFAULT 1'),
-                ('system_instruction', 'TEXT'),
-                ('auth_type', 'TEXT'),
-                ('token_url', 'TEXT'),
-                ('token_username', 'TEXT'),
-                ('token_password', 'TEXT'),
-                ('token_grant_type', 'TEXT'),
-                ('token_request_format', 'TEXT'),
-                ('oauth2_access_token_url', 'TEXT'),
-                ('oauth2_client_id', 'TEXT'),
-                ('oauth2_client_secret', 'TEXT'),
-                ('oauth2_scope', 'TEXT'),
-            ]
-        
-        # If transport_type is missing, this is the old schema - recreate the table
-        # This will also fix the url NOT NULL constraint issue
-        needs_recreate = 'transport_type' not in existing_columns and not is_oracle
-        
-        if needs_recreate:
-            print("[MIGRATION] Recreating mcp_servers table to fix schema...")
-            
-            # Step 1: Create new table with correct schema
-            await conn.execute(text("""
-                CREATE TABLE mcp_servers_new (
-                    id INTEGER PRIMARY KEY,
-                    name VARCHAR NOT NULL,
-                    transport_type TEXT NOT NULL DEFAULT 'sse',
-                    url VARCHAR,
-                    api_key VARCHAR,
-                    command TEXT,
-                    args TEXT,
-                    env TEXT,
-                    cwd TEXT,
-                    is_active BOOLEAN NOT NULL,
-                    exclude_optional_params BOOLEAN NOT NULL DEFAULT 0,
-                    include_in_llm BOOLEAN NOT NULL DEFAULT 1,
-                    system_instruction TEXT,
-                    auth_type TEXT,
-                    token_url TEXT,
-                    token_username TEXT,
-                    token_password TEXT,
-                    token_grant_type TEXT,
-                    token_request_format TEXT,
-                    oauth2_access_token_url TEXT,
-                    oauth2_client_id TEXT,
-                    oauth2_client_secret TEXT,
-                    oauth2_scope TEXT
-                )
-            """))
-            
-            # Step 2: Copy data from old table to new table
-            # Only copy columns that exist in both tables
-            old_cols = [col for col in existing_columns if col != 'id']
-            new_cols = [
-                'name', 'transport_type', 'url', 'api_key', 'command', 'args', 'env', 'cwd',
-                'is_active', 'exclude_optional_params', 'include_in_llm', 'system_instruction',
-                'auth_type', 'token_url', 'token_username', 'token_password', 'token_grant_type',
-                'token_request_format', 'oauth2_access_token_url', 'oauth2_client_id',
-                'oauth2_client_secret', 'oauth2_scope',
-            ]
-            cols_to_copy = [col for col in old_cols if col in new_cols]
-            
-            if cols_to_copy:
-                cols_str = ', '.join(cols_to_copy)
-                await conn.execute(text(f"""
-                    INSERT INTO mcp_servers_new (id, {cols_str})
-                    SELECT id, {cols_str}
-                    FROM mcp_servers
-                """))
-            else:
-                # If no matching columns, just insert with defaults
-                await conn.execute(text("""
-                    INSERT INTO mcp_servers_new (id, name, transport_type, is_active, include_in_llm)
-                    SELECT id, name, 'sse', is_active, 1
-                    FROM mcp_servers
-                """))
-            
-            # Step 3: Drop old table
-            await conn.execute(text("DROP TABLE mcp_servers"))
-            
-            # Step 4: Rename new table
-            await conn.execute(text("ALTER TABLE mcp_servers_new RENAME TO mcp_servers"))
-            
-            print("[MIGRATION] Successfully recreated mcp_servers table with correct schema")
-        else:
-            # Just add missing columns
-            added_count = 0
-            for col_name, col_def in new_columns:
-                if col_name not in existing_columns:
-                    try:
-                        if is_oracle:
-                            await conn.execute(text(f'ALTER TABLE mcp_servers ADD ({col_name} {col_def})'))
-                        else:
-                            await conn.execute(text(f'ALTER TABLE mcp_servers ADD COLUMN {col_name} {col_def}'))
-                        print(f"[MIGRATION] Added column {col_name} to mcp_servers table")
-                        added_count += 1
-                    except Exception as e:
-                        print(f"[MIGRATION] Warning: Could not add column {col_name}: {e}")
-                        import traceback
-                        traceback.print_exc()
-            
-            if added_count == 0:
-                print("[MIGRATION] All required columns already exist in mcp_servers table")
-            else:
-                print(f"[MIGRATION] Migration complete: added {added_count} column(s)")
+            print(f"[MIGRATION] Migration complete: added {added_count} column(s)")
     except Exception as e:
         print(f"[MIGRATION] Error during migration: {e}")
         import traceback

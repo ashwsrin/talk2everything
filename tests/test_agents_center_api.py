@@ -1,37 +1,26 @@
 import os
-import sys
-import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
 
-# This module is intended to run in its own process. Configure persistence before
-# importing the application so integration tests never touch the developer's ADB.
-if "app.database" in sys.modules:
-    raise unittest.SkipTest("Agents Center API integration tests must run in an isolated process")
-_fd, _db_path = tempfile.mkstemp(prefix="t2e-agents-center-", suffix=".db")
-os.close(_fd)
-os.unlink(_db_path)
-os.environ["ORACLE_DB_DSN"] = ""
-os.environ["ORACLE_DB_USER"] = ""
-os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_db_path}"
-
-from fastapi.testclient import TestClient  # noqa: E402
-
-from app.main import app  # noqa: E402
-
-
+# This module is intended to run in its own process against a dedicated Oracle
+# integration-test schema. It is opt-in to prevent writes to a developer's ADB.
+@unittest.skipUnless(
+    os.environ.get("RUN_ORACLE_INTEGRATION_TESTS") == "1",
+    "Set RUN_ORACLE_INTEGRATION_TESTS=1 and ORACLE_DB_* for a dedicated test schema to run this suite",
+)
 class AgentsCenterApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
         cls.client_context = TestClient(app)
         cls.client = cls.client_context.__enter__()
 
     @classmethod
     def tearDownClass(cls):
         cls.client_context.__exit__(None, None, None)
-        if os.path.exists(_db_path):
-            os.unlink(_db_path)
 
     def test_publish_conversation_and_revision_read_only(self):
         draft = {

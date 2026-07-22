@@ -102,7 +102,8 @@ PENDING_INTERRUPT = "PENDING_INTERRUPT"
 # Prefix used for structured event frames streamed to the UI.
 STREAM_EVENT_PREFIX = "__T2E_EVENT__"
 
-# In-memory checkpointer for interrupt/resume (same process). Use SqliteSaver for cross-process persistence.
+# In-memory checkpointer for interrupt/resume (same process). Use a durable
+# Oracle-backed checkpointer if cross-process persistence becomes necessary.
 _checkpointer = MemorySaver()
 
 # Maximum tool invocations allowed per user question. Change this value to adjust the limit.

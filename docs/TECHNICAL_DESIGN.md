@@ -30,7 +30,7 @@ This document intentionally excludes OCI OKE/VM deployment procedures. It focuse
 ### 2.1 Assumptions
 
 1. **LLM provider**: OCI services are available and authenticated via OCI config/profile.
-2. **Persistence**: Oracle ADB is preferred when Oracle env vars are present; SQLite remains fallback.
+2. **Persistence**: Oracle ADB is required for application persistence.
 3. **MCP connectivity**: MCP servers can be reachable via `sse`, `streamable_http`, or `stdio` as configured.
 4. **Single backend process model**: In-memory graph checkpoints and approval resume state are process-local.
 5. **No end-user auth boundary in current app layer**: user identity is currently represented as default values (for example `User`, `John Doe`) unless extended.
@@ -65,7 +65,7 @@ This document intentionally excludes OCI OKE/VM deployment procedures. It focuse
 
 ### 2.4 Core Runtime Dependencies
 
-**Backend (Python):** `fastapi`, `uvicorn`, `langchain`, `langgraph`, `langchain-oci`, `oci-openai`, `mcp`, `fastmcp`, `sqlalchemy`, `oracledb`, `aiosqlite`, `httpx`, `pypdf`, `pydantic-settings`, `pandas`, `numpy`, `requests`, `beautifulsoup4`.
+**Backend (Python):** `fastapi`, `uvicorn`, `langchain`, `langgraph`, `langchain-oci`, `oci-openai`, `mcp`, `fastmcp`, `sqlalchemy`, `oracledb`, `httpx`, `pypdf`, `pydantic-settings`, `pandas`, `numpy`, `requests`, `beautifulsoup4`.
 
 **Frontend (web/package.json):** Next.js `16.1.4`, React `19.2.3`, TypeScript `^5`, Tailwind `^4`, `react-markdown`, `remark-gfm`, `mermaid`, `vega-embed`, `@ai-sdk/react`, `ai`.
 
@@ -105,8 +105,7 @@ This document intentionally excludes OCI OKE/VM deployment procedures. It focuse
 
 ### 3.4 Data Layer
 
-- Preferred: Oracle ADB async driver (`oracle+oracledb_async`).
-- Fallback: SQLite (`sqlite+aiosqlite:///./local_app.db`).
+- Oracle ADB async driver (`oracle+oracledb_async`).
 - Persisted entities include:
   - conversations/messages/attachments,
   - MCP servers and per-tool visibility/description/approval config,
@@ -159,7 +158,7 @@ flowchart LR
     API[API Router]
     AG[Agent Runtime\nReAct or Supervisor-Worker]
     MCPM[MCP Manager]
-    DB[(Oracle ADB / SQLite)]
+    DB[(Oracle ADB)]
 
     API --> DB
     API --> MCPM
@@ -212,7 +211,7 @@ This section defines **what to configure** in OKE, not how to deploy.
 ### 6.3 Recommended Environment Inventory
 
 - **Backend required:** `OCI_CONFIG_FILE`, `OCI_PROFILE`, `COMPARTMENT_ID`.
-- **Backend optional:** `REGION`, `DATABASE_URL`, `ORACLE_DB_*`, `ORACLE_WALLET_*`, `CORS_ORIGINS`, `BACKEND_URL`.
+- **Backend required:** `ORACLE_DB_DSN`, `ORACLE_DB_USER`, `ORACLE_DB_PASSWORD`, `ORACLE_WALLET_PATH`; optional: `REGION`, `ORACLE_WALLET_PASSWORD`, `CORS_ORIGINS`, `BACKEND_URL`.
 - **NL2SQL service:** `ORACLE_NL2SQL_*`.
 - **MCP server registry:** MCP URLs, include flags, system instructions, and MCP auth settings are stored as application configuration in the MCP Servers page.
 - **Frontend:** `API_URL` (internal in Dockerized topology) or public API URL pattern for browser pathing.

@@ -37,8 +37,7 @@ app (FastAPI, :8000)
   \__ OCI GenAI / OCI OpenAI-compatible APIs
 
 Persistence:
-- Oracle ADB (preferred when ORACLE_DB_* env vars are set)
-- SQLite fallback (DATABASE_URL default)
+- Oracle ADB
 ```
 
 All four services run independently and are orchestrated by `docker-compose.yml`.
@@ -151,10 +150,8 @@ container.
 
 ### 4.3 Database Mode
 
-Backend DB mode selection:
-
-1. Oracle mode if `ORACLE_DB_DSN` and `ORACLE_DB_USER` are set.
-2. Otherwise SQLite mode (`DATABASE_URL`, default `sqlite+aiosqlite:///./local_app.db`).
+Backend application persistence requires `ORACLE_DB_DSN`, `ORACLE_DB_USER`,
+`ORACLE_DB_PASSWORD`, and `ORACLE_WALLET_PATH`.
 
 ---
 
